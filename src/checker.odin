@@ -8490,7 +8490,7 @@ ck_builtin_call :: proc(n: u32, b: Builtin, name: string) -> Type_Id {
 				return TY_FLOAT
 			}
 			if types[arg_type].kind == .Value {
-				if ld_pos_is_lib_or_tp(nodes[args[0]].pos) {
+				if ld_pos_is_lib_or_tp(nodes[args[0]].pos) || pybridge_enabled {
 					return TY_VALUE
 				}
 				// CPython runs abs() of a number held in a Value: unsupported, also in a specialised copy (not a run-time TypeError)
