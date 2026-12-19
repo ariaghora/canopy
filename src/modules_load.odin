@@ -256,7 +256,7 @@ LD_BLOCKED :: [?]string{}
 
 // Lib modules canopy cannot compile yet (docs/GAPS.md): a function-level import of one of them, written in a CPython Lib
 // module, raises ImportError when it runs, and the rest of the program compiles. A program's own code gets the compile error.
-LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "warnings", "subprocess", "io", "urllib", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter"}
+LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "warnings", "subprocess", "io", "http.cookiejar", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter"}
 
 // Pure-Python Lib wrappers around C extensions canopy does not implement: inside a Lib try/except ImportError, run the except branch.
 LD_GUARDED_C_WRAPPERS :: [?]string{}
@@ -4247,7 +4247,7 @@ ld_compute_attr :: proc(mi: int, stmt: u32, b: Ld_Bind) {
 		ld_record_call(stmt, copy_name, getattr_exp.mangled, b.attr)
 		return
 	}
-	if ld_modules[b.target].self_replaced {
+	if ld_modules[b.target].self_replaced || (ld_globals_mods[b.target] && ld_allows_c_fallback(b.target)) {
 		copy_name := ld_mangle(mi, b.name)
 		ld_modules[mi].rename[b.name] = copy_name
 		ld_add_export(mi, b.name, .Global, copy_name, false, 0)
@@ -5133,6 +5133,12 @@ rw_module_attr :: proc(n: u32, target: int) {
 	if ld_modules[target].self_replaced {
 		call := ld_sys_mod_getattr_expr(nd.pos, intern(ld_shown_name(target)), nd.b)
 		nodes[n] = nodes[call]
+		return
+	}
+	if ld_globals_mods[target] && ld_allows_c_fallback(target) {
+		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
+		rw_module_value(mod_call, target)
+		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
 		return
 	}
 	if err_txt, is_lazy_err := ld_modules[target].lazy_err[nd.b]; is_lazy_err {
