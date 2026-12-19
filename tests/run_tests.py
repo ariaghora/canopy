@@ -107,6 +107,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings as py_warnings
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -1969,54 +1970,58 @@ def self_check(args: argparse.Namespace) -> int:
             with lock:
                 problems.append(f"{path.relative_to(ROOT)}: {msg}")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(check_run, f, f.name.startswith("err")) for f in run_files]
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            futs = [ex.submit(check_run, f, f.name.startswith("err")) for f in run_files]
+            for f in rt_files:
+                futs.append(ex.submit(check_runtime_py, ctx, f, problems, lock))
+            for fut in futs:
+                fut.result()
+
+        inline = write_inline_reject(ctx.work / "inline_reject")
+        print(f"tests/reject inline (harness-written, not valid Python): {len(inline)} programs")
+        for f in reject_files + inline:
+            is_inline = f in inline
+            label = f.name if is_inline else str(f.relative_to(ROOT))
+            m = EXPECT_ERROR.match(read_header(f))
+            if not m or not m.group("sub"):
+                problems.append(f"{label}: first line is not `# expect-error: <substring>`")
+            try:
+                with py_warnings.catch_warnings():
+                    py_warnings.simplefilter("ignore", SyntaxWarning)
+                    compile(f.read_text(encoding="utf-8"), str(f), "exec")
+                valid = True
+            except (SyntaxError, MemoryError, RecursionError):  # CPython 3.15 refuses the 8000-deep chains with MemoryError("Parser stack overflowed")
+                valid = False
+            if is_inline and valid and not f.name.startswith("nest_over_"):  # chain_reject_programs(): valid Python that is too long to check in
+                problems.append(f"{label}: inline reject case is valid Python; move it to tests/reject/")
+            if not is_inline and not valid:
+                problems.append(f"{label}: not valid Python; add it to INLINE_REJECT in run_tests.py")
         for f in rt_files:
-            futs.append(ex.submit(check_runtime_py, ctx, f, problems, lock))
-        for fut in futs:
-            fut.result()
+            try:
+                parse_runtime_header(f)
+            except ValueError as exc:
+                problems.append(f"{f.relative_to(ROOT)}: {exc}")
 
-    inline = write_inline_reject(ctx.work / "inline_reject")
-    print(f"tests/reject inline (harness-written, not valid Python): {len(inline)} programs")
-    for f in reject_files + inline:
-        is_inline = f in inline
-        label = f.name if is_inline else str(f.relative_to(ROOT))
-        m = EXPECT_ERROR.match(read_header(f))
-        if not m or not m.group("sub"):
-            problems.append(f"{label}: first line is not `# expect-error: <substring>`")
-        try:
-            compile(f.read_text(encoding="utf-8"), str(f), "exec")
-            valid = True
-        except (SyntaxError, MemoryError, RecursionError):  # CPython 3.15 refuses the 8000-deep chains with MemoryError("Parser stack overflowed")
-            valid = False
-        if is_inline and valid and not f.name.startswith("nest_over_"):  # chain_reject_programs(): valid Python that is too long to check in
-            problems.append(f"{label}: inline reject case is valid Python; move it to tests/reject/")
-        if not is_inline and not valid:
-            problems.append(f"{label}: not valid Python; add it to INLINE_REJECT in run_tests.py")
-    for f in rt_files:
-        try:
-            parse_runtime_header(f)
-        except ValueError as exc:
-            problems.append(f"{f.relative_to(ROOT)}: {exc}")
+        lp = sh([sys.executable, str(HERE / "lexer_test.py"), "--self-check"], 300)
+        sys.stdout.write(text(lp.out + lp.err))
+        rc = lp.rc
+        if rc != 0:
+            problems.append("lexer self-check failed")
 
-    lp = sh([sys.executable, str(HERE / "lexer_test.py"), "--self-check"], 300)
-    sys.stdout.write(text(lp.out + lp.err))
-    rc = lp.rc
-    if rc != 0:
-        problems.append("lexer self-check failed")
-
-    mypy = find_mypy(args.mypy)
-    if mypy is None:
-        print("mypy: NOT AVAILABLE (type check skipped)")
-        if args.require_mypy:
-            problems.append("mypy required but not available")
-    else:
-        print(f"mypy: using `{' '.join(mypy)}`")
-        res = run_mypy(mypy, run_files + rt_files, ctx.work / "mypy-cache")
-        bad = [r for r in res if r.status == "fail"]
-        print(f"mypy --strict: {len(res) - len(bad)} clean, {len(bad)} with errors")
-        problems.extend(f"{r.name}:\n{r.detail}" for r in bad)
-    shutil.rmtree(ctx.work, ignore_errors=True)
+        mypy = find_mypy(args.mypy)
+        if mypy is None:
+            print("mypy: NOT AVAILABLE (type check skipped)")
+            if args.require_mypy:
+                problems.append("mypy required but not available")
+        else:
+            print(f"mypy: using `{' '.join(mypy)}`")
+            res = run_mypy(mypy, run_files + rt_files, ctx.work / "mypy-cache")
+            bad = [r for r in res if r.status == "fail"]
+            print(f"mypy --strict: {len(res) - len(bad)} clean, {len(bad)} with errors")
+            problems.extend(f"{r.name}:\n{r.detail}" for r in bad)
+    finally:
+        shutil.rmtree(ctx.work, ignore_errors=True)
     for pr in problems:
         print(f"PROBLEM {pr}")
     print(f"self-check: {'OK' if not problems else str(len(problems)) + ' problem(s)'}")
@@ -2061,11 +2066,21 @@ def main() -> int:
     ap.add_argument("--max-out-mb", type=int, default=16, help="captured output cap per child stream")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("-k", action="append", default=[], metavar="SUBSTR")
-    ap.add_argument("--only", action="append", choices=GROUPS, default=[])
+    ap.add_argument("--only", action="append", default=[], metavar="GROUP[,GROUP...]",
+                    help=f"run only the named group(s) (repeatable or comma-separated; choices: {', '.join(GROUPS)})")
     ap.add_argument("--keep", metavar="DIR")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    only_groups: list[str] = []
+    for raw in args.only:
+        for g in raw.split(","):
+            g = g.strip()
+            if not g:
+                continue
+            if g not in GROUPS:
+                ap.error(f"argument --only: invalid choice: {g!r} (choose from {', '.join(repr(x) for x in GROUPS)})")
+            only_groups.append(g)
     LIMITS["rss"] = args.max_mem_mb << 20
     LIMITS["out"] = args.max_out_mb << 20
     if args.self_check:
@@ -2079,127 +2094,129 @@ def main() -> int:
     if shutil.which(args.cc) is None:
         print(f"error: C compiler {args.cc!r} not found (use --cc)")
         return 2
-    wanted = set(args.only) or set(GROUPS)
+    wanted = set(only_groups) or set(GROUPS)
     work = Path(args.keep).resolve() if args.keep else Path(tempfile.mkdtemp(prefix="canopy-tests-"))
     work.mkdir(parents=True, exist_ok=True)
     ctx = Ctx(args, work)
-    err = build_rt(ctx)
-    if err:
-        print(f"error: cannot build the runtime: {err}")
-        return 2
+    try:
+        err = build_rt(ctx)
+        if err:
+            print(f"error: cannot build the runtime: {err}")
+            return 2
 
-    def selected(name: str) -> bool:
-        return not args.k or any(k in name for k in args.k)
+        def selected(name: str) -> bool:
+            return not args.k or any(k in name for k in args.k)
 
-    jobs: list[tuple[str, str, Callable[[], Result]]] = []
-    run_files = sorted((HERE / "run").glob("*.py"))
-    multi_files = sorted((HERE / "multi").glob("*/main.py"))
-    warn_files = sorted((HERE / "warnings").glob("*.py"))
-    reject_files = sorted((HERE / "reject").glob("*.py"))
-    rt_files = sorted((HERE / "runtime_errors").glob("*.py"))
-    reject_files += write_inline_reject(work / "inline_reject")
-    chain_run_files, chain_rt_files = write_inline_chains(work / "inline_chains")
-    if "run" in wanted:
-        jobs += [("run", f"run/{f.name}", (lambda f=f: test_run(ctx, f))) for f in run_files]
-    if "multi" in wanted:
-        jobs += [("multi", f"multi/{f.parent.name}/main.py", (lambda f=f: test_multi(ctx, f))) for f in multi_files]
-        jobs.append(("multi", "multi/search-path-cli", (lambda: test_multi_cli_path(ctx))))
-        jobs.append(("multi", "multi/search-path-pythonpath", (lambda: test_multi_pythonpath(ctx))))
-        jobs.append(("multi", "multi/search-path-pth", (lambda: test_multi_site_pth(ctx))))
-        jobs.append(("multi", "multi/search-path-namespace", (lambda: test_multi_namespace_split(ctx))))
-        jobs.append(("multi", "multi/search-path-precedence", (lambda: test_multi_precedence(ctx))))
-        jobs.append(("multi", "multi/search-path-cache", (lambda: test_multi_third_party_cache(ctx))))
-        jobs.append(("multi", "multi/third-party-c-fallback", (lambda: test_multi_third_party_c_fallback(ctx))))
-        jobs.append(("multi", "multi/third-party-ext-fallback", (lambda: test_multi_third_party_ext_fallback(ctx))))
-        jobs.append(("multi", "multi/third-party-ext-reject", (lambda: test_multi_third_party_ext_reject(ctx))))
-        jobs.append(("multi", "multi/third-party-mpmath-patterns", (lambda: test_multi_third_party_mpmath_patterns(ctx))))
-    if "warnings" in wanted:
-        jobs += [("warnings", f"warnings/{f.name}", (lambda f=f: test_warnings(ctx, f))) for f in warn_files]
-        if warn_files:
-            target = next((f for f in warn_files if f.name == "example_person.py"), warn_files[0])
-            jobs.append(("warnings", f"warnings/error-driver {target.name}", (lambda f=target: test_warning_error_driver(ctx, f))))
-    for grp, folder in (("dynamic", "dynamic"), ("gap", "codon_gap")):
-        if grp in wanted:
-            jobs += [(grp, f"{grp}/{f.name}", (lambda f=f, grp=grp: test_run(ctx, f, grp)))
-                     for f in sorted((HERE / folder).glob("*.py"))]
-    if "dynamic" in wanted:
-        jobs += [("dynamic", f"dynamic/{f.name}", (lambda f=f: test_run(ctx, f, "dynamic"))) for f in chain_run_files]
-    if "runtime" in wanted:
-        jobs += [("runtime", f"runtime/{f.name}", (lambda f=f: test_runtime(ctx, f))) for f in chain_rt_files]
-    if "reject" in wanted:
-        jobs += [("reject", f"reject/{f.name}", (lambda f=f: test_reject(ctx, f))) for f in reject_files]
-    if "runtime" in wanted:
-        jobs += [("runtime", f"runtime/{f.name}", (lambda f=f: test_runtime(ctx, f))) for f in rt_files]
-    if "smoke" in wanted and run_files:
-        names = {f.name: f for f in run_files}
-        smoke = [names[n] for n in SMOKE_PREFERRED if n in names] or run_files[:2]
-        jobs += [("smoke", f"smoke/{f.name}", (lambda f=f: test_smoke(ctx, f))) for f in smoke]
-        jobs.append(("smoke", f"smoke/copied-binary {smoke[0].name} (canopy copied alone, no CANOPY_RUNTIME)",
-                     (lambda f=smoke[0]: test_copied_binary(ctx, f))))
-        jobs.append(("smoke", f"smoke/default-output {smoke[0].name} (canopy prog.py, no -o)",
-                     (lambda f=smoke[0]: test_default_output(ctx, f))))
-        jobs.append(("smoke", f"smoke/strip-and-no-strip {smoke[0].name}",
-                     (lambda f=smoke[0]: test_strip_and_no_strip(ctx, f))))
-        jobs.append(("smoke", f"smoke/split-runtime-cache {smoke[0].name}",
-                     (lambda f=smoke[0]: test_split_runtime_cache(ctx, f))))
-        jobs.append(("smoke", "smoke/ext-lib-probe-missing-unguarded",
-                     (lambda: test_ext_lib_probe_missing_unguarded(ctx))))
-        jobs.append(("smoke", "smoke/ext-lib-probe-missing-guarded",
-                     (lambda: test_ext_lib_probe_missing_guarded(ctx))))
-        jobs.append(("smoke", "smoke/ext-lib-probe-cache-and-zero-cost",
-                     (lambda: test_ext_lib_probe_cache_and_zero_cost(ctx))))
-        jobs.append(("smoke", "smoke/ext-lib-probe-non-retryable-build-err",
-                     (lambda: test_ext_lib_probe_non_retryable_build_err(ctx))))
-    if "lexer" in wanted:
-        for case in lexer_test.collect_cases(ROOT):
-            def lex(case: lexer_test.Case = case) -> Result:
-                status, detail = lexer_test.check_case(ctx.canopy, case, ctx.work / "lexer", ctx.timeout)
-                return Result("lexer", case.name, status, detail)
-            jobs.append(("lexer", case.name, lex))
-    mypy_note = ""
-    if "mypy" in wanted:
-        cmd = find_mypy(args.mypy)
-        if cmd is None:
-            mypy_note = "mypy is NOT installed: `mypy --strict` on tests/run was SKIPPED"
-            if args.require_mypy:
-                jobs.append(("mypy", "mypy", lambda: Result("mypy", "mypy", "fail", "mypy required but not available")))
-        else:
-            mypy_files = [f for f in run_files + rt_files if selected(f"mypy/{f.name}")]
-            if mypy_files:
-                pre = run_mypy(cmd, mypy_files, work / "mypy-cache")
-                jobs += [("mypy", r.name, (lambda r=r: r)) for r in pre]
-    if "limits" in wanted and selected("limits"):
-        jobs += [("limits", n, (lambda r=Result("limits", n, "fail" if e else "pass", e): r))
-                 for n, e in limits.check_limits()]
-    if "portable" in wanted:
-        jobs += [("portable", f"portable/{f.name}", (lambda f=f: test_portable_file(f)))
-                 for f in sorted(ctx.runtime.iterdir()) if f.suffix in (".c", ".h", ".inc")]
-        jobs.append(("portable", "portable/checker-self-test", test_portable_selftest))
-        jobs.append(("portable", "portable/edge-differential (tests/edge_check.py)", (lambda: test_edge_check(ctx))))
-    jobs = [j for j in jobs if selected(j[1])]
+        jobs: list[tuple[str, str, Callable[[], Result]]] = []
+        run_files = sorted((HERE / "run").glob("*.py"))
+        multi_files = sorted((HERE / "multi").glob("*/main.py"))
+        warn_files = sorted((HERE / "warnings").glob("*.py"))
+        reject_files = sorted((HERE / "reject").glob("*.py"))
+        rt_files = sorted((HERE / "runtime_errors").glob("*.py"))
+        reject_files += write_inline_reject(work / "inline_reject")
+        chain_run_files, chain_rt_files = write_inline_chains(work / "inline_chains")
+        if "run" in wanted:
+            jobs += [("run", f"run/{f.name}", (lambda f=f: test_run(ctx, f))) for f in run_files]
+        if "multi" in wanted:
+            jobs += [("multi", f"multi/{f.parent.name}/main.py", (lambda f=f: test_multi(ctx, f))) for f in multi_files]
+            jobs.append(("multi", "multi/search-path-cli", (lambda: test_multi_cli_path(ctx))))
+            jobs.append(("multi", "multi/search-path-pythonpath", (lambda: test_multi_pythonpath(ctx))))
+            jobs.append(("multi", "multi/search-path-pth", (lambda: test_multi_site_pth(ctx))))
+            jobs.append(("multi", "multi/search-path-namespace", (lambda: test_multi_namespace_split(ctx))))
+            jobs.append(("multi", "multi/search-path-precedence", (lambda: test_multi_precedence(ctx))))
+            jobs.append(("multi", "multi/search-path-cache", (lambda: test_multi_third_party_cache(ctx))))
+            jobs.append(("multi", "multi/third-party-c-fallback", (lambda: test_multi_third_party_c_fallback(ctx))))
+            jobs.append(("multi", "multi/third-party-ext-fallback", (lambda: test_multi_third_party_ext_fallback(ctx))))
+            jobs.append(("multi", "multi/third-party-ext-reject", (lambda: test_multi_third_party_ext_reject(ctx))))
+            jobs.append(("multi", "multi/third-party-mpmath-patterns", (lambda: test_multi_third_party_mpmath_patterns(ctx))))
+        if "warnings" in wanted:
+            jobs += [("warnings", f"warnings/{f.name}", (lambda f=f: test_warnings(ctx, f))) for f in warn_files]
+            if warn_files:
+                target = next((f for f in warn_files if f.name == "example_person.py"), warn_files[0])
+                jobs.append(("warnings", f"warnings/error-driver {target.name}", (lambda f=target: test_warning_error_driver(ctx, f))))
+        for grp, folder in (("dynamic", "dynamic"), ("gap", "codon_gap")):
+            if grp in wanted:
+                jobs += [(grp, f"{grp}/{f.name}", (lambda f=f, grp=grp: test_run(ctx, f, grp)))
+                         for f in sorted((HERE / folder).glob("*.py"))]
+        if "dynamic" in wanted:
+            jobs += [("dynamic", f"dynamic/{f.name}", (lambda f=f: test_run(ctx, f, "dynamic"))) for f in chain_run_files]
+        if "runtime" in wanted:
+            jobs += [("runtime", f"runtime/{f.name}", (lambda f=f: test_runtime(ctx, f))) for f in chain_rt_files]
+        if "reject" in wanted:
+            jobs += [("reject", f"reject/{f.name}", (lambda f=f: test_reject(ctx, f))) for f in reject_files]
+        if "runtime" in wanted:
+            jobs += [("runtime", f"runtime/{f.name}", (lambda f=f: test_runtime(ctx, f))) for f in rt_files]
+        if "smoke" in wanted and run_files:
+            names = {f.name: f for f in run_files}
+            smoke = [names[n] for n in SMOKE_PREFERRED if n in names] or run_files[:2]
+            jobs += [("smoke", f"smoke/{f.name}", (lambda f=f: test_smoke(ctx, f))) for f in smoke]
+            jobs.append(("smoke", f"smoke/copied-binary {smoke[0].name} (canopy copied alone, no CANOPY_RUNTIME)",
+                         (lambda f=smoke[0]: test_copied_binary(ctx, f))))
+            jobs.append(("smoke", f"smoke/default-output {smoke[0].name} (canopy prog.py, no -o)",
+                         (lambda f=smoke[0]: test_default_output(ctx, f))))
+            jobs.append(("smoke", f"smoke/strip-and-no-strip {smoke[0].name}",
+                         (lambda f=smoke[0]: test_strip_and_no_strip(ctx, f))))
+            jobs.append(("smoke", f"smoke/split-runtime-cache {smoke[0].name}",
+                         (lambda f=smoke[0]: test_split_runtime_cache(ctx, f))))
+            jobs.append(("smoke", "smoke/ext-lib-probe-missing-unguarded",
+                         (lambda: test_ext_lib_probe_missing_unguarded(ctx))))
+            jobs.append(("smoke", "smoke/ext-lib-probe-missing-guarded",
+                         (lambda: test_ext_lib_probe_missing_guarded(ctx))))
+            jobs.append(("smoke", "smoke/ext-lib-probe-cache-and-zero-cost",
+                         (lambda: test_ext_lib_probe_cache_and_zero_cost(ctx))))
+            jobs.append(("smoke", "smoke/ext-lib-probe-non-retryable-build-err",
+                         (lambda: test_ext_lib_probe_non_retryable_build_err(ctx))))
+        if "lexer" in wanted:
+            for case in lexer_test.collect_cases(ROOT):
+                def lex(case: lexer_test.Case = case) -> Result:
+                    status, detail = lexer_test.check_case(ctx.canopy, case, ctx.work / "lexer", ctx.timeout)
+                    return Result("lexer", case.name, status, detail)
+                jobs.append(("lexer", case.name, lex))
+        mypy_note = ""
+        if "mypy" in wanted:
+            cmd = find_mypy(args.mypy)
+            if cmd is None:
+                mypy_note = "mypy is NOT installed: `mypy --strict` on tests/run was SKIPPED"
+                if args.require_mypy:
+                    jobs.append(("mypy", "mypy", lambda: Result("mypy", "mypy", "fail", "mypy required but not available")))
+            else:
+                mypy_files = [f for f in run_files + rt_files if selected(f"mypy/{f.name}")]
+                if mypy_files:
+                    pre = run_mypy(cmd, mypy_files, work / "mypy-cache")
+                    jobs += [("mypy", r.name, (lambda r=r: r)) for r in pre]
+        if "limits" in wanted and selected("limits"):
+            jobs += [("limits", n, (lambda r=Result("limits", n, "fail" if e else "pass", e): r))
+                     for n, e in limits.check_limits()]
+        if "portable" in wanted:
+            jobs += [("portable", f"portable/{f.name}", (lambda f=f: test_portable_file(f)))
+                     for f in sorted(ctx.runtime.iterdir()) if f.suffix in (".c", ".h", ".inc")]
+            jobs.append(("portable", "portable/checker-self-test", test_portable_selftest))
+            jobs.append(("portable", "portable/edge-differential (tests/edge_check.py)", (lambda: test_edge_check(ctx))))
+        jobs = [j for j in jobs if selected(j[1])]
 
-    counts = {g: [0, 0, 0] for g in GROUPS}  # pass, fail, skip
-    failures: list[Result] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        futures = {ex.submit(fn): (g, n) for g, n, fn in jobs}
-        for fut in concurrent.futures.as_completed(futures):
-            g, n = futures[fut]
-            try:
-                r = fut.result()
-            except Exception as exc:  # a harness bug must not look like a pass
-                r = Result(g, n, "fail", f"harness error: {exc!r}")
-            idx = {"pass": 0, "fail": 1, "skip": 2}[r.status]
-            counts[g][idx] += 1
-            if r.status == "fail":
-                failures.append(r)
-                tags = "".join(f"[{lab}] " for lab in limits.LABELS if f"[{lab}]" in r.detail)
-                print(f"FAIL {tags}{r.name}\n{indent(r.detail)}\n", flush=True)
-            elif r.status == "pass" and args.verbose:
-                print(f"pass {r.name}", flush=True)
-            elif r.status == "pass" and r.detail and args.verbose:
-                print(indent(r.detail))
-    if not args.keep:
-        shutil.rmtree(work, ignore_errors=True)
+        counts = {g: [0, 0, 0] for g in GROUPS}  # pass, fail, skip
+        failures: list[Result] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+            futures = {ex.submit(fn): (g, n) for g, n, fn in jobs}
+            for fut in concurrent.futures.as_completed(futures):
+                g, n = futures[fut]
+                try:
+                    r = fut.result()
+                except Exception as exc:  # a harness bug must not look like a pass
+                    r = Result(g, n, "fail", f"harness error: {exc!r}")
+                idx = {"pass": 0, "fail": 1, "skip": 2}[r.status]
+                counts[g][idx] += 1
+                if r.status == "fail":
+                    failures.append(r)
+                    tags = "".join(f"[{lab}] " for lab in limits.LABELS if f"[{lab}]" in r.detail)
+                    print(f"FAIL {tags}{r.name}\n{indent(r.detail)}\n", flush=True)
+                elif r.status == "pass" and args.verbose:
+                    print(f"pass {r.name}", flush=True)
+                elif r.status == "pass" and r.detail and args.verbose:
+                    print(indent(r.detail))
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
 
     print("=" * 60)
     if mypy_note:
