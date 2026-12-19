@@ -67,6 +67,7 @@ Ld_Site :: struct {
 	err_text:  string,
 	unbound:   [dynamic]u32, // the names a statement that failed to resolve would have bound
 	lazy_deferred: bool, // PEP 810 lazy import of an uncompilable Lib module: defer ImportError until name is read
+	ext_missing: int, // 1..len(EXT_RT_UNITS) when import failed due to a missing host external C library, 0 otherwise
 }
 
 Ld_Func :: struct {
@@ -221,6 +222,8 @@ ld_pkg_ext_cache: map[string]bool // package dir -> whether its directory tree h
 ld_dir_cache:     map[string]map[string]bool // dir -> exact-case directory entries (for case-sensitive module lookup on macOS/Windows)
 ld_guarded_depth: int // > 0 while speculatively loading a module for a guarded try/except ImportError fallback
 ld_guarded_abort: bool // set when a speculatively loaded module hits an unguarded C module or C extension
+ld_guarded_allow_c: bool // whether the enclosing guarded import permits unsupported C-module / C-extension fallback (Lib/third-party)
+ld_guarded_missing_ext: int // EXT_RT_UNITS index when a speculative load aborted due to a missing host C library, else -1
 
 ld_math_names := [48]string{
 	"sqrt", "floor", "ceil", "trunc", "fabs", "pow", "exp", "log", "log2", "log10",
@@ -1132,6 +1135,9 @@ ld_static_names :: proc(mi: int, ref: u32) {
 			if nd.d == 1 && nd.b == 0 {
 				star_text := intern_get(nd.a)
 				if star_text != "math" && ld_native_text(star_text) && native_module_known(star_text) {
+					if ext, _, is_ext := ext_unit_for_native_mod(star_text); is_ext && !ext_probe_available(ext) {
+						continue
+					}
 					for nm in NATIVE_MODULES[native_find(star_text)].exports {
 						ld_modules[mi].native_names[intern(nm)] = true
 					}
@@ -1362,6 +1368,11 @@ ld_const_bool_name :: proc(mi: int, nm: u32, stmts: []u32, val: ^int, only_none 
 					if !ld_native_text(mn) {
 						ff := ld_find_top(mn)
 						if ff.kind == .Extension || (ff.kind == .None && ld_is_c_module(mn)) {
+							unavailable = true
+							break
+						}
+					} else if ext, _, is_ext := ext_unit_for_native_mod(mn); is_ext {
+						if !ext_probe_available(ext) {
 							unavailable = true
 							break
 						}
@@ -2771,20 +2782,29 @@ ld_load :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 	return idx
 }
 
-// Speculatively load a module imported inside a Lib or third-party `try/except ImportError`.
-// If its top-level import tree hits an unguarded C module or C extension (.so/.pyd), roll back the speculative
-// modules and return -1 so the caller raises ModuleNotFoundError and takes its `except` branch.
-ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
+// Speculatively load a module imported inside a `try/except ImportError` (or Lib/third-party deferred import).
+// If its top-level import tree hits a missing host external C library — or, when `allow_c` is true, an
+// unguarded C module or C extension (.so/.pyd) — roll back the speculative modules and return -1 so the
+// caller raises ModuleNotFoundError and takes its `except` branch.
+ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_c: bool) -> (idx: int, missing_ext: int) {
 	if idx, known := ld_by_name[name_id]; known {
-		return idx
+		return idx, -1
 	}
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
+	saved_ext_notes := len(ext_missing_notes)
+	prev_allow_c := ld_guarded_allow_c
+	prev_missing_ext := ld_guarded_missing_ext
 	ld_guarded_depth += 1
+	ld_guarded_allow_c = allow_c
+	ld_guarded_missing_ext = -1
 	ld_guarded_abort = false
-	idx := ld_load(name_id, f, parent, pos)
+	idx = ld_load(name_id, f, parent, pos)
 	ld_guarded_depth -= 1
+	missing_ext = ld_guarded_missing_ext
+	ld_guarded_allow_c = prev_allow_c
+	ld_guarded_missing_ext = prev_missing_ext
 	if ld_guarded_abort {
 		ld_guarded_abort = false
 		for i in saved_mods ..< len(ld_modules) {
@@ -2826,9 +2846,10 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int
 			delete_key(&ld_mod_refs, k)
 		}
 		ld_all_reachable = saved_all_reachable
-		return -1
+		resize(&ext_missing_notes, saved_ext_notes)
+		return -1, missing_ext
 	}
-	return idx
+	return idx, -1
 }
 
 ld_scan_module :: proc(mi: int) {
@@ -3030,6 +3051,19 @@ ld_body_raises_at_import :: proc(body: u32) -> bool {
 		}
 	}
 	return false
+}
+
+// If the body of a `try` raises at an import due to a missing host external C library, return its EXT_RT_UNITS index, else -1.
+ld_body_ext_missing :: proc(body: u32) -> int {
+	for s in list_get(body) {
+		kind := nodes[s].kind
+		if kind == .Import || kind == .Import_From {
+			if site, known := ld_sites[s]; known && site.ext_missing > 0 {
+				return site.ext_missing - 1
+			}
+		}
+	}
+	return -1
 }
 
 // Is the body of a `try` only imports of native cores, every name of which the core exports? Then it cannot raise ImportError and CPython
@@ -3336,7 +3370,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		if ld_catches_import_error(nd) {
 			body_ctx.guarded = true
 		}
-		if body_ctx.guarded && ld_allows_c_fallback(ctx.mi) {
+		if body_ctx.guarded {
 			try_stmts := list_get(nd.a)
 			cut := len(try_stmts)
 			for ts, ti in try_stmts {
@@ -3345,7 +3379,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 					return
 				}
 				if nodes[ts].kind == .Import || nodes[ts].kind == .Import_From {
-					if site, known := ld_sites[ts]; known && site.err_class != "" && !site.lazy_deferred {
+					if site, known := ld_sites[ts]; known && site.err_class != "" && !site.lazy_deferred && (ld_allows_c_fallback(ctx.mi) || site.ext_missing > 0) {
 						cut = ti + 1
 						break
 					}
@@ -3368,8 +3402,14 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			}
 		}
 		if ld_guarded_depth > 0 && ctx.func == 0 && !ctx.guarded && body_ctx.guarded && ld_body_raises_at_import(nd.a) && ld_import_handler_reraises(nd) {
-			ld_guarded_abort = true
-			return
+			body_ext := ld_body_ext_missing(nd.a)
+			if ld_guarded_allow_c || body_ext >= 0 {
+				ld_guarded_abort = true
+				if body_ext >= 0 {
+					ld_guarded_missing_ext = body_ext
+				}
+				return
+			}
 		}
 		for h in list_get(nd.b) {
 			ld_scan_expr(nodes[h].a)
@@ -3663,7 +3703,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 				ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", prefix))
 				return -1
 			}
-			if ld_guarded_depth > 0 {
+			if ld_guarded_depth > 0 && ld_guarded_allow_c {
 				ld_guarded_abort = true
 				return -1
 			}
@@ -3676,7 +3716,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 		}
 		if found_file.kind == .None {
 			if k == 0 && ld_is_c_module(part) && !(ctx.guarded && ld_allows_c_fallback(ctx.mi)) {
-				if ld_guarded_depth > 0 {
+				if ld_guarded_depth > 0 && ld_guarded_allow_c {
 					ld_guarded_abort = true
 					return -1
 				}
@@ -3718,17 +3758,26 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 				}
 			}
 		}
-		if (ctx.guarded || ctx.func != 0 || .Lazy in nodes[stmt].flags) && ld_allows_c_fallback(ctx.mi) && ld_guarded_depth == 0 {
-			loaded_idx := ld_load_guarded(id, found_file, cur, nodes[stmt].pos)
+		guarded_allow_c := ld_allows_c_fallback(ctx.mi)
+		if ld_guarded_depth == 0 && (ctx.guarded || ((ctx.func != 0 || .Lazy in nodes[stmt].flags) && guarded_allow_c)) {
+			loaded_idx, missing_ext := ld_load_guarded(id, found_file, cur, nodes[stmt].pos, guarded_allow_c)
 			if loaded_idx < 0 {
+				if missing_ext >= 0 {
+					ext_missing_note(EXT_RT_UNITS[missing_ext], ext_probe_unit(EXT_RT_UNITS[missing_ext]))
+					site.ext_missing = missing_ext + 1
+				}
 				if ctx.guarded {
 					ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", prefix))
 				} else {
 					if ctx.func == 0 && .Lazy in nodes[stmt].flags {
 						site.lazy_deferred = true
 					}
-					ld_lib_note(ld_modules[ctx.mi].path, prefix)
-					ld_site_fail(site, "ImportError", fmt.aprintf("'%s' requires a C extension module and canopy compiles pure Python only", prefix))
+					if missing_ext >= 0 {
+						ld_site_fail(site, "ImportError", ext_missing_short_msg(EXT_RT_UNITS[missing_ext], ext_probe_unit(EXT_RT_UNITS[missing_ext])))
+					} else {
+						ld_lib_note(ld_modules[ctx.mi].path, prefix)
+						ld_site_fail(site, "ImportError", fmt.aprintf("'%s' requires a C extension module and canopy compiles pure Python only", prefix))
+					}
 				}
 				return -1
 			}
@@ -3818,6 +3867,32 @@ ld_resolve_import_item :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, dotted: u
 		return
 	}
 	if ld_native_text(text) {
+		if ext, ext_idx, is_ext := ext_unit_for_native_mod(text); is_ext {
+			probe := ext_probe_unit(ext)
+			if !probe.available {
+				bound := alias if alias != 0 else dotted
+				if ctx.guarded {
+					ext_missing_note(ext, probe)
+					site.ext_missing = ext_idx + 1
+					ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", text))
+					append(&site.unbound, bound)
+					return
+				}
+				if ld_guarded_depth > 0 {
+					ld_guarded_abort = true
+					ld_guarded_missing_ext = ext_idx
+					return
+				}
+				if ctx.func != 0 && ld_allows_c_fallback(ctx.mi) {
+					ext_missing_note(ext, probe)
+					site.ext_missing = ext_idx + 1
+					ld_site_fail(site, "ImportError", ext_missing_short_msg(ext, probe))
+					append(&site.unbound, bound)
+					return
+				}
+				fatal(nodes[stmt].pos, "%s", ext_missing_fatal_msg(text, ext, probe))
+			}
+		}
 		bound := alias if alias != 0 else dotted
 		append(&site.binds, Ld_Bind{kind = .Native, name = bound, native = dotted, alias = alias})
 		return
@@ -3911,6 +3986,39 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 		return
 	}
 	if nd.b == 0 && (ld_native_text(text) || (text == "typing" && ld_is_static_typing_from(ctx, stmt, site))) {
+		if ext, ext_idx, is_ext := ext_unit_for_native_mod(text); is_ext {
+			probe := ext_probe_unit(ext)
+			if !probe.available {
+				if ctx.guarded {
+					ext_missing_note(ext, probe)
+					site.ext_missing = ext_idx + 1
+					ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", text))
+					if nd.d != 1 {
+						for i := 0; i + 1 < len(names); i += 2 {
+							append(&site.unbound, names[i + 1] if names[i + 1] != 0 else names[i])
+						}
+					}
+					return
+				}
+				if ld_guarded_depth > 0 {
+					ld_guarded_abort = true
+					ld_guarded_missing_ext = ext_idx
+					return
+				}
+				if ctx.func != 0 && ld_allows_c_fallback(ctx.mi) {
+					ext_missing_note(ext, probe)
+					site.ext_missing = ext_idx + 1
+					ld_site_fail(site, "ImportError", ext_missing_short_msg(ext, probe))
+					if nd.d != 1 {
+						for i := 0; i + 1 < len(names); i += 2 {
+							append(&site.unbound, names[i + 1] if names[i + 1] != 0 else names[i])
+						}
+					}
+					return
+				}
+				fatal(nodes[stmt].pos, "%s", ext_missing_fatal_msg(text, ext, probe))
+			}
+		}
 		native := intern(text)
 		if nd.d == 1 {
 			if text == "math" {
@@ -4012,7 +4120,7 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 						}
 						return
 					}
-					if ld_guarded_depth > 0 {
+					if ld_guarded_depth > 0 && ld_guarded_allow_c {
 						ld_guarded_abort = true
 						return
 					}
@@ -4026,14 +4134,24 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 					}
 					fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only (in a third-party module, an import inside try/except ImportError runs the except branch instead)", intern_get(sub_id), intern_get(sub_id), sub_found.path)
 				} else if sub_found.kind != .None {
-					if (ctx.guarded || ctx.func != 0) && ld_allows_c_fallback(ctx.mi) && ld_guarded_depth == 0 {
-						sub_idx = ld_load_guarded(sub_id, sub_found, target, nodes[stmt].pos)
+					sub_allow_c := ld_allows_c_fallback(ctx.mi)
+					if ld_guarded_depth == 0 && (ctx.guarded || (ctx.func != 0 && sub_allow_c)) {
+						missing_ext: int
+						sub_idx, missing_ext = ld_load_guarded(sub_id, sub_found, target, nodes[stmt].pos, sub_allow_c)
 						if sub_idx < 0 {
+							if missing_ext >= 0 {
+								ext_missing_note(EXT_RT_UNITS[missing_ext], ext_probe_unit(EXT_RT_UNITS[missing_ext]))
+								site.ext_missing = missing_ext + 1
+							}
 							if ctx.guarded {
 								ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", intern_get(sub_id)))
 							} else {
-								ld_lib_note(ld_modules[ctx.mi].path, intern_get(sub_id))
-								ld_site_fail(site, "ImportError", fmt.aprintf("'%s' requires a C extension module and canopy compiles pure Python only", intern_get(sub_id)))
+								if missing_ext >= 0 {
+									ld_site_fail(site, "ImportError", ext_missing_short_msg(EXT_RT_UNITS[missing_ext], ext_probe_unit(EXT_RT_UNITS[missing_ext])))
+								} else {
+									ld_lib_note(ld_modules[ctx.mi].path, intern_get(sub_id))
+									ld_site_fail(site, "ImportError", fmt.aprintf("'%s' requires a C extension module and canopy compiles pure Python only", intern_get(sub_id)))
+								}
 							}
 							for j := i; j + 1 < len(names); j += 2 {
 								append(&site.unbound, names[j + 1] if names[j + 1] != 0 else names[j])
@@ -6571,6 +6689,8 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_dir_cache)
 	ld_guarded_depth = 0
 	ld_guarded_abort = false
+	ld_guarded_allow_c = false
+	ld_guarded_missing_ext = -1
 	clear(&ld_modules)
 	clear(&ld_by_name)
 	clear(&ld_stmt_info)

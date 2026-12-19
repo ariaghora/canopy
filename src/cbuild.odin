@@ -20,6 +20,7 @@ import "core:crypto/sha2"
 
 Cc_Job :: struct {
 	module:  int, // index into the units, or -1 for the runtime
+	ext_unit: int, // 1..len(EXT_RT_UNITS) for an external runtime TU, 0 otherwise
 	label:   string,
 	args:    []string, // the arguments after the C compiler's name
 	object:  string, // the file the job writes
@@ -372,7 +373,7 @@ queue_runtime_jobs :: proc(
 		args := make([dynamic]string)
 		append(&args, ..RT_CC_FLAGS[:])
 		for ext in active_ext {
-			ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
+			ef := ext_flags_for_unit(ext)
 			append(&args, strings.concatenate({"-D", ext.define}))
 			append(&args, ..ef.cflags)
 			append_unique_flags(&ext_libs, ef.libs)
@@ -434,7 +435,8 @@ queue_runtime_jobs :: proc(
 	}
 	for ext in active_ext {
 		u := ext.unit
-		ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
+		_, ext_idx, _ := ext_unit_for_native_mod(ext.native_mod)
+		ef := ext_flags_for_unit(ext)
 		append_unique_flags(&ext_libs, ef.libs)
 		cc_flags := make([dynamic]string)
 		append(&cc_flags, ..RT_CC_FLAGS[:])
@@ -463,13 +465,14 @@ queue_runtime_jobs :: proc(
 		append(&args, ..cc_flags[:])
 		append(&args, strings.concatenate({rt_dir, "/", u.src}), "-I", rt_dir, "-o", obj)
 		append(jobs, Cc_Job {
-			module = -1,
-			label  = u.src,
-			args   = args[:],
-			object = obj,
-			key    = key,
-			log    = fmt.aprintf("%s/%s.log", tmp, u.name),
-			size   = size,
+			module   = -1,
+			ext_unit = ext_idx + 1 if ext_idx >= 0 else 0,
+			label    = u.src,
+			args     = args[:],
+			object   = obj,
+			key      = key,
+			log      = fmt.aprintf("%s/%s.log", tmp, u.name),
+			size     = size,
 		})
 	}
 	if pybridge_enabled {
@@ -727,6 +730,41 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 		cache_store_batch(cache_dir, jobs[:])
 	}
 	if failed {
+		active_ext := ext_active_units()
+		ext_failed := false
+		ext_failed_idx := -1
+		for job in jobs {
+			if job.ok {
+				continue
+			}
+			if job.ext_unit > 0 && job.ext_unit <= len(EXT_RT_UNITS) {
+				idx := job.ext_unit - 1
+				ext_invalidate_probe_cache(EXT_RT_UNITS[idx].native_mod)
+				if !ext_failed {
+					ext_failed = true
+					ext_failed_idx = idx
+				}
+			} else if job.module == -1 && len(active_ext) > 0 {
+				if is_ext_err, matched_idx := cc_log_is_ext_lib_error(job.log, active_ext[:], ext_libs[:]); is_ext_err {
+					if matched_idx >= 0 {
+						ext_invalidate_probe_cache(EXT_RT_UNITS[matched_idx].native_mod)
+					} else {
+						for ext in active_ext {
+							ext_invalidate_probe_cache(ext.native_mod)
+						}
+					}
+					if !ext_failed {
+						ext_failed = true
+						ext_failed_idx = matched_idx
+					}
+				}
+			}
+		}
+		if ext_failed && start_error == "" {
+			split_job_failed = false
+			cc_show_logs(jobs[:])
+			return ext_build_fail_msg(ext_failed_idx, active_ext[:], "compile"), false
+		}
 		split_job_failed = start_error == ""
 		if strict {
 			if !split_quiet || start_error != "" {
@@ -757,6 +795,20 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	}
 	_ = cc_job_poll(&link, -1)
 	if !link.ok {
+		active_ext := ext_active_units()
+		if len(active_ext) > 0 {
+			if is_ext_err, matched_idx := cc_log_is_ext_lib_error(link.log, active_ext[:], ext_libs[:]); is_ext_err {
+				if matched_idx >= 0 {
+					ext_invalidate_probe_cache(EXT_RT_UNITS[matched_idx].native_mod)
+				} else {
+					for ext in active_ext {
+						ext_invalidate_probe_cache(ext.native_mod)
+					}
+				}
+				cc_show_logs({link})
+				return ext_build_fail_msg(matched_idx, active_ext[:], "link"), false
+			}
+		}
 		if strict {
 			cc_show_logs({link})
 			return "the link failed", false

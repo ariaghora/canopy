@@ -369,6 +369,11 @@ runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (
 		cache_store_batch(cache_dir, jobs[:], "rt")
 	}
 	if failed {
+		for job in jobs {
+			if !job.ok && job.ext_unit > 0 && job.ext_unit <= len(EXT_RT_UNITS) {
+				ext_invalidate_probe_cache(EXT_RT_UNITS[job.ext_unit - 1].native_mod)
+			}
+		}
 		return nil, nil, start_error if start_error != "" else "the C compiler failed"
 	}
 	return rt_objects, ext_libs, ""
@@ -504,9 +509,11 @@ main :: proc() {
 		return
 	}
 	pybridge_init(opts)
+	ext_probe_init(opts.cc)
 	_ = load_user_modules_and_flatten(opts.input, opts.paths[:])
 	progress_parsed()
 	lib_notes_report()
+	ext_missing_notes_report()
 
 	w_warn_options = Warn_Options{off = opts.w_off, error = opts.w_error, mixed = opts.w_mixed}
 	progress_stage_begin("checking")
