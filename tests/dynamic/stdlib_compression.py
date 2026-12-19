@@ -82,7 +82,8 @@ ti_orig = tarfile.TarInfo("dir/check.bin")
 ti_orig.size = len(raw)
 ti_orig.mtime = 1700000000
 ti_copy = copy.copy(ti_orig)
-print("tarinfo_copy:", ti_copy.name, ti_copy.size, ti_copy.mtime, ti_copy is not ti_orig)
+ti_copy.size = 999
+print("tarinfo_copy:", ti_copy.name, ti_orig.size, ti_copy.size, ti_copy.mtime)
 
 for mode_ext in ["", "gz", "bz2", "xz"]:
     tbuf = io.BytesIO()
