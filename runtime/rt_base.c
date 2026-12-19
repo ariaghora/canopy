@@ -3,14 +3,436 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
-int rt_depth = 1;                       /* the module body is frame 1 */
+rt_atomic_int rt_mt_active = 0;
+rt_atomic_int rt_gc_stw_req = 0;
+
+rt_thread_state rt_main_tls = {
+    .depth = 1,
+    .cur_exc = RT_VAL_NONE_INIT,
+    .handled = RT_VAL_NONE_INIT,
+    .aug_a = RT_VAL_NONE_INIT,
+    .aug_b = RT_VAL_NONE_INIT,
+    .ctx_current = RT_VAL_NONE_INIT,
+    .local_dict = RT_VAL_NONE_INIT,
+    .pending_exc = RT_VAL_NONE_INIT,
+    .ident = 1,
+    .native_id = 1,
+    .is_main = 1,
+};
+
+static _Thread_local rt_thread_state *rt_tls_slot = NULL;
+
+rt_thread_state *rt_tls_cur(void)
+{
+    rt_thread_state *ts = rt_tls_slot;
+    return ts ? ts : &rt_main_tls;
+}
+
+rt_thread_state *rt_threads_head = NULL;
+
+#if defined(__unix__) || defined(__APPLE__)
+static pthread_mutex_t rt_stw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rt_stw_cond = PTHREAD_COND_INITIALIZER;
+static int rt_stw_in_progress = 0;
+
+rt_rlock rt_io_lock = RT_RLOCK_INIT;
+rt_rlock rt_name_lock = RT_RLOCK_INIT;
+rt_rlock rt_shape_lock = RT_RLOCK_INIT;
+rt_rlock rt_mro_lock = RT_RLOCK_INIT;
+rt_rlock rt_sbuf_lock = RT_RLOCK_INIT;
+
+#define RT_OBJ_STRIPES 512u
+#define RT_IC_STRIPES  64u
+typedef struct { rt_rlock lk; char _pad[64]; } rt_padded_rlock;
+static rt_padded_rlock rt_obj_stripes[RT_OBJ_STRIPES];
+static rt_padded_rlock rt_ic_stripes[RT_IC_STRIPES];
+static int rt_stripes_inited = 0;
+
+static void rt_stripes_init(void)
+{
+    if (rt_stripes_inited) return;
+    for (size_t i = 0; i < RT_OBJ_STRIPES; i++) {
+        pthread_mutex_init(&rt_obj_stripes[i].lk.mu, NULL);
+        RT_ATOMIC_STORE_RELAXED(&rt_obj_stripes[i].lk.owner, 0);
+        rt_obj_stripes[i].lk.depth = 0;
+    }
+    for (size_t i = 0; i < RT_IC_STRIPES; i++) {
+        pthread_mutex_init(&rt_ic_stripes[i].lk.mu, NULL);
+        RT_ATOMIC_STORE_RELAXED(&rt_ic_stripes[i].lk.owner, 0);
+        rt_ic_stripes[i].lk.depth = 0;
+    }
+    rt_stripes_inited = 1;
+}
+#else
+rt_rlock rt_io_lock = RT_RLOCK_INIT;
+rt_rlock rt_name_lock = RT_RLOCK_INIT;
+rt_rlock rt_shape_lock = RT_RLOCK_INIT;
+rt_rlock rt_mro_lock = RT_RLOCK_INIT;
+rt_rlock rt_sbuf_lock = RT_RLOCK_INIT;
+#endif
+
+int64_t rt_os_thread_ident(void)
+{
+#if defined(__unix__) || defined(__APPLE__)
+    uintptr_t p = (uintptr_t)pthread_self();
+    int64_t id = (int64_t)(p & UINT64_C(0x00007FFFFFFFFFFF));
+    return id > 0 ? id : 1;
+#else
+    return 1;
+#endif
+}
+
+int64_t rt_os_native_tid(void)
+{
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    if (pthread_threadid_np(NULL, &tid) == 0 && tid > 0) return (int64_t)(tid & UINT64_C(0x00007FFFFFFFFFFF));
+    return rt_os_thread_ident();
+#elif defined(__unix__)
+    return rt_os_thread_ident();
+#else
+    return 1;
+#endif
+}
+
+void rt_mt_enable(void)
+{
+    if (rt_mt_is_active()) return;
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_mutex_lock(&rt_stw_mu);
+    if (!rt_mt_is_active()) {
+        rt_stripes_init();
+        if (!rt_main_tls.registered) {
+            rt_tls_slot = &rt_main_tls;
+            rt_main_tls.registered = 1;
+            rt_main_tls.next = rt_threads_head;
+            if (rt_threads_head) rt_threads_head->prev = &rt_main_tls;
+            rt_threads_head = &rt_main_tls;
+        }
+        RT_ATOMIC_STORE_REL(&rt_mt_active, 1);
+    }
+    pthread_mutex_unlock(&rt_stw_mu);
+#endif
+}
+
+void rt_thread_register(rt_thread_state *ts, const void *stack_anchor, size_t stack_bytes)
+{
+    memset(ts, 0, sizeof *ts);
+    ts->depth = 1;
+    ts->cur_exc = rt_val_none();
+    ts->handled = rt_val_none();
+    ts->aug_a = rt_val_none();
+    ts->aug_b = rt_val_none();
+    ts->ctx_current = rt_val_none();
+    ts->local_dict = rt_val_none();
+    ts->pending_exc = rt_val_none();
+    ts->ident = rt_os_thread_ident();
+    ts->native_id = rt_os_native_tid();
+    ts->stack_base = (uintptr_t)stack_anchor;
+    ts->stack_top = (uintptr_t)stack_anchor;
+    if (stack_bytes > ((size_t)128 << 10) && ts->stack_top > stack_bytes) {
+        size_t margin = (size_t)128 << 10;
+        ts->stack_floor = ts->stack_top - (uintptr_t)(stack_bytes - margin);
+    }
+    ts->gc_mcache = rt_gc_mcache_alloc();
+    rt_tls_slot = ts;
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_mutex_lock(&rt_stw_mu);
+    while (rt_stw_in_progress) {
+        pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+    }
+    ts->registered = 1;
+    RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_RUNNING);
+    ts->next = rt_threads_head;
+    ts->prev = NULL;
+    if (rt_threads_head) rt_threads_head->prev = ts;
+    rt_threads_head = ts;
+    pthread_mutex_unlock(&rt_stw_mu);
+#else
+    ts->registered = 1;
+#endif
+}
+
+void rt_thread_unregister(rt_thread_state *ts)
+{
+    if (!ts) return;
+    rt_locks_unwind_to(0);
+    if (ts->gc_mcache) {
+        rt_gc_mcache_release(ts->gc_mcache);
+        ts->gc_mcache = NULL;
+    }
+    if (ts->sb.p) {
+        free(ts->sb.p);
+        ts->sb.p = NULL;
+        ts->sb.len = 0;
+        ts->sb.cap = 0;
+    }
+    if (ts->repr_stack) {
+        free(ts->repr_stack);
+        ts->repr_stack = NULL;
+        ts->repr_cap = 0;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_mutex_lock(&rt_stw_mu);
+    while (rt_stw_in_progress) {
+        RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_SAFE);
+        pthread_cond_broadcast(&rt_stw_cond);
+        pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+    }
+    if (ts->registered) {
+        if (ts->prev) ts->prev->next = ts->next;
+        else rt_threads_head = ts->next;
+        if (ts->next) ts->next->prev = ts->prev;
+        ts->prev = NULL;
+        ts->next = NULL;
+        ts->registered = 0;
+    }
+    pthread_cond_broadcast(&rt_stw_cond);
+    pthread_mutex_unlock(&rt_stw_mu);
+#endif
+    rt_tls_slot = NULL;
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+static void rt_gc_safepoint_body(rt_thread_state *ts, const void *regs_ptr, size_t regs_size)
+{
+    memcpy(&ts->gc_regs, regs_ptr, regs_size);
+    ts->gc_sp = (uintptr_t)regs_ptr;
+    pthread_mutex_lock(&rt_stw_mu);
+    RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_SAFE);
+    pthread_cond_broadcast(&rt_stw_cond);
+    while (rt_stw_in_progress) {
+        pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+    }
+    RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_RUNNING);
+    pthread_mutex_unlock(&rt_stw_mu);
+}
+static void (*volatile rt_gc_safepoint_body_fn)(rt_thread_state *, const void *, size_t) = rt_gc_safepoint_body;
+
+void rt_gc_safepoint_slow(void)
+{
+    if (!rt_mt_is_active()) return;
+    rt_thread_state *ts = rt_tls_cur();
+    if (!ts || !ts->registered) return;
+    jmp_buf regs;
+    memset(&regs, 0, sizeof regs);
+    if (RT_SETJMP(regs) != 0) return;
+    rt_gc_safepoint_body_fn(ts, &regs, sizeof regs);
+}
+
+static void rt_gc_detach_body(rt_thread_state *ts, const void *regs_ptr, size_t regs_size, uintptr_t sp_anchor)
+{
+    memcpy(&ts->gc_regs, regs_ptr, regs_size);
+    uintptr_t raddr = (uintptr_t)regs_ptr;
+    if (ts->stack_base && sp_anchor) {
+        if (raddr < ts->stack_base) ts->gc_sp = raddr < sp_anchor ? raddr : sp_anchor;
+        else ts->gc_sp = raddr > sp_anchor ? raddr : sp_anchor;
+    } else {
+        ts->gc_sp = raddr;
+    }
+    RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_SAFE);
+    if (RT_ATOMIC_LOAD_SC(&rt_gc_stw_req)) {
+        pthread_mutex_lock(&rt_stw_mu);
+        pthread_cond_broadcast(&rt_stw_cond);
+        pthread_mutex_unlock(&rt_stw_mu);
+    }
+}
+static void (*volatile rt_gc_detach_body_fn)(rt_thread_state *, const void *, size_t, uintptr_t) = rt_gc_detach_body;
+
+void rt_gc_detach_enter(rt_gc_detach_guard *g)
+{
+    if (!rt_mt_is_active()) { g->active = 0; return; }
+    rt_thread_state *ts = rt_tls_cur();
+    if (!ts || !ts->registered || RT_ATOMIC_LOAD_RELAXED(&ts->gc_state) == RT_GC_SAFE) {
+        g->active = 0;
+        return;
+    }
+    g->active = 1;
+    jmp_buf regs;
+    memset(&regs, 0, sizeof regs);
+    if (RT_SETJMP(regs) != 0) return;
+    rt_gc_detach_body_fn(ts, &regs, sizeof regs, (uintptr_t)g);
+}
+
+void rt_gc_detach_leave(rt_gc_detach_guard *g)
+{
+    if (!g->active) return;
+    g->active = 0;
+    rt_thread_state *ts = rt_tls_cur();
+    if (!ts) return;
+    RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_RUNNING);
+    if (RT_ATOMIC_LOAD_SC(&rt_gc_stw_req)) {
+        pthread_mutex_lock(&rt_stw_mu);
+        RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_SAFE);
+        pthread_cond_broadcast(&rt_stw_cond);
+        while (rt_stw_in_progress) {
+            pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+        }
+        RT_ATOMIC_STORE_SC(&ts->gc_state, RT_GC_RUNNING);
+        pthread_mutex_unlock(&rt_stw_mu);
+    }
+}
+
+int rt_stw_begin(const void *regs_ptr, size_t regs_size)
+{
+    rt_thread_state *self = rt_tls_cur();
+    pthread_mutex_lock(&rt_stw_mu);
+    if (rt_stw_in_progress) {
+        if (self && regs_ptr) {
+            memcpy(&self->gc_regs, regs_ptr, regs_size);
+            self->gc_sp = (uintptr_t)regs_ptr;
+        }
+        if (self) RT_ATOMIC_STORE_SC(&self->gc_state, RT_GC_SAFE);
+        pthread_cond_broadcast(&rt_stw_cond);
+        while (rt_stw_in_progress) {
+            pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+        }
+        if (self) RT_ATOMIC_STORE_SC(&self->gc_state, RT_GC_RUNNING);
+        pthread_mutex_unlock(&rt_stw_mu);
+        return 0;
+    }
+    rt_stw_in_progress = 1;
+    RT_ATOMIC_STORE_SC(&rt_gc_stw_req, 1);
+    for (;;) {
+        int all_safe = 1;
+        for (rt_thread_state *t = rt_threads_head; t; t = t->next) {
+            if (t == self) continue;
+            if (RT_ATOMIC_LOAD_SC(&t->gc_state) != RT_GC_SAFE) {
+                all_safe = 0;
+                break;
+            }
+        }
+        if (all_safe) break;
+        pthread_cond_wait(&rt_stw_cond, &rt_stw_mu);
+    }
+    pthread_mutex_unlock(&rt_stw_mu);
+    return 1;
+}
+
+void rt_stw_end(void)
+{
+    pthread_mutex_lock(&rt_stw_mu);
+    RT_ATOMIC_STORE_SC(&rt_gc_stw_req, 0);
+    rt_stw_in_progress = 0;
+    pthread_cond_broadcast(&rt_stw_cond);
+    pthread_mutex_unlock(&rt_stw_mu);
+}
+
+void rt_lock_acquire(rt_rlock *lk)
+{
+    if (!rt_mt_is_active()) return;
+    rt_thread_state *ts = rt_tls_cur();
+    uintptr_t me = (uintptr_t)ts;
+    if (RT_ATOMIC_LOAD_RELAXED(&lk->owner) == me) {
+        lk->depth++;
+    } else {
+        if (pthread_mutex_trylock(&lk->mu) != 0) {
+            rt_gc_detach_guard g;
+            rt_gc_detach_enter(&g);
+            pthread_mutex_lock(&lk->mu);
+            rt_gc_detach_leave(&g);
+        }
+        RT_ATOMIC_STORE_REL(&lk->owner, me);
+        lk->depth = 1;
+    }
+    if (ts && ts->held_locks_n < 64) {
+        ts->held_locks[ts->held_locks_n++] = lk;
+    }
+}
+
+static void rt_lock_release_raw(rt_rlock *lk)
+{
+    if (lk->depth > 1) {
+        lk->depth--;
+        return;
+    }
+    lk->depth = 0;
+    RT_ATOMIC_STORE_REL(&lk->owner, 0);
+    pthread_mutex_unlock(&lk->mu);
+}
+
+void rt_lock_release(rt_rlock *lk)
+{
+    if (!rt_mt_is_active()) return;
+    rt_thread_state *ts = rt_tls_cur();
+    if (ts && ts->held_locks_n > 0 && ts->held_locks[ts->held_locks_n - 1] == lk) {
+        ts->held_locks_n--;
+    } else if (ts) {
+        for (int i = ts->held_locks_n - 1; i >= 0; i--) {
+            if (ts->held_locks[i] == lk) {
+                memmove(&ts->held_locks[i], &ts->held_locks[i + 1], (size_t)(ts->held_locks_n - 1 - i) * sizeof(void *));
+                ts->held_locks_n--;
+                break;
+            }
+        }
+    }
+    rt_lock_release_raw(lk);
+}
+
+void rt_locks_unwind_to(int target_n)
+{
+    if (!rt_mt_is_active()) return;
+    rt_thread_state *ts = rt_tls_cur();
+    if (!ts) return;
+    while (ts->held_locks_n > target_n) {
+        rt_rlock *lk = (rt_rlock *)ts->held_locks[--ts->held_locks_n];
+        if (lk) rt_lock_release_raw(lk);
+    }
+}
+
+static inline size_t rt_obj_stripe_idx(const void *p)
+{
+    uintptr_t x = (uintptr_t)p;
+    return (size_t)(((x >> 4) ^ (x >> 13)) & (RT_OBJ_STRIPES - 1u));
+}
+
+void rt_obj_lock(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    rt_lock_acquire(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
+}
+
+void rt_obj_unlock(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    rt_lock_release(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
+}
+
+void rt_ic_lock(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    uintptr_t x = (uintptr_t)p;
+    rt_lock_acquire(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
+}
+
+void rt_ic_unlock(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    uintptr_t x = (uintptr_t)p;
+    rt_lock_release(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
+}
+#else
+void rt_gc_safepoint_slow(void) {}
+void rt_gc_detach_enter(rt_gc_detach_guard *g) { g->active = 0; }
+void rt_gc_detach_leave(rt_gc_detach_guard *g) { g->active = 0; }
+int rt_stw_begin(const void *regs_ptr, size_t regs_size) { (void)regs_ptr; (void)regs_size; return 1; }
+void rt_stw_end(void) {}
+void rt_lock_acquire(rt_rlock *lk) { (void)lk; }
+void rt_lock_release(rt_rlock *lk) { (void)lk; }
+void rt_locks_unwind_to(int target_n) { (void)target_n; }
+void rt_obj_lock(const void *p) { (void)p; }
+void rt_obj_unlock(const void *p) { (void)p; }
+void rt_ic_lock(const void *p) { (void)p; }
+void rt_ic_unlock(const void *p) { (void)p; }
+#endif
+
 void (*rt_fail_hook)(const char *error_name, const char *message);
 
 /* Plain C11 decoupling hooks for optional subsystems (NULL until that subsystem initializes). */
-uintptr_t rt_gc_stack_base;
-void rt_gc_set_stack_base(const void *p) { rt_gc_stack_base = (uintptr_t)p; }
+void rt_gc_set_stack_base(const void *p) { rt_tls_get()->stack_base = (uintptr_t)p; }
 void (*rt_throw_hook)(const char *name, const char *msg, int64_t len);
 const char *(*rt_attr_err_suffix_hook)(const char *msg, char *buf, size_t cap);
 void (*rt_io_flush_stdout_hook)(void);
@@ -32,8 +454,6 @@ const rt_complex_ops_t *rt_complex_ops;
 const rt_typing_ops_t *rt_typing_ops;
 const rt_pybridge_ops_t *rt_pybridge_ops;
 bool (*rt_ctypes_get_buf)(rt_val v, unsigned char **p, int64_t *len, int *ro);
-rt_val rt_cls_ns_stack[64];
-int rt_cls_ns_top;
 int rt_finalizing;
 rt_val rt_agen_firstiter = RT_VAL_NONE_INIT;
 rt_val rt_agen_finalizer = RT_VAL_NONE_INIT;
@@ -49,31 +469,33 @@ int io_stdout_dirty;
 
 void out_flush(void)
 {
+    rt_lock_acquire(&rt_io_lock);
     if (io_stdout_dirty && rt_io_flush_stdout_hook) rt_io_flush_stdout_hook();
     if (out_len) {
         fwrite(out_buf, 1, out_len, stdout);
         out_len = 0;
     }
     fflush(stdout);
+    rt_lock_release(&rt_io_lock);
 }
 
 void rt_flush_stdout(void) { out_flush(); }
 
 void out_bytes(const char *p, size_t n)
 {
+    rt_lock_acquire(&rt_io_lock);
     if (io_stdout_dirty && rt_io_flush_stdout_hook) rt_io_flush_stdout_hook();
     if (n > OUT_SIZE - out_len) {
         if (out_len) { fwrite(out_buf, 1, out_len, stdout); out_len = 0; }
-        if (n >= OUT_SIZE) { fwrite(p, 1, n, stdout); return; }
+        if (n >= OUT_SIZE) { fwrite(p, 1, n, stdout); rt_lock_release(&rt_io_lock); return; }
     }
     memcpy(out_buf + out_len, p, n);
     out_len += n;
+    rt_lock_release(&rt_io_lock);
 }
 
 /* Stack guard: on macOS / Linux the default soft stack limit is 8 MB, enough for 1000 frames of an ordinary Python function,
  * and rt_stack_floor stops functions with huge frames cleanly with RecursionError before the C stack overflows. */
-uintptr_t rt_stack_floor;
-static uintptr_t rt_stack_top;
 
 static void stack_setup(void)
 {
@@ -95,23 +517,31 @@ static void stack_setup(void)
     if (have > want) have = want;
     char probe;
     uintptr_t top = (uintptr_t)&probe;
-    rt_stack_top = top;
+    rt_main_tls.stack_top = top;
     uint64_t usable = have > margin + ((uint64_t)64 << 10) ? have - margin - ((uint64_t)64 << 10) : 0;
-    rt_stack_floor = usable && top > usable ? top - (uintptr_t)usable : 0;
+    rt_main_tls.stack_floor = usable && top > usable ? top - (uintptr_t)usable : 0;
 #endif
 }
-
-int rt_nest;
 
 void rt_init(void)
 {
     char probe = 0;
-    rt_depth = 1;
-    rt_nest = 0;
+    rt_tls_slot = &rt_main_tls;
+    rt_main_tls.depth = 1;
+    rt_main_tls.nest = 0;
+    rt_main_tls.ident = rt_os_thread_ident();
+    rt_main_tls.native_id = rt_os_native_tid();
+    rt_main_tls.is_main = 1;
     out_len = 0;
     io_stdout_dirty = 0;
     stack_setup();
     rt_gc_set_stack_base(&probe);
+    if (!rt_main_tls.registered) {
+        rt_main_tls.registered = 1;
+        rt_main_tls.next = rt_threads_head;
+        if (rt_threads_head) rt_threads_head->prev = &rt_main_tls;
+        rt_threads_head = &rt_main_tls;
+    }
 }
 
 void rt_run_main(void (*fn)(int, char **), int argc, char **argv)
@@ -205,16 +635,15 @@ void rt_fail_str(const char *name, rt_str m)
     rt_throw_dispatch(name, buf, m.len);
 }
 
-const char *rt_stack_what;
-
 void rt_recursion_fail(void)
 {
-    const char *what = rt_stack_what;
-    rt_stack_what = NULL;
+    rt_thread_state *ts = rt_tls_get();
+    const char *what = ts->stack_what;
+    ts->stack_what = NULL;
     if (what) {
         char probe;
         uintptr_t here = (uintptr_t)&probe;
-        long used = rt_stack_top > here ? (long)((rt_stack_top - here) >> 10) : 0;
+        long used = ts->stack_top > here ? (long)((ts->stack_top - here) >> 10) : 0;
         rt_fail_fmt("RecursionError", "Stack overflow (used %ld kB)%s", used, what);
     }
     rt_fail("RecursionError", "maximum recursion depth exceeded");

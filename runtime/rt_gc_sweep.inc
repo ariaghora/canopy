@@ -4,20 +4,29 @@
 
 static void gc_collect_body(int scan_stack, int run_finalizers, int force_major, const void *regs_ptr, size_t regs_size)
 {
-    if (gc_collecting) return;
+    int stw_held = 0;
+    if (rt_mt_is_active()) {
+        if (!rt_stw_begin(regs_ptr, regs_size)) return;
+        stw_held = 1;
+    }
+    if (gc_collecting) {
+        if (stw_held) rt_stw_end();
+        return;
+    }
     gc_collecting = 1;
     gc_flush_bins();
     if (gc_imm_dirty) force_major = 1;
     int is_major = force_major || !rt_gc_gen_active || gc_live_bytes >= gc_major_threshold || gc_minor_count >= GC_MAX_MINORS;
-    if (is_major) gc_imm_dirty = (gc_imm_depth > 0);
-    else if (gc_imm_depth > 0) gc_imm_dirty = 1;
+    int imm_d = RT_ATOMIC_LOAD_RELAXED(&gc_imm_depth);
+    if (is_major) gc_imm_dirty = (imm_d > 0);
+    else if (imm_d > 0) gc_imm_dirty = 1;
     if (is_major) {
         for (gc_page *p = gc_all_pages; p; p = p->h.next_all) {
             size_t nwords = ((size_t)p->h.nslots + 63u) >> 6;
             p->h.on_queue = 0;
             p->h.on_rem = 0;
             p->h.dirty_cards = 0;
-            p->h.wb_skip = ~0ULL;
+            RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, ~0ULL);
             p->h.has_old = 0;
             p->h.has_cons_old = 0;
             if (!p->h.atomic) {
@@ -112,10 +121,11 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
         gc_init_scan_ctx(&rctx);
         if (rctx.span != 0u) gc_scan_remembered(&rctx);
     }
-    /* Mark from saved registers, caller stack (above regs), and static/runtime roots */
-    if (scan_stack && rt_gc_stack_base && regs_ptr) {
+    /* Mark from saved registers, caller stack (all live threads), and per-thread roots */
+    rt_thread_state *self_ts = rt_tls_get();
+    if (scan_stack && self_ts->stack_base && regs_ptr) {
         gc_scan_range(regs_ptr, regs_size);
-        uintptr_t base = rt_gc_stack_base;
+        uintptr_t base = self_ts->stack_base;
         uintptr_t rlo = (uintptr_t)regs_ptr;
         uintptr_t rhi = rlo + regs_size;
         uintptr_t lo = rlo < base ? rhi : base;
@@ -123,6 +133,40 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
         lo = (lo + sizeof(uintptr_t) - 1u) & ~(sizeof(uintptr_t) - 1u);
         hi = hi & ~(sizeof(uintptr_t) - 1u);
         if (hi > lo) gc_scan_range((const void *)lo, (size_t)(hi - lo));
+    }
+    if (rt_threads_head) {
+        for (rt_thread_state *t = rt_threads_head; t; t = t->next) {
+            if (t != self_ts && scan_stack && t->stack_base && t->gc_sp) {
+                gc_scan_range(&t->gc_regs, sizeof t->gc_regs);
+                uintptr_t base = t->stack_base;
+                uintptr_t sp = t->gc_sp;
+                uintptr_t lo = sp < base ? sp : base;
+                uintptr_t hi = sp < base ? base : sp;
+                lo = (lo + sizeof(uintptr_t) - 1u) & ~(sizeof(uintptr_t) - 1u);
+                hi = hi & ~(sizeof(uintptr_t) - 1u);
+                if (hi > lo) gc_scan_range((const void *)lo, (size_t)(hi - lo));
+            }
+            gc_mark_ptr((uintptr_t)t->cur_exc.bits);
+            gc_mark_ptr((uintptr_t)t->handled.bits);
+            gc_mark_ptr((uintptr_t)t->aug_a.bits);
+            gc_mark_ptr((uintptr_t)t->aug_b.bits);
+            gc_mark_ptr((uintptr_t)t->ctx_current.bits);
+            gc_mark_ptr((uintptr_t)t->local_dict.bits);
+            gc_mark_ptr((uintptr_t)t->pending_exc.bits);
+            if (t->cls_ns_top > 0) gc_scan_range(t->cls_ns_stack, (size_t)t->cls_ns_top * sizeof(rt_val));
+            if (t->repr_len > 0 && t->repr_stack) gc_scan_range(t->repr_stack, (size_t)t->repr_len * sizeof(const void *));
+        }
+    } else {
+        rt_thread_state *t = &rt_main_tls;
+        gc_mark_ptr((uintptr_t)t->cur_exc.bits);
+        gc_mark_ptr((uintptr_t)t->handled.bits);
+        gc_mark_ptr((uintptr_t)t->aug_a.bits);
+        gc_mark_ptr((uintptr_t)t->aug_b.bits);
+        gc_mark_ptr((uintptr_t)t->ctx_current.bits);
+        gc_mark_ptr((uintptr_t)t->local_dict.bits);
+        gc_mark_ptr((uintptr_t)t->pending_exc.bits);
+        if (t->cls_ns_top > 0) gc_scan_range(t->cls_ns_stack, (size_t)t->cls_ns_top * sizeof(rt_val));
+        if (t->repr_len > 0 && t->repr_stack) gc_scan_range(t->repr_stack, (size_t)t->repr_len * sizeof(const void *));
     }
     gc_mark_runtime_roots(is_major);
     gc_drain_marks();
@@ -188,7 +232,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
                     p->h.u.sc.scanned[w] = m;
                     if (m) live += gc_popcount64(m);
                 }
-                p->h.wb_skip = (p->h.pool == 0 && live > 0) ? 0ULL : ~0ULL;
+                RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, (p->h.pool == 0 && live > 0) ? 0ULL : ~0ULL);
                 p->h.has_cons_old = (p->h.pool == 2 && live > 0) ? 1 : 0;
             } else {
                 for (size_t w = 0; w < nwords; w++) {
@@ -197,7 +241,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
                     bp->alloc = m;
                     if (m) live += gc_popcount64(m);
                 }
-                p->h.wb_skip = ~0ULL;
+                RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, ~0ULL);
             }
             p->h.live_count = (uint16_t)live;
             p->h.alloc_dirty = 0;
@@ -295,7 +339,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     gc_min_addr = new_min;
     gc_max_addr = new_max;
     gc_live_bytes = live_bytes;
-    gc_alloc_since_gc = 0;
+    RT_ATOMIC_STORE_RELAXED(&gc_alloc_since_gc, 0);
     if (is_major) {
         gc_minor_count = 0;
         size_t mth = live_bytes + (live_bytes >> 1);
@@ -330,6 +374,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     rt_gc_wb_st.active = 1;
     rt_gc_gen_active = 1;
     gc_collecting = 0;
+    if (stw_held) rt_stw_end();
 
     /* Phase 5: run queued finalizers outside the collecting lock */
     if (rt_pybridge_ops && rt_pybridge_ops->drain_dead) rt_pybridge_ops->drain_dead();

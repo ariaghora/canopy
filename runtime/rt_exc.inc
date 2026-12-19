@@ -4,9 +4,7 @@
  * rt_try frame (generated code pushes one per `try` statement); rt_fail and every other runtime error end in rt_throw, so every error
  * canopy raised before is now catchable. With no frame the exception is uncaught: the last traceback line goes to stderr, exit code 1. */
 
-rt_try *rt_try_top;
-rt_val rt_cur_exc = RT_VAL_NONE_INIT;
-rt_val rt_handled = RT_VAL_NONE_INIT;
+/* rt_try_top, rt_cur_exc, rt_handled live in rt_thread_state (rt.h). */
 
 static rt_field exc_fields[] = {
     RT_FIELD("args", offsetof(struct rt_exc, args), -1),
@@ -286,8 +284,6 @@ void rt_exc_init(void)
     if (rt_exc_inited) return;
     rt_exc_inited = true;
     rt_throw_hook = rt_throw;
-    rt_gc_add_root(&rt_cur_exc, sizeof rt_cur_exc);
-    rt_gc_add_root(&rt_handled, sizeof rt_handled);
     rt_gc_add_root(ose_names, sizeof ose_names);
     rt_gc_add_root(oserr_slots, sizeof oserr_slots);
     static rt_val (*const ofns[])(rt_val *, int64_t) = { oserror_init_fn, oserror_str_fn };
@@ -314,26 +310,30 @@ void rt_exc_init(void)
 
 void rt_try_push(rt_try *t)
 {
-    t->prev = rt_try_top;
-    t->depth = rt_depth;
-    t->nest = rt_nest;
-    t->unpack = rt_unpack_mode;
-    t->repr = repr_n;
-    t->sb = g_sb.len;
-    t->handled = rt_handled;
-    rt_try_top = t;
+    rt_thread_state *ts = rt_tls_get();
+    t->prev = ts->try_top;
+    t->depth = ts->depth;
+    t->nest = ts->nest;
+    t->unpack = ts->unpack_mode;
+    t->repr = ts->repr_len;
+    t->locks = ts->held_locks_n;
+    t->sb = ts->sb.len;
+    t->handled = ts->handled;
+    ts->try_top = t;
     if (!rt_exc_inited) rt_exc_init();
 }
 
 rt_val rt_try_caught(rt_try *t)
 {
-    rt_depth = t->depth;
-    rt_nest = t->nest;
-    rt_unpack_mode = t->unpack;
-    repr_n = t->repr;
-    g_sb.len = t->sb;
-    rt_handled = t->handled;
-    return rt_cur_exc;
+    rt_thread_state *ts = rt_tls_get();
+    rt_locks_unwind_to(t->locks);
+    ts->depth = t->depth;
+    ts->nest = t->nest;
+    ts->unpack_mode = t->unpack;
+    ts->repr_len = t->repr;
+    ts->sb.len = t->sb;
+    ts->handled = t->handled;
+    return ts->cur_exc;
 }
 
 static _Noreturn void uncaught(rt_val exc);
@@ -352,20 +352,20 @@ static _Noreturn void raise_obj(rt_val exc, bool set_context)
 void rt_throw(const char *name, const char *msg, int64_t len)
 {
     if (!rt_exc_inited) rt_exc_init();
-    rt_aug_on = false;
+    rt_thread_state *ts = rt_tls_get();
+    ts->aug_on = false;
     if (rt_fail_hook) rt_fail_hook(name, msg);
-    static int in_memory_error;
     rt_class *c = exc_by_name(name);
     if (c == &rt_exc_MemoryError) {
-        if (in_memory_error) { out_flush(); fputs("MemoryError\n", stderr); fflush(stderr); exit(1); }
-        in_memory_error = 1;
+        if (ts->in_memory_error) { out_flush(); fputs("MemoryError\n", stderr); fflush(stderr); exit(1); }
+        ts->in_memory_error = 1;
     }
     rt_val arg;
     int64_t n = 0;
     if (len > 0) { arg = rt_val_str(make_str(msg, (size_t)len)); n = 1; }
     rt_val e = rt_exc_make(c, n, &arg);
     if (strcmp(name, "AttributeError") == 0) sg_note(e, msg);
-    in_memory_error = 0;
+    ts->in_memory_error = 0;
     raise_obj(e, true);
 }
 
@@ -447,7 +447,7 @@ rt_bool rt_val_isinstance_val(rt_val v, rt_val spec)
 
 static _Noreturn void uncaught(rt_val exc)
 {
-    static int busy;
+    rt_thread_state *ts = rt_tls_get();
     rt_class *c = rt_val_obj_ptr(exc)->cls;
     if (rt_io_flush_std_hook) rt_io_flush_std_hook();
     out_flush();
@@ -466,8 +466,8 @@ static _Noreturn void uncaught(rt_val exc)
         fflush(stderr);
         exit(code);
     }
-    if (busy) { fprintf(stderr, "%s\n", c->name); fflush(stderr); exit(1); }
-    busy = 1;
+    if (ts->uncaught_busy) { fprintf(stderr, "%s\n", c->name); fflush(stderr); exit(1); }
+    ts->uncaught_busy = 1;
     rt_str s = rt_val_to_str(exc);
     out_flush();
     char sugg[256];

@@ -30,7 +30,6 @@ static rt_class cv_token_class;
 static rt_class cv_missing_class;
 static int cv_classes_ready;
 
-static rt_ctx_obj *cv_current_ctx;
 static rt_val cv_missing_val;
 static int cv_roots_registered;
 
@@ -38,7 +37,6 @@ static void cv_ensure_roots(void)
 {
     if (cv_roots_registered) return;
     cv_roots_registered = 1;
-    rt_gc_add_root(&cv_current_ctx, sizeof cv_current_ctx);
     rt_gc_add_root(&cv_missing_val, sizeof cv_missing_val);
 }
 
@@ -60,8 +58,12 @@ static rt_ctx_obj *cv_new_context(rt_dict *from)
 static rt_ctx_obj *cv_ensure_current(void)
 {
     cv_ensure_roots();
-    if (!cv_current_ctx) cv_current_ctx = cv_new_context(NULL);
-    return cv_current_ctx;
+    rt_thread_state *ts = rt_tls_get();
+    if (!rt_val_is_obj(ts->ctx_current)) {
+        rt_ctx_obj *c = cv_new_context(NULL);
+        ts->ctx_current = rt_val_obj(&c->hdr);
+    }
+    return (rt_ctx_obj *)rt_val_obj_ptr(ts->ctx_current);
 }
 
 static rt_val cv_missing_repr(rt_val *a, int64_t n)
@@ -258,19 +260,19 @@ static rt_val ctx_run(rt_val *a, int64_t n)
     }
     rt_ctx_obj *prev = cv_ensure_current();
     c->entered = 1;
-    cv_current_ctx = c;
+    rt_tls_get()->ctx_current = rt_val_obj(&c->hdr);
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
         rt_val res = rt_call_ex(fn, pos, rt_val_is_dict(kw_d) ? rt_val_dict_ptr(kw_d) : NULL);
         rt_try_pop(&t);
         c->entered = 0;
-        cv_current_ctx = prev;
+        rt_tls_get()->ctx_current = rt_val_obj(&prev->hdr);
         return res;
     } else {
         rt_val exc = rt_try_caught(&t);
         c->entered = 0;
-        cv_current_ctx = prev;
+        rt_tls_get()->ctx_current = rt_val_obj(&prev->hdr);
         rt_raise_again(exc);
     }
 }

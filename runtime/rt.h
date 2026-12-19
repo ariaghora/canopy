@@ -5,12 +5,57 @@
 #ifndef RT_H
 #define RT_H
 
+#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__) && defined(__unix__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <math.h>
 #include <setjmp.h>
+#if !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#if !defined(__STDC_NO_ATOMICS__)
+typedef _Atomic int rt_atomic_int;
+typedef _Atomic uint32_t rt_atomic_u32;
+typedef _Atomic uint64_t rt_atomic_u64;
+typedef _Atomic uintptr_t rt_atomic_uptr;
+typedef _Atomic size_t rt_atomic_size;
+#define RT_ATOMIC_LOAD_RELAXED(p)         atomic_load_explicit((p), memory_order_relaxed)
+#define RT_ATOMIC_LOAD_ACQ(p)             atomic_load_explicit((p), memory_order_acquire)
+#define RT_ATOMIC_LOAD_SC(p)              atomic_load_explicit((p), memory_order_seq_cst)
+#define RT_ATOMIC_STORE_RELAXED(p, v)     atomic_store_explicit((p), (v), memory_order_relaxed)
+#define RT_ATOMIC_STORE_REL(p, v)         atomic_store_explicit((p), (v), memory_order_release)
+#define RT_ATOMIC_STORE_SC(p, v)          atomic_store_explicit((p), (v), memory_order_seq_cst)
+#define RT_ATOMIC_ADD_RELAXED(p, v)       atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define RT_ATOMIC_OR_RELAXED(p, v)        atomic_fetch_or_explicit((p), (v), memory_order_relaxed)
+#define RT_ATOMIC_CAS_ACQREL(p, exp, des) atomic_compare_exchange_strong_explicit((p), (exp), (des), memory_order_acq_rel, memory_order_acquire)
+#else
+typedef volatile int rt_atomic_int;
+typedef volatile uint32_t rt_atomic_u32;
+typedef volatile uint64_t rt_atomic_u64;
+typedef volatile uintptr_t rt_atomic_uptr;
+typedef volatile size_t rt_atomic_size;
+#define RT_ATOMIC_LOAD_RELAXED(p)         (*(p))
+#define RT_ATOMIC_LOAD_ACQ(p)             (*(p))
+#define RT_ATOMIC_LOAD_SC(p)              (*(p))
+#define RT_ATOMIC_STORE_RELAXED(p, v)     (*(p) = (v))
+#define RT_ATOMIC_STORE_REL(p, v)         (*(p) = (v))
+#define RT_ATOMIC_STORE_SC(p, v)          (*(p) = (v))
+#define RT_ATOMIC_ADD_RELAXED(p, v)       ((*(p) += (v)) - (v))
+#define RT_ATOMIC_OR_RELAXED(p, v)        ((*(p) |= (v)))
+#define RT_ATOMIC_CAS_ACQREL(p, exp, des) ((*(p) == *(exp)) ? (*(p) = (des), 1) : (*(exp) = *(p), 0))
+#endif
+
+extern rt_atomic_int rt_mt_active;      /* 0 until first worker thread spawns; gates all MT locks & safepoints */
+extern rt_atomic_int rt_gc_stw_req;     /* 1 while a stop-the-world GC pause is requested */
+static inline int rt_mt_is_active(void) { return RT_ATOMIC_LOAD_RELAXED(&rt_mt_active); }
+void rt_gc_safepoint_slow(void);
+static inline void rt_gc_safepoint(void) { if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow(); }
 
 typedef int64_t rt_int;
 typedef double rt_float;
@@ -28,25 +73,8 @@ void rt_finish(void);                  /* flush stdout */
 /* Recursion depth. The module body is frame 1 (rt_init), every Python function adds one; CPython's limit
  * is 1000 frames, so a simple recursive f(n) works up to n == 998 exactly like python3 (3.12 to 3.15). */
 #define RT_RECURSION_LIMIT 1000
-extern int rt_depth;
-extern uintptr_t rt_stack_floor;       /* lowest usable stack address (set by rt_init); 0 = unknown, no check */
-extern int rt_nest;                    /* depth of nested containers the runtime is walking (==, ordering, repr, hash) */
 #define RT_NEST_LIMIT 50000            /* CPython 3.15 walks lists nested ~65000 deep (C stack based), unlike 1000 calls */
 _Noreturn void rt_recursion_fail(void);
-static inline void rt_enter(void)
-{
-    char probe;                                 /* the address of a local stands in for the stack pointer */
-    if (++rt_depth > RT_RECURSION_LIMIT) rt_recursion_fail();
-    /* a function with a huge frame must raise RecursionError, not overflow the C stack */
-    if ((uintptr_t)&probe < rt_stack_floor) rt_recursion_fail();
-}
-static inline void rt_leave(void) { --rt_depth; }
-static inline void rt_nest_enter(void)
-{
-    char probe;
-    if (++rt_nest > RT_NEST_LIMIT || (uintptr_t)&probe < rt_stack_floor) rt_recursion_fail();
-}
-static inline void rt_nest_leave(void) { --rt_nest; }
 
 _Noreturn void rt_fail(const char *error_name, const char *message);   /* flush stdout, `Name: msg` on stderr, exit(1) */
 _Noreturn void rt_overflow(void);                                      /* OverflowError: integer result does not fit in 64 bits */
@@ -344,6 +372,90 @@ static inline rt_val rt_val_list(rt_list *l)              { return rt_val_ptr_ma
 static inline rt_val rt_val_dict(rt_dict *d)              { return rt_val_ptr_make(RT_TAG_DICT, d); }
 static inline rt_val rt_val_tuple(rt_tuple *t)            { return rt_val_ptr_make(RT_TAG_TUPLE, t); }
 static inline rt_val rt_val_obj(rt_obj *o)                { return rt_val_ptr_make(RT_TAG_OBJ, o); }
+
+/* ---------- per-thread runtime execution state (free-threaded, no GIL) ---------- */
+typedef struct { char *p; size_t len, cap; } rt_sbuf_scratch;
+struct rt_try;
+typedef struct rt_thread_state {
+    int depth;
+    int nest;
+    uintptr_t stack_floor;
+    struct rt_try *try_top;
+    rt_val cur_exc;
+    rt_val handled;
+    int unpack_mode;
+    int repr_len;
+    rt_sbuf_scratch sb;
+    bool aug_on;
+    rt_val aug_a;
+    rt_val aug_b;
+    const void **repr_stack;
+    int repr_cap;
+    int in_memory_error;
+    int uncaught_busy;
+    rt_val cls_ns_stack[64];
+    int cls_ns_top;
+    const char *stack_what;
+    const char *sc_p;
+    int64_t sc_len;
+    int64_t sc_ncp;
+    rt_val ctx_current;
+    rt_val local_dict;
+    rt_val pending_exc;
+    void *held_locks[64];
+    int held_locks_n;
+    int64_t ident;
+    int64_t native_id;
+    int is_main;
+    int registered;
+    uintptr_t stack_base;
+    uintptr_t stack_top;
+    rt_atomic_int gc_state;   /* 0 = running, 1 = safe/detached */
+    jmp_buf gc_regs;
+    uintptr_t gc_sp;
+    int gc_in_finalizer;
+    struct rt_thread_state *next;
+    struct rt_thread_state *prev;
+    void *gc_mcache;
+} rt_thread_state;
+
+extern rt_thread_state rt_main_tls;
+rt_thread_state *rt_tls_cur(void);
+static inline rt_thread_state *rt_tls_get(void)
+{
+    return rt_mt_is_active() ? rt_tls_cur() : &rt_main_tls;
+}
+
+#define rt_depth       (rt_tls_get()->depth)
+#define rt_nest        (rt_tls_get()->nest)
+#define rt_stack_floor (rt_tls_get()->stack_floor)
+#define rt_try_top     (rt_tls_get()->try_top)
+#define rt_cur_exc     (rt_tls_get()->cur_exc)
+#define rt_handled     (rt_tls_get()->handled)
+#define rt_unpack_mode (rt_tls_get()->unpack_mode)
+
+static inline void rt_enter(void)
+{
+    char probe;                                 /* the address of a local stands in for the stack pointer */
+    rt_thread_state *ts;
+    if (!rt_mt_is_active()) {
+        ts = &rt_main_tls;
+    } else {
+        if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow();
+        ts = rt_tls_cur();
+    }
+    if (++ts->depth > RT_RECURSION_LIMIT) rt_recursion_fail();
+    /* a function with a huge frame must raise RecursionError, not overflow the C stack */
+    if ((uintptr_t)&probe < ts->stack_floor) rt_recursion_fail();
+}
+static inline void rt_leave(void) { --rt_tls_get()->depth; }
+static inline void rt_nest_enter(void)
+{
+    char probe;
+    rt_thread_state *ts = rt_tls_get();
+    if (++ts->nest > RT_NEST_LIMIT || (uintptr_t)&probe < ts->stack_floor) rt_recursion_fail();
+}
+static inline void rt_nest_leave(void) { --rt_tls_get()->nest; }
 static inline rt_val rt_val_class(rt_class *c)            { return rt_val_ptr_make(RT_TAG_CLASS, c); }
 static inline rt_val rt_val_func(rt_func *f)              { return rt_val_ptr_make(RT_TAG_FUNC, f); }
 static inline rt_val rt_val_view(rt_view *w)              { return rt_val_ptr_make(RT_TAG_VIEW, w); }
@@ -749,8 +861,8 @@ static inline void rt_gc_wb(const void *addr)
         size_t wi = pg >> 6;
         uint64_t pb = (uint64_t)1 << (pg & 63u);
         if (rt_gc_wb_st.old_p0_fbits[wi] & pb) {
-            const uint64_t *skip = (const uint64_t *)(a & ~(uintptr_t)16383u);
-            if ((*skip >> ((a & 16383u) >> 8)) & 1u) return;
+            const rt_atomic_u64 *skip = (const rt_atomic_u64 *)(a & ~(uintptr_t)16383u);
+            if ((RT_ATOMIC_LOAD_RELAXED(skip) >> ((a & 16383u) >> 8)) & 1u) return;
             rt_gc_wb_slow(addr);
             return;
         }
@@ -1052,7 +1164,7 @@ static inline rt_val rt_list_item(const rt_list *l, int64_t i) { return l->kind 
 void rt_list_append_slow(rt_list *l, rt_val v);
 static inline void rt_list_append(rt_list *l, rt_val v)
 {
-    if (l->len < l->cap) {
+    if (!rt_mt_is_active() && l->len < l->cap) {
         if (l->kind == RT_LIST_INT) {
             if (rt_val_is_int(v)) { l->u.i[l->len++] = rt_val_i48(v); return; }
         } else if (l->kind == RT_LIST_VAL) {
@@ -1066,12 +1178,12 @@ static inline void rt_list_append(rt_list *l, rt_val v)
 }
 static inline void rt_list_append_i64(rt_list *l, rt_int x)
 {
-    if (l->kind == RT_LIST_INT && l->len < l->cap) { l->u.i[l->len++] = x; return; }
+    if (!rt_mt_is_active() && l->kind == RT_LIST_INT && l->len < l->cap) { l->u.i[l->len++] = x; return; }
     rt_list_append_slow(l, rt_val_int(x));
 }
 static inline void rt_list_append_pint(rt_list *l, rt_pint p)
 {
-    if (!p.big && l->kind == RT_LIST_INT && l->len < l->cap) { l->u.i[l->len++] = p.i; return; }
+    if (!rt_mt_is_active() && !p.big && l->kind == RT_LIST_INT && l->len < l->cap) { l->u.i[l->len++] = p.i; return; }
     rt_list_append_slow(l, rt_pint_to_val(p));
 }
 static inline rt_pint rt_list_sum_i64(rt_pint acc, const rt_int *p, rt_int n)
@@ -1092,14 +1204,14 @@ static inline rt_pint rt_list_sum_i64(rt_pint acc, const rt_int *p, rt_int n)
 rt_val rt_list_get_slow(rt_list *l, rt_int i);
 static inline rt_val rt_list_get(rt_list *l, rt_int i)                   /* IndexError: list index out of range */
 {
-    if ((uint64_t)i < (uint64_t)l->len)
+    if (!rt_mt_is_active() && (uint64_t)i < (uint64_t)l->len)
         return l->kind == RT_LIST_INT ? rt_val_int(l->u.i[i]) : l->u.v[i];
     return rt_list_get_slow(l, i);
 }
 void rt_list_set_slow(rt_list *l, rt_int i, rt_val v);
 static inline void rt_list_set(rt_list *l, rt_int i, rt_val v)           /* IndexError: list assignment index out of range */
 {
-    if ((uint64_t)i < (uint64_t)l->len) {
+    if (!rt_mt_is_active() && (uint64_t)i < (uint64_t)l->len) {
         if (l->kind == RT_LIST_INT) {
             if (rt_val_is_int(v)) { l->u.i[i] = rt_val_i48(v); return; }
         } else if (l->kind == RT_LIST_VAL) {
@@ -1113,7 +1225,7 @@ static inline void rt_list_set(rt_list *l, rt_int i, rt_val v)           /* Inde
 }
 static inline void rt_list_set_pint(rt_list *l, rt_int i, rt_pint p)
 {
-    if (!p.big && l->kind == RT_LIST_INT && (uint64_t)i < (uint64_t)l->len) { l->u.i[i] = p.i; return; }
+    if (!rt_mt_is_active() && !p.big && l->kind == RT_LIST_INT && (uint64_t)i < (uint64_t)l->len) { l->u.i[i] = p.i; return; }
     rt_list_set(l, i, rt_pint_to_val(p));
 }
 void rt_list_delete(rt_list *l, rt_int i);                               /* del l[i]: IndexError: list assignment index out of range */
@@ -1316,7 +1428,7 @@ extern rt_class rt_type_map;                                             /* the 
 extern rt_class rt_type_filter;                                          /* the class `filter` (runtime/rt_core_itertools.inc) */
 rt_bool rt_f3_isinstance(rt_val x, rt_val spec);                         /* isinstance(x, spec) with spec computed at run time: a class or a nested tuple of classes */
 rt_list *rt_unpack(rt_val x, int64_t n, int64_t star);                   /* tuple unpacking: n values of the iterable x as a list; star = index of the starred target or -1; the starred slot holds a list; CPython's ValueError / TypeError texts */
-extern int rt_unpack_mode;                                               /* set while rt_unpack builds its iterator: a non-iterable is `cannot unpack non-iterable T object` */
+/* rt_unpack_mode is a per-thread macro on rt_tls_get()->unpack_mode */
 rt_val rt_val_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs);   /* list.append dict.keys/values/items str.upper/lower; instance receivers: see rt_obj_call_method below */
 rt_val rt_val_call_method_nm(rt_val recv, const rt_name *nm, rt_val *args, int64_t nargs);
 rt_val rt_str_call_method(rt_str s, const char *name, rt_val *args, int64_t nargs);       /* s.name(args) for a receiver of static type str (typed method calls, milestone 3) */
@@ -1584,10 +1696,8 @@ RT_EXC_LIST(RT_EXC_DECL)
 #define RT_SETJMP(b) setjmp(b)
 #define RT_LONGJMP(b, v) longjmp(b, v)
 #endif
-typedef struct rt_try { jmp_buf jb; struct rt_try *prev; int depth, nest, unpack, repr; size_t sb; rt_val handled; } rt_try;
-extern rt_try *rt_try_top;               /* the innermost active `try` frame, NULL outside every try */
-extern rt_val rt_cur_exc;                /* the exception in flight: set by a throw, read by rt_try_caught */
-extern rt_val rt_handled;                /* the exception being handled (sys.exc_info()): bare `raise`, __context__ */
+typedef struct rt_try { jmp_buf jb; struct rt_try *prev; int depth, nest, unpack, repr, locks; size_t sb; rt_val handled; } rt_try;
+/* rt_try_top, rt_cur_exc, rt_handled are per-thread macros on rt_tls_get() */
 void rt_exc_init(void);                  /* called by rt_init */
 void rt_try_push(rt_try *t);             /* saves the run-time state the runtime keeps (depth, nesting, string buffer, handled exception) */
 static inline void rt_try_pop(rt_try *t) { rt_try_top = t->prev; }

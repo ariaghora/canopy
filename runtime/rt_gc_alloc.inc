@@ -78,7 +78,7 @@ typedef struct {
 } gc_bit_pair;
 
 typedef struct {
-    uint64_t wb_skip;      /* offset 0: ~0ULL on young/non-P0 pages, dirty_cards on old P0 pages (checked inline by rt_gc_wb) */
+    rt_atomic_u64 wb_skip; /* offset 0: ~0ULL on young/non-P0 pages, dirty_cards on old P0 pages (checked inline by rt_gc_wb) */
     uint64_t dirty_cards;
     uint32_t inv_slot8;
     uint16_t end_off;
@@ -168,7 +168,29 @@ typedef struct {
 } gc_root_range;
 
 #define GC_NPOOLS 3
-static gc_bin gc_bins[GC_NPOOLS][GC_NCLASSES];
+typedef struct gc_mcache {
+    gc_bin bins[GC_NPOOLS][GC_NCLASSES];
+} gc_mcache;
+
+static gc_mcache gc_main_mcache;
+
+static inline gc_mcache *gc_cur_mcache(void)
+{
+    if (!rt_mt_is_active()) return &gc_main_mcache;
+    rt_thread_state *ts = rt_tls_cur();
+    if (!ts || !ts->gc_mcache) return &gc_main_mcache;
+    return (gc_mcache *)ts->gc_mcache;
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+static pthread_mutex_t gc_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void gc_lock(void)   { if (rt_mt_is_active()) pthread_mutex_lock(&gc_alloc_mu); }
+static inline void gc_unlock(void) { if (rt_mt_is_active()) pthread_mutex_unlock(&gc_alloc_mu); }
+#else
+static inline void gc_lock(void) {}
+static inline void gc_unlock(void) {}
+#endif
+
 static gc_page *gc_avail[GC_NPOOLS][GC_NCLASSES];
 static gc_page *gc_all_pages;
 static size_t gc_npages;
@@ -214,7 +236,7 @@ static uintptr_t gc_mark_lmin = UINTPTR_MAX;
 static uintptr_t gc_mark_lmax = 0;
 
 static size_t gc_live_bytes;
-static size_t gc_alloc_since_gc;
+static rt_atomic_size gc_alloc_since_gc;
 static size_t gc_threshold = GC_MIN_THRESHOLD;
 static size_t gc_major_threshold = GC_MAJOR_MIN_THRESHOLD;
 static unsigned gc_minor_count;
@@ -222,7 +244,7 @@ rt_gc_wb_cfg rt_gc_wb_st;
 int rt_gc_gen_active;
 static int gc_collecting;
 static int gc_in_finalizer;
-static int gc_imm_depth;
+static rt_atomic_int gc_imm_depth;
 static int gc_imm_dirty;
 
 static gc_mark_item *gc_mstack;
@@ -575,18 +597,19 @@ static inline void gc_wb_mark_page(gc_page *p, uintptr_t addr)
     if (poff < GC_PAGE_BASE_OFF || poff >= p->h.end_off) return;
     unsigned card = (unsigned)(poff >> 8);
     uint64_t bit = (uint64_t)1 << card;
-    if (p->h.wb_skip & bit) return;
+    if (RT_ATOMIC_LOAD_RELAXED(&p->h.wb_skip) & bit) return;
     size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
     if (idx >= p->h.nslots) return;
     if (!((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) return;
     p->h.dirty_cards |= bit;
-    p->h.wb_skip |= bit;
+    RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, bit);
     if (!p->h.on_rem) gc_rem_push_page(p);
 }
 
 void rt_gc_wb_slow(const void *ptr)
 {
     if (gc_collecting) return;
+    gc_lock();
     uintptr_t addr = (uintptr_t)ptr;
     if (gc_flat_complete && gc_old_p0_fbits) {
         uintptr_t foff = addr - gc_flat_base;
@@ -595,6 +618,7 @@ void rt_gc_wb_slow(const void *ptr)
             if ((gc_old_p0_fbits[pg >> 6] >> (pg & 63u)) & 1u) {
                 gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                 gc_wb_mark_page(p, addr);
+                gc_unlock();
                 return;
             }
         }
@@ -607,8 +631,9 @@ void rt_gc_wb_slow(const void *ptr)
             if (e->key == key) {
                 gc_page *p = e->p;
                 if (p && addr >= (uintptr_t)p->h.base && addr < (uintptr_t)p->h.end) {
-                    if (p->h.pool != 0 || !p->h.has_old) return;
+                    if (p->h.pool != 0 || !p->h.has_old) { gc_unlock(); return; }
                     gc_wb_mark_page(p, addr);
+                    gc_unlock();
                     return;
                 }
                 break;
@@ -617,11 +642,13 @@ void rt_gc_wb_slow(const void *ptr)
         }
     }
     gc_wb_mark_large(addr, 1u);
+    gc_unlock();
 }
 
 void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
 {
     if (gc_collecting || nbytes == 0) return;
+    gc_lock();
     uintptr_t addr = (uintptr_t)ptr;
     if (gc_flat_complete && gc_old_p0_fbits) {
         uintptr_t foff = addr - gc_flat_base;
@@ -630,9 +657,9 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
             if ((gc_old_p0_fbits[pg >> 6] >> (pg & 63u)) & 1u) {
                 gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                 size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
-                if (poff < GC_PAGE_BASE_OFF || poff >= p->h.end_off) return;
+                if (poff < GC_PAGE_BASE_OFF || poff >= p->h.end_off) { gc_unlock(); return; }
                 size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
-                if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) return;
+                if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) { gc_unlock(); return; }
                 size_t pend = poff + nbytes - 1u;
                 if (pend >= GC_PAGE_TOTAL) pend = GC_PAGE_TOTAL - 1u;
                 unsigned c0 = (unsigned)(poff >> 8);
@@ -640,9 +667,10 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
                 uint64_t cmask = (~0ULL >> (63u - (c1 - c0))) << c0;
                 if (cmask && (p->h.dirty_cards & cmask) != cmask) {
                     p->h.dirty_cards |= cmask;
-                    p->h.wb_skip |= cmask;
+                    RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, cmask);
                     if (!p->h.on_rem) gc_rem_push_page(p);
                 }
+                gc_unlock();
                 return;
             }
         }
@@ -655,10 +683,10 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
             if (e->key == key) {
                 gc_page *p = e->p;
                 if (p && addr >= (uintptr_t)p->h.base && addr < (uintptr_t)p->h.end) {
-                    if (p->h.pool != 0 || !p->h.has_old) return;
+                    if (p->h.pool != 0 || !p->h.has_old) { gc_unlock(); return; }
                     size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
                     size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
-                    if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) return;
+                    if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) { gc_unlock(); return; }
                     size_t pend = poff + nbytes - 1u;
                     if (pend >= GC_PAGE_TOTAL) pend = GC_PAGE_TOTAL - 1u;
                     unsigned c0 = (unsigned)(poff >> 8);
@@ -666,9 +694,10 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
                     uint64_t cmask = (~0ULL >> (63u - (c1 - c0))) << c0;
                     if (cmask && (p->h.dirty_cards & cmask) != cmask) {
                         p->h.dirty_cards |= cmask;
-                        p->h.wb_skip |= cmask;
+                        RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, cmask);
                         if (!p->h.on_rem) gc_rem_push_page(p);
                     }
+                    gc_unlock();
                     return;
                 }
                 break;
@@ -677,15 +706,17 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
         }
     }
     gc_wb_mark_large(addr, nbytes);
+    gc_unlock();
 }
 
 void rt_gc_add_root(const void *addr, size_t size)
 {
     if (!addr || size < sizeof(uintptr_t)) return;
+    gc_lock();
     if (gc_nroots == gc_roots_cap) {
         size_t nc = gc_roots_cap ? gc_roots_cap * 2 : 64;
         gc_root_range *nr = realloc(gc_roots, nc * sizeof *nr);
-        if (!nr) rt_fail("MemoryError", "");
+        if (!nr) { gc_unlock(); rt_fail("MemoryError", ""); }
         gc_roots = nr;
         gc_roots_cap = nc;
     }
@@ -693,6 +724,7 @@ void rt_gc_add_root(const void *addr, size_t size)
     gc_roots[gc_nroots].size = size;
     gc_nroots++;
     gc_roots_dirty = 1;
+    gc_unlock();
 }
 
 static int gc_addr_in_heap(uintptr_t addr)
@@ -720,82 +752,103 @@ static int gc_addr_in_heap(uintptr_t addr)
     return 0;
 }
 
-void rt_gc_imm_begin(void) { gc_imm_depth++; }
-void rt_gc_imm_end(void) { if (gc_imm_depth > 0) gc_imm_depth--; }
+void rt_gc_imm_begin(void) { RT_ATOMIC_ADD_RELAXED(&gc_imm_depth, 1); }
+void rt_gc_imm_end(void) { if (RT_ATOMIC_LOAD_RELAXED(&gc_imm_depth) > 0) RT_ATOMIC_ADD_RELAXED(&gc_imm_depth, -1); }
 void rt_gc_enable_static_class_dirty_tracking(void) { gc_static_class_dirty_mode = 1; }
 
 void rt_gc_wb_ntab_slot(const void *tp)
 {
-    if (gc_addr_in_heap((uintptr_t)tp)) {
-        rt_gc_wb(tp);
+    gc_lock();
+    int in_heap = gc_addr_in_heap((uintptr_t)tp);
+    if (!in_heap) {
+        rt_class *found = NULL;
+        for (size_t i = 0; i < gc_nstatic_classes; i++) {
+            if ((const void *)&gc_static_classes[i]->extra == tp) {
+                found = gc_static_classes[i];
+                break;
+            }
+        }
+        gc_unlock();
+        if (found) rt_gc_class_dirty_slow(found);
         return;
     }
-    for (size_t i = 0; i < gc_nstatic_classes; i++) {
-        if ((const void *)&gc_static_classes[i]->extra == tp) {
-            rt_gc_class_dirty_slow(gc_static_classes[i]);
-            return;
-        }
+    gc_unlock();
+    if (in_heap) {
+        rt_gc_wb(tp);
+        return;
     }
 }
 
 void rt_gc_mod_dirty_slow(rt_gc_mod_roots *m)
 {
-    if (!m || m->dirty) return;
+    if (!m) return;
+    gc_lock();
+    if (m->dirty) { gc_unlock(); return; }
     m->dirty = 1;
-    if (!m->registered || gc_dirty_mod_overflow) return;
+    if (!m->registered || gc_dirty_mod_overflow) { gc_unlock(); return; }
     if (gc_dirty_mod_roots_len == gc_dirty_mod_roots_cap) {
         size_t nc = gc_dirty_mod_roots_cap ? gc_dirty_mod_roots_cap * 2 : 64;
         rt_gc_mod_roots **nr = realloc(gc_dirty_mod_roots, nc * sizeof *nr);
-        if (!nr) { gc_dirty_mod_overflow = 1; return; }
+        if (!nr) { gc_dirty_mod_overflow = 1; gc_unlock(); return; }
         gc_dirty_mod_roots = nr;
         gc_dirty_mod_roots_cap = nc;
     }
     gc_dirty_mod_roots[gc_dirty_mod_roots_len++] = m;
+    gc_unlock();
 }
 
 void rt_gc_register_mod_roots(rt_gc_mod_roots *m)
 {
-    if (!m || m->registered) return;
+    if (!m) return;
+    gc_lock();
+    if (m->registered) { gc_unlock(); return; }
     if (gc_mod_roots_len == gc_mod_roots_cap) {
         size_t nc = gc_mod_roots_cap ? gc_mod_roots_cap * 2 : 64;
         rt_gc_mod_roots **nr = realloc(gc_mod_roots, nc * sizeof *nr);
-        if (!nr) rt_fail("MemoryError", "");
+        if (!nr) { gc_unlock(); rt_fail("MemoryError", ""); }
         gc_mod_roots = nr;
         gc_mod_roots_cap = nc;
     }
     gc_mod_roots[gc_mod_roots_len++] = m;
     m->registered = 1;
     m->dirty = 0;
+    gc_unlock();
     rt_gc_mod_dirty_slow(m);
 }
 
 void rt_gc_class_dirty_slow(rt_class *c)
 {
-    if (!c || (c->ready & RT_CLS_GC_DIRTY)) return;
+    if (!c) return;
+    gc_lock();
+    if (c->ready & RT_CLS_GC_DIRTY) { gc_unlock(); return; }
     c->ready |= RT_CLS_GC_DIRTY;
-    if (gc_dirty_classes_overflow) return;
+    if (gc_dirty_classes_overflow) { gc_unlock(); return; }
     if (gc_dirty_classes_len == gc_dirty_classes_cap) {
         size_t nc = gc_dirty_classes_cap ? gc_dirty_classes_cap * 2 : 64;
         rt_class **nr = realloc(gc_dirty_classes, nc * sizeof *nr);
-        if (!nr) { gc_dirty_classes_overflow = 1; return; }
+        if (!nr) { gc_dirty_classes_overflow = 1; gc_unlock(); return; }
         gc_dirty_classes = nr;
         gc_dirty_classes_cap = nc;
     }
     gc_dirty_classes[gc_dirty_classes_len++] = c;
+    gc_unlock();
 }
 
 void rt_gc_register_class(rt_class *c)
 {
-    if (!c || (c->ready & RT_CLS_GC_STATIC) || gc_addr_in_heap((uintptr_t)c)) return;
+    if (!c) return;
+    gc_lock();
+    if ((c->ready & RT_CLS_GC_STATIC) || gc_addr_in_heap((uintptr_t)c)) { gc_unlock(); return; }
     if (gc_nstatic_classes == gc_static_classes_cap) {
         size_t nc = gc_static_classes_cap ? gc_static_classes_cap * 2 : 64;
         rt_class **nr = realloc(gc_static_classes, nc * sizeof *nr);
-        if (!nr) rt_fail("MemoryError", "");
+        if (!nr) { gc_unlock(); rt_fail("MemoryError", ""); }
         gc_static_classes = nr;
         gc_static_classes_cap = nc;
     }
     gc_static_classes[gc_nstatic_classes++] = c;
     c->ready |= RT_CLS_GC_STATIC;
+    gc_unlock();
     rt_gc_class_dirty_slow(c);
 }
 
@@ -810,6 +863,7 @@ void rt_gc_register_ic_tables(rt_attr_ic *aic, size_t naic, rt_call_ic *cic, siz
 void rt_gc_aic_dirty(rt_attr_ic *ic)
 {
     if (!ic) return;
+    gc_lock();
     if (!(ic->e[0]._pad & 1u) && !gc_live_aic_overflow) {
         if (gc_live_aic_len == gc_live_aic_cap) {
             size_t nc = gc_live_aic_cap ? gc_live_aic_cap * 2 : 64;
@@ -826,18 +880,20 @@ void rt_gc_aic_dirty(rt_attr_ic *ic)
         if (gc_dirty_aic_len == gc_dirty_aic_cap) {
             size_t nc = gc_dirty_aic_cap ? gc_dirty_aic_cap * 2 : 64;
             rt_attr_ic **nr = realloc(gc_dirty_aic, nc * sizeof *nr);
-            if (!nr) { gc_dirty_aic_overflow = 1; return; }
+            if (!nr) { gc_dirty_aic_overflow = 1; gc_unlock(); return; }
             gc_dirty_aic = nr;
             gc_dirty_aic_cap = nc;
         }
         ic->e[0]._pad |= 2u;
         gc_dirty_aic[gc_dirty_aic_len++] = ic;
     }
+    gc_unlock();
 }
 
 void rt_gc_cic_dirty(rt_call_ic *ic)
 {
     if (!ic) return;
+    gc_lock();
     if (!(ic->e[0]._pad & 1u) && !gc_live_cic_overflow) {
         if (gc_live_cic_len == gc_live_cic_cap) {
             size_t nc = gc_live_cic_cap ? gc_live_cic_cap * 2 : 64;
@@ -854,18 +910,20 @@ void rt_gc_cic_dirty(rt_call_ic *ic)
         if (gc_dirty_cic_len == gc_dirty_cic_cap) {
             size_t nc = gc_dirty_cic_cap ? gc_dirty_cic_cap * 2 : 64;
             rt_call_ic **nr = realloc(gc_dirty_cic, nc * sizeof *nr);
-            if (!nr) { gc_dirty_cic_overflow = 1; return; }
+            if (!nr) { gc_dirty_cic_overflow = 1; gc_unlock(); return; }
             gc_dirty_cic = nr;
             gc_dirty_cic_cap = nc;
         }
         ic->e[0]._pad |= 2u;
         gc_dirty_cic[gc_dirty_cic_len++] = ic;
     }
+    gc_unlock();
 }
 
 void rt_gc_sic_dirty(rt_setattr_ic *ic)
 {
     if (!ic) return;
+    gc_lock();
     if (!(ic->e[0]._pad & 1u) && !gc_live_sic_overflow) {
         if (gc_live_sic_len == gc_live_sic_cap) {
             size_t nc = gc_live_sic_cap ? gc_live_sic_cap * 2 : 64;
@@ -882,33 +940,45 @@ void rt_gc_sic_dirty(rt_setattr_ic *ic)
         if (gc_dirty_sic_len == gc_dirty_sic_cap) {
             size_t nc = gc_dirty_sic_cap ? gc_dirty_sic_cap * 2 : 64;
             rt_setattr_ic **nr = realloc(gc_dirty_sic, nc * sizeof *nr);
-            if (!nr) { gc_dirty_sic_overflow = 1; return; }
+            if (!nr) { gc_dirty_sic_overflow = 1; gc_unlock(); return; }
             gc_dirty_sic = nr;
             gc_dirty_sic_cap = nc;
         }
         ic->e[0]._pad |= 2u;
         gc_dirty_sic[gc_dirty_sic_len++] = ic;
     }
+    gc_unlock();
 }
 
 void rt_gc_register_finalizer(rt_obj *o)
 {
     if (!o) return;
+    gc_lock();
     if (gc_nfin == gc_fin_cap) {
         size_t nc = gc_fin_cap ? gc_fin_cap * 2 : 32;
         rt_obj **nr = realloc(gc_fin_list, nc * sizeof *nr);
-        if (!nr) rt_fail("MemoryError", "");
+        if (!nr) { gc_unlock(); rt_fail("MemoryError", ""); }
         gc_fin_list = nr;
         gc_fin_cap = nc;
     }
     gc_fin_list[gc_nfin++] = o;
+    gc_unlock();
 }
 
 void rt_gc_register_finalizer_unique(rt_obj *o)
 {
     if (!o) return;
-    for (size_t i = 0; i < gc_nfin; i++) if (gc_fin_list[i] == o) return;
-    rt_gc_register_finalizer(o);
+    gc_lock();
+    for (size_t i = 0; i < gc_nfin; i++) if (gc_fin_list[i] == o) { gc_unlock(); return; }
+    if (gc_nfin == gc_fin_cap) {
+        size_t nc = gc_fin_cap ? gc_fin_cap * 2 : 32;
+        rt_obj **nr = realloc(gc_fin_list, nc * sizeof *nr);
+        if (!nr) { gc_unlock(); rt_fail("MemoryError", ""); }
+        gc_fin_list = nr;
+        gc_fin_cap = nc;
+    }
+    gc_fin_list[gc_nfin++] = o;
+    gc_unlock();
 }
 
 void rt_gc_mark_subclasses_del(rt_class *base)
@@ -964,6 +1034,55 @@ static inline void gc_set_alloc_range(gc_page *p, uint16_t lo, uint16_t hi)
     gc_page_bp(p, w1)->alloc |= m1;
 }
 
+static void gc_flush_mcache(gc_mcache *mc, int return_to_avail)
+{
+    if (!mc) return;
+    for (int a = 0; a < GC_NPOOLS; a++) {
+        for (int c = 0; c < GC_NCLASSES; c++) {
+            gc_bin *b = &mc->bins[a][c];
+            gc_page *p = b->cur_page;
+            if (!p) continue;
+            if (b->free_word) {
+                gc_page_bp(p, b->word_base >> 6)->alloc &= ~b->free_word;
+                b->free_word = 0;
+            }
+            if (b->bump_idx > b->bump_start) {
+                gc_set_alloc_range(p, b->bump_start, b->bump_idx);
+                if (b->bump_idx > p->h.bump_used) p->h.bump_used = b->bump_idx;
+            }
+            if (return_to_avail) {
+                p->h.next_avail = gc_avail[a][c];
+                gc_avail[a][c] = p;
+            }
+            b->pure_cards = 0;
+            b->bump_cur = NULL;
+            b->bump_end = NULL;
+            b->cur_page = NULL;
+            b->word_base = 0;
+            b->next_word = 0;
+            b->nwords = 0;
+            b->bump_idx = 0;
+            b->bump_start = 0;
+        }
+    }
+}
+
+void *rt_gc_mcache_alloc(void)
+{
+    gc_mcache *mc = (gc_mcache *)calloc(1, sizeof *mc);
+    if (!mc) rt_fail("MemoryError", "");
+    return mc;
+}
+
+void rt_gc_mcache_release(void *p)
+{
+    if (!p || p == &gc_main_mcache) return;
+    gc_lock();
+    gc_flush_mcache((gc_mcache *)p, 1);
+    gc_unlock();
+    free(p);
+}
+
 static void gc_trigger_collect(int scan_stack, int run_finalizers, int force_major);
 static void rt_gc_shutdown(void);
 
@@ -1004,7 +1123,7 @@ static void gc_adopt_page(gc_page *p, gc_bin *b)
     b->next_word = 0;
     b->nwords = (uint16_t)(((size_t)p->h.bump_used + 63u) >> 6);
     gc_dirty_page_push(p);
-    gc_alloc_since_gc += (size_t)(p->h.nslots - p->h.live_count) * p->h.slot_size;
+    RT_ATOMIC_ADD_RELAXED(&gc_alloc_since_gc, (size_t)(p->h.nslots - p->h.live_count) * p->h.slot_size);
 }
 
 /* Advance Pool-0 bin to its next contiguous run of pure-young (zero-old-object) 256-byte cards. */
@@ -1038,7 +1157,7 @@ static inline int gc_p0_next_run(gc_bin *b)
             b->bump_end = p->h.base + s_end * ssz;
             b->bump_start = (uint16_t)s_lo;
             b->bump_idx = (uint16_t)s_lo;
-            gc_alloc_since_gc += (s_end - s_lo) * ssz;
+            RT_ATOMIC_ADD_RELAXED(&gc_alloc_since_gc, (s_end - s_lo) * ssz);
             return 1;
         }
     }
@@ -1064,7 +1183,7 @@ static int gc_adopt_p0_page(gc_page *p, gc_bin *b)
             oc |= (~0ULL >> (63u - (c1 - c0))) << c0;
         }
     }
-    p->h.wb_skip = p->h.dirty_cards | ~oc;
+    RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, p->h.dirty_cards | ~oc);
     unsigned c_first = (unsigned)(GC_PAGE_BASE_OFF >> 8);
     unsigned c_last = (unsigned)((p->h.end_off - 1u) >> 8);
     uint64_t valid = (~0ULL >> (63u - (c_last - c_first))) << c_first;
@@ -1101,12 +1220,7 @@ static gc_page *gc_new_page(size_t cls_idx, int pool)
     } else {
         p = aligned_alloc(GC_PAGE_TOTAL, GC_PAGE_TOTAL);
         if (!p) {
-            if (!gc_collecting && rt_gc_stack_base) {
-                gc_trigger_collect(1, 1, 1);
-                if (gc_free_pages_len > 0) p = gc_free_pages[--gc_free_pages_len];
-                else p = aligned_alloc(GC_PAGE_TOTAL, GC_PAGE_TOTAL);
-            }
-            if (!p) rt_fail("MemoryError", "");
+            return NULL;
         }
     }
     if (atomic) memset(&p->h, 0, sizeof p->h);
@@ -1116,7 +1230,7 @@ static gc_page *gc_new_page(size_t cls_idx, int pool)
     size_t avail = (size_t)((p->raw + sizeof p->raw) - base);
     uint16_t nslots = (uint16_t)(avail / slot_sz);
     uint32_t slot8 = (uint32_t)(slot_sz >> 3);
-    p->h.wb_skip = ~0ULL;
+    RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, ~0ULL);
     p->h.base = base;
     p->h.end = base + (size_t)nslots * slot_sz;
     p->h.end_off = (uint16_t)(GC_PAGE_BASE_OFF + (size_t)nslots * slot_sz);
@@ -1162,7 +1276,7 @@ static inline void gc_zero_slot(void *p, size_t c)
 static void *gc_refill(size_t cls_idx, int pool, int zero, uint8_t kind)
 {
     if (!rt_gc_shutdown_hook) rt_gc_shutdown_hook = rt_gc_shutdown;
-    gc_bin *b = &gc_bins[pool][cls_idx];
+    gc_bin *b = &gc_cur_mcache()->bins[pool][cls_idx];
     for (;;) {
         if (b->cur_page) {
             gc_page *old = b->cur_page;
@@ -1199,15 +1313,18 @@ static void *gc_refill(size_t cls_idx, int pool, int zero, uint8_t kind)
             b->bump_idx = 0;
             b->bump_start = 0;
         }
-        if (!gc_collecting && rt_gc_stack_base && gc_alloc_since_gc >= gc_threshold) {
+        rt_gc_safepoint();
+        if (!gc_collecting && rt_gc_stack_base && RT_ATOMIC_LOAD_RELAXED(&gc_alloc_since_gc) >= gc_threshold) {
             gc_trigger_collect(1, 1, 0);
         }
+        gc_lock();
         gc_page *p = gc_avail[pool][cls_idx];
         if (p) {
             gc_avail[pool][cls_idx] = p->h.next_avail;
             p->h.next_avail = NULL;
             if (pool == 0) gc_adopt_p0_page(p, b);
             else gc_adopt_page(p, b);
+            gc_unlock();
             if (b->bump_cur < b->bump_end) {
                 void *r = b->bump_cur;
                 b->bump_cur += b->slot_size;
@@ -1218,6 +1335,16 @@ static void *gc_refill(size_t cls_idx, int pool, int zero, uint8_t kind)
             continue;
         }
         p = gc_new_page(cls_idx, pool);
+        gc_unlock();
+        if (!p) {
+            if (!gc_collecting && rt_gc_stack_base) {
+                gc_trigger_collect(1, 1, 1);
+                gc_lock();
+                p = gc_new_page(cls_idx, pool);
+                gc_unlock();
+            }
+            if (!p) rt_fail("MemoryError", "");
+        }
         b->cur_page = p;
         b->slot_size = p->h.slot_size;
         b->bump_cur = p->h.base;
@@ -1229,7 +1356,7 @@ static void *gc_refill(size_t cls_idx, int pool, int zero, uint8_t kind)
         b->word_base = 0;
         b->next_word = 0;
         b->nwords = 0;
-        gc_alloc_since_gc += (size_t)p->h.nslots * p->h.slot_size;
+        RT_ATOMIC_ADD_RELAXED(&gc_alloc_since_gc, (size_t)p->h.nslots * p->h.slot_size);
         void *r = b->bump_cur;
         b->bump_cur += b->slot_size;
         size_t idx = b->bump_idx++;
@@ -1251,7 +1378,9 @@ static void *gc_alloc_large(size_t n, int atomic, uint8_t kind)
         total = r;
     }
     size_t alloc_n = total - sizeof(gc_large);
-    if (!gc_collecting && rt_gc_stack_base && gc_alloc_since_gc > 0 && gc_alloc_since_gc + alloc_n >= gc_threshold) {
+    rt_gc_safepoint();
+    size_t since = RT_ATOMIC_LOAD_RELAXED(&gc_alloc_since_gc);
+    if (!gc_collecting && rt_gc_stack_base && since > 0 && since + alloc_n >= gc_threshold) {
         gc_trigger_collect(1, 1, 0);
     }
     gc_large *l = atomic ? malloc(total) : calloc(1, total);
@@ -1262,6 +1391,7 @@ static void *gc_alloc_large(size_t n, int atomic, uint8_t kind)
         }
         if (!l) rt_fail("MemoryError", "");
     }
+    gc_lock();
     l->h.next = gc_large_list;
     l->h.size = alloc_n;
     l->h.dirty_cards = 0;
@@ -1280,11 +1410,12 @@ static void *gc_alloc_large(size_t n, int atomic, uint8_t kind)
     if (end > gc_large_max) gc_large_max = end;
     if (base < gc_min_addr) gc_min_addr = base;
     if (end > gc_max_addr) gc_max_addr = end;
-    gc_alloc_since_gc += alloc_n;
+    RT_ATOMIC_ADD_RELAXED(&gc_alloc_since_gc, alloc_n);
     if (alloc_n >= gc_threshold) {
         size_t bump = gc_threshold < GC_MIN_THRESHOLD ? GC_MIN_THRESHOLD : gc_threshold;
         gc_threshold = alloc_n + bump;
     }
+    gc_unlock();
     return (void *)(l + 1);
 }
 
@@ -1292,7 +1423,7 @@ void *rt_alloc(size_t n)
 {
     if (n <= GC_SMALL_MAX) {
         size_t c = gc_size_class(n, 0);
-        gc_bin *b = &gc_bins[2][c];
+        gc_bin *b = &gc_cur_mcache()->bins[2][c];
         if (b->bump_cur < b->bump_end) {
             void *p = b->bump_cur;
             b->bump_cur += b->slot_size;
@@ -1317,7 +1448,7 @@ void *rt_alloc_uninit(size_t n)
 {
     if (n <= GC_SMALL_MAX) {
         size_t c = gc_size_class(n, 0);
-        gc_bin *b = &gc_bins[2][c];
+        gc_bin *b = &gc_cur_mcache()->bins[2][c];
         if (b->bump_cur < b->bump_end) {
             void *p = b->bump_cur;
             b->bump_cur += b->slot_size;
@@ -1341,7 +1472,7 @@ void *rt_alloc_kind(size_t n, uint8_t kind)
     if (kind == RT_GCK_CONSERVATIVE) return rt_alloc(n);
     if (n <= GC_SMALL_MAX) {
         size_t c = gc_size_class(n, 0);
-        gc_bin *b = &gc_bins[0][c];
+        gc_bin *b = &gc_cur_mcache()->bins[0][c];
         if (b->bump_cur < b->bump_end) {
             void *p = b->bump_cur;
             b->bump_cur += b->slot_size;
@@ -1368,7 +1499,7 @@ void *rt_alloc_kind_uninit(size_t n, uint8_t kind)
     if (kind == RT_GCK_CONSERVATIVE) return rt_alloc_uninit(n);
     if (n <= GC_SMALL_MAX) {
         size_t c = gc_size_class(n, 0);
-        gc_bin *b = &gc_bins[0][c];
+        gc_bin *b = &gc_cur_mcache()->bins[0][c];
         if (b->bump_cur < b->bump_end) {
             void *p = b->bump_cur;
             b->bump_cur += b->slot_size;
@@ -1393,7 +1524,7 @@ void *rt_alloc_atomic(size_t n)
 {
     if (n <= GC_SMALL_MAX) {
         size_t c = gc_size_class(n, 1);
-        gc_bin *b = &gc_bins[1][c];
+        gc_bin *b = &gc_cur_mcache()->bins[1][c];
         if (b->bump_cur < b->bump_end) {
             void *p = b->bump_cur;
             b->bump_cur += b->slot_size;

@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 /* ---------- shared internal structs & macros ---------- */
 
@@ -25,7 +28,6 @@ enum { CK_UTF8, CK_ASCII, CK_LATIN1, CK_UTF16, CK_UTF32, CK_CHARMAP, CK_UTF8SIG,
 #endif
 enum { EH_STRICT, EH_IGNORE, EH_REPLACE, EH_BACKSLASH, EH_XML, EH_SURROGATEESCAPE, EH_SURROGATEPASS, EH_NAMEREPLACE, EH_UNKNOWN };
 
-typedef struct { char *p; size_t len, cap; } rt_sbuf_scratch;
 typedef struct { const uint32_t *d; int64_t n; int neg; uint32_t buf[2]; } bview;
 typedef struct { const rt_name *name; rt_val v; int64_t seq; } ntab_ent;
 typedef struct { int64_t used, live, cap; ntab_ent *ent; int64_t next; rt_dict *dict; } ntab;
@@ -95,12 +97,12 @@ static inline bool is_not_impl(rt_val v) { return rt_is_not_impl_obj(v); }
 
 /* ---------- rt_base.c ---------- */
 extern void (*rt_fail_hook)(const char *error_name, const char *message);
-extern uintptr_t rt_gc_stack_base;
+#define rt_gc_stack_base (rt_tls_get()->stack_base)
 extern size_t out_len;
 extern int io_stdout_dirty;
 extern int rt_argc_raw;
 extern char **rt_argv_raw;
-extern const char *rt_stack_what;
+#define rt_stack_what (rt_tls_get()->stack_what)
 extern void (*rt_throw_hook)(const char *name, const char *msg, int64_t len);
 extern const char *(*rt_attr_err_suffix_hook)(const char *msg, char *buf, size_t cap);
 extern void (*rt_io_flush_stdout_hook)(void);
@@ -116,8 +118,56 @@ rt_dict *rt_sys_modules(void);
 extern void (*rt_gc_shutdown_hook)(void);
 extern rt_str (*rt_big_to_str_hook)(rt_val a);
 extern void (*rt_abc_check_abstract_hook)(rt_class *c);
-extern rt_val rt_cls_ns_stack[64];
-extern int rt_cls_ns_top;
+#define rt_cls_ns_stack (rt_tls_get()->cls_ns_stack)
+#define rt_cls_ns_top   (rt_tls_get()->cls_ns_top)
+
+/* ---------- free-threaded runtime coordination, safepoints, and fine-grained locks ---------- */
+enum { RT_GC_RUNNING = 0, RT_GC_SAFE = 1 };
+
+typedef struct {
+    int active;
+} rt_gc_detach_guard;
+
+#if defined(__unix__) || defined(__APPLE__)
+typedef struct rt_rlock {
+    pthread_mutex_t mu;
+    rt_atomic_uptr owner;
+    uint32_t depth;
+} rt_rlock;
+#define RT_RLOCK_INIT { PTHREAD_MUTEX_INITIALIZER, 0, 0 }
+#else
+typedef struct rt_rlock {
+    rt_atomic_uptr owner;
+    uint32_t depth;
+} rt_rlock;
+#define RT_RLOCK_INIT { 0, 0 }
+#endif
+
+extern rt_thread_state *rt_threads_head;
+extern rt_rlock rt_io_lock;
+extern rt_rlock rt_name_lock;
+extern rt_rlock rt_shape_lock;
+extern rt_rlock rt_mro_lock;
+extern rt_rlock rt_sbuf_lock;
+
+void rt_mt_enable(void);
+void rt_thread_register(rt_thread_state *ts, const void *stack_anchor, size_t stack_bytes);
+void rt_thread_unregister(rt_thread_state *ts);
+int64_t rt_os_thread_ident(void);
+int64_t rt_os_native_tid(void);
+int rt_stw_begin(const void *regs_ptr, size_t regs_size);
+void rt_stw_end(void);
+void rt_gc_detach_enter(rt_gc_detach_guard *g);
+void rt_gc_detach_leave(rt_gc_detach_guard *g);
+void rt_lock_acquire(rt_rlock *lk);
+void rt_lock_release(rt_rlock *lk);
+void rt_obj_lock(const void *p);
+void rt_obj_unlock(const void *p);
+void rt_ic_lock(const void *p);
+void rt_ic_unlock(const void *p);
+void rt_locks_unwind_to(int target_n);
+void *rt_gc_mcache_alloc(void);
+void rt_gc_mcache_release(void *mc);
 extern int rt_finalizing;
 extern rt_val rt_agen_firstiter;
 extern rt_val rt_agen_finalizer;
@@ -307,7 +357,7 @@ uint32_t rt_codec_cm_char(int arg, unsigned char b);
 size_t rt_codec_count(void);
 
 /* ---------- rt_str.c ---------- */
-extern rt_sbuf_scratch g_sb;
+#define g_sb (rt_tls_get()->sb)
 rt_str make_str(const void *src, size_t n);
 _Noreturn void fail_with_repr(const char *name, const char *what, rt_str s);
 void trim_spaces(rt_str s, const unsigned char **pp, const unsigned char **ep);
@@ -387,9 +437,10 @@ static inline rt_bool rt_key_eq(rt_val a, rt_val b)
 }
 
 /* ---------- rt_val.c ---------- */
-extern bool rt_aug_on;
-extern rt_val rt_aug_a, rt_aug_b;
-extern int repr_n;
+#define rt_aug_on (rt_tls_get()->aug_on)
+#define rt_aug_a  (rt_tls_get()->aug_a)
+#define rt_aug_b  (rt_tls_get()->aug_b)
+#define repr_n    (rt_tls_get()->repr_len)
 extern const char *const list_methods[];
 extern const char *const dict_methods[];
 extern const char *const tuple_methods[];

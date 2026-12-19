@@ -2,7 +2,7 @@
  * assignments of the items. Error texts are CPython's (3.15): the "got N" part of "too many values" appears only for a list, a
  * tuple or a dict, whose size is known without iterating. */
 
-int rt_unpack_mode = 0;
+/* rt_unpack_mode lives in rt_thread_state (rt.h). */
 
 rt_list *rt_unpack(rt_val x, int64_t n, int64_t star)
 {

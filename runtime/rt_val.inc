@@ -528,17 +528,10 @@ rt_bool rt_val_truthy(rt_val a)
 /* `a op= b` on Values: the emitter calls rt_aug_set(a, b) before the operator and rt_aug_clear() after it, so the TypeError of an operator that
  * no operand supports says "+=" as CPython does for an augmented assignment. The pair is compared, so an operator that a user method runs inside
  * the statement keeps the plain text; any exception clears the mark (rt_throw). */
-bool rt_aug_on;
-rt_val rt_aug_a, rt_aug_b;
-static bool rt_aug_rooted;
 void rt_aug_set(rt_val a, rt_val b)
 {
-    if (!rt_aug_rooted) {
-        rt_aug_rooted = true;
-        rt_gc_add_root(&rt_aug_a, sizeof rt_aug_a);
-        rt_gc_add_root(&rt_aug_b, sizeof rt_aug_b);
-    }
-    rt_aug_a = a; rt_aug_b = b; rt_aug_on = true;
+    rt_thread_state *ts = rt_tls_get();
+    ts->aug_a = a; ts->aug_b = b; ts->aug_on = true;
 }
 void rt_aug_clear(void) { rt_aug_on = false; }
 static bool aug_same(rt_val x, rt_val y)         /* a str is boxed afresh for each call, so it is compared by content */
@@ -1129,20 +1122,20 @@ rt_bool rt_val_contains(rt_val c, rt_val item)
 
 /* ---------- repr / str / print ---------- */
 
-static const void *repr_stack[RT_NEST_LIMIT + 16];
-int repr_n;
-static bool repr_rooted;
-
-static void repr_gc_mark(void)
-{
-    if (repr_n > 0) rt_gc_scan_range(repr_stack, (size_t)repr_n * sizeof repr_stack[0]);
-}
-
 static bool repr_enter(const void *p)
 {
-    if (!repr_rooted) { repr_rooted = true; rt_gc_add_root_hook(repr_gc_mark); }
-    for (int i = 0; i < repr_n; i++) if (repr_stack[i] == p) return false;
-    repr_stack[repr_n++] = p;
+    rt_thread_state *ts = rt_tls_get();
+    for (int i = 0; i < ts->repr_len; i++) if (ts->repr_stack[i] == p) return false;
+    if (ts->repr_len >= ts->repr_cap) {
+        int nc = ts->repr_cap ? ts->repr_cap * 2 : 32;
+        if (nc > RT_NEST_LIMIT + 16) nc = RT_NEST_LIMIT + 16;
+        if (ts->repr_len >= nc) rt_recursion_fail();
+        const void **ns = realloc(ts->repr_stack, (size_t)nc * sizeof *ns);
+        if (!ns) rt_fail("MemoryError", "");
+        ts->repr_stack = ns;
+        ts->repr_cap = nc;
+    }
+    ts->repr_stack[ts->repr_len++] = p;
     return true;
 }
 

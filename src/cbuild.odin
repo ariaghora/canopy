@@ -739,6 +739,9 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	append(&link_args, ..objects[:])
 	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objects[:])
 	append(&link_args, "-lm")
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		append(&link_args, "-lpthread")
+	}
 	append(&link_args, ..ext_libs[:])
 	link := Cc_Job{module = -2, label = "the link", args = link_args[:], log = strings.concatenate({tmp, "/link.log"})}
 	if start_msg := cc_job_start(opts, &link); start_msg != "" {

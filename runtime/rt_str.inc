@@ -25,9 +25,7 @@ size_t u8_encode(uint32_t cp, char *o)
     return 4;
 }
 
-/* ---------- scratch buffer (never freed; grows to the largest need) ---------- */
-
-rt_sbuf_scratch g_sb;
+/* ---------- per-thread scratch buffer (g_sb is macro on rt_tls_get()->sb) ---------- */
 
 void sb_grow(size_t extra)
 {
@@ -48,18 +46,27 @@ rt_str sb_take(size_t mark) { rt_str r = make_str(g_sb.p + mark, g_sb.len - mark
 
 /* ---------- code point positions ---------- */
 
-static const char *sc_p;                 /* one-entry cache: code point count of the last long string measured */
-static int64_t sc_len, sc_ncp;
+static int sc_hook_registered;
 
-static void rt_str_ncp_clear(void) { sc_p = NULL; sc_len = 0; sc_ncp = 0; }
+static void rt_str_ncp_clear(void)
+{
+    if (rt_threads_head) {
+        for (rt_thread_state *t = rt_threads_head; t; t = t->next) {
+            t->sc_p = NULL; t->sc_len = 0; t->sc_ncp = 0;
+        }
+    } else {
+        rt_main_tls.sc_p = NULL; rt_main_tls.sc_len = 0; rt_main_tls.sc_ncp = 0;
+    }
+}
 
 int64_t str_ncp(rt_str s)
 {
     if (s.len < 64) return rt_str_len(s);
-    if (s.p == sc_p && s.len == sc_len) return sc_ncp;
+    rt_thread_state *ts = rt_tls_get();
+    if (s.p == ts->sc_p && s.len == ts->sc_len) return ts->sc_ncp;
     int64_t n = rt_str_len(s);
-    if (!sc_p) rt_gc_add_sweep_hook(rt_str_ncp_clear);
-    sc_p = s.p; sc_len = s.len; sc_ncp = n;
+    if (!sc_hook_registered) { sc_hook_registered = 1; rt_gc_add_sweep_hook(rt_str_ncp_clear); }
+    ts->sc_p = s.p; ts->sc_len = s.len; ts->sc_ncp = n;
     return n;
 }
 

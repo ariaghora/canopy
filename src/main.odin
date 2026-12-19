@@ -419,6 +419,9 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 	append(&link_args, "-o", opts.output, program_object)
 	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objs[:])
 	append(&link_args, "-lm")
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		append(&link_args, "-lpthread")
+	}
 	append(&link_args, ..ext_libs[:])
 	if msg := run_cc(opts, link_args[:]); msg != "" {
 		return msg

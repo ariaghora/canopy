@@ -197,7 +197,7 @@ const rt_name *rt_name_of_val(rt_val v)
 /* ---------- name -> value tables (instance extra tables, class extra tables, function attributes) ---------- */
 
 const rt_name ntab_tomb = { { { { "", 0 }, -1 } }, -1, 0, 0, 0, 0 };
-static ntab_ent ntab_dscratch;                                      /* what ntab_find answers for a table in dict mode: a copy, valid until the next call */
+static _Thread_local ntab_ent ntab_dscratch;                        /* what ntab_find answers for a table in dict mode: a copy, valid until the next call */
 static rt_val ntab_key(const rt_name *n) { return rt_val_str_ptr_val(&n->s); }   /* names are never freed: the key can point into one */
 
 static uint64_t ntab_hash(const rt_name *n) { return ((uint64_t)n->id * 0x9E3779B97F4A7C15ULL) >> 32; }

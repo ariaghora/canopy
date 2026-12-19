@@ -723,28 +723,10 @@ static void gc_prepare_large_sorted(int clear_marks)
 
 static void gc_flush_bins(void)
 {
-    for (int a = 0; a < GC_NPOOLS; a++) {
-        for (int c = 0; c < GC_NCLASSES; c++) {
-            gc_bin *b = &gc_bins[a][c];
-            gc_page *p = b->cur_page;
-            if (!p) continue;
-            if (b->free_word) {
-                gc_page_bp(p, b->word_base >> 6)->alloc &= ~b->free_word;
-                b->free_word = 0;
-            }
-            if (b->bump_idx > b->bump_start) {
-                gc_set_alloc_range(p, b->bump_start, b->bump_idx);
-                if (b->bump_idx > p->h.bump_used) p->h.bump_used = b->bump_idx;
-            }
-            b->pure_cards = 0;
-            b->bump_cur = NULL;
-            b->bump_end = NULL;
-            b->cur_page = NULL;
-            b->word_base = 0;
-            b->next_word = 0;
-            b->nwords = 0;
-            b->bump_idx = 0;
-            b->bump_start = 0;
+    gc_flush_mcache(&gc_main_mcache, 0);
+    for (rt_thread_state *t = rt_threads_head; t; t = t->next) {
+        if (t->gc_mcache && t->gc_mcache != &gc_main_mcache) {
+            gc_flush_mcache((gc_mcache *)t->gc_mcache, 0);
         }
     }
 }
@@ -772,15 +754,23 @@ static void gc_enqueue_finalizer(rt_obj *o)
 
 static void gc_drain_finalizers(void)
 {
-    if (gc_in_finalizer || gc_fin_qhead >= gc_fin_qtail) return;
+    rt_thread_state *ts = rt_tls_get();
+    if (ts->gc_in_finalizer) return;
+    gc_lock();
+    if (gc_in_finalizer || gc_fin_qhead >= gc_fin_qtail) { gc_unlock(); return; }
     gc_in_finalizer = 1;
+    ts->gc_in_finalizer = 1;
     while (gc_fin_qhead < gc_fin_qtail) {
         rt_obj *o = gc_fin_queue[gc_fin_qhead++];
+        gc_unlock();
         if (gc_fin_runner) gc_fin_runner(o);
+        gc_lock();
     }
     gc_fin_qhead = 0;
     gc_fin_qtail = 0;
     gc_in_finalizer = 0;
+    ts->gc_in_finalizer = 0;
+    gc_unlock();
 }
 
 static void gc_scan_large_dirty_cards(const gc_scan_ctx *ctx, gc_large *l)
