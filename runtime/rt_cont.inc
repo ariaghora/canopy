@@ -40,7 +40,9 @@ rt_list *rt_list_new(void) { return rt_list_new_cap(0); }
 
 void rt_list_box(rt_list *l)
 {
-    if (l->kind == RT_LIST_VAL) return;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
+    if (l->kind == RT_LIST_VAL) { if (mt) rt_obj_unlock(l); return; }
     int64_t n = l->len, cap = l->cap;
     rt_val *nv = cap ? rt_alloc_kind((size_t)cap * sizeof(rt_val), RT_GCK_VALS) : NULL;
     if (l->kind == RT_LIST_INT) {
@@ -50,6 +52,7 @@ void rt_list_box(rt_list *l)
     l->u.v = nv;
     l->kind = RT_LIST_VAL;
     rt_gc_wb(l);
+    if (mt) rt_obj_unlock(l);
 }
 
 static void list_reserve_int(rt_list *l, int64_t need)
@@ -110,59 +113,74 @@ rt_list *rt_list_from_i64(int64_t n, const rt_int *items)
 
 rt_list *rt_list_copy(const rt_list *l)
 {
-    if (l->len <= 0) return rt_list_new();
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
+    if (l->len <= 0) { if (mt) rt_obj_unlock(l); return rt_list_new(); }
     if (l->kind == RT_LIST_INT) {
         rt_list *r = rt_list_new_int_cap(l->len);
         memcpy(r->u.i, l->u.i, (size_t)l->len * sizeof(rt_int));
         r->len = l->len;
+        if (mt) rt_obj_unlock(l);
         return r;
     }
     rt_list *r = rt_list_new_cap(l->len);
     memcpy(r->u.v, l->u.v, (size_t)l->len * sizeof(rt_val));
     r->len = l->len;
+    if (mt) rt_obj_unlock(l);
     return r;
 }
 
 void rt_list_append_slow(rt_list *l, rt_val v)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     rt_int iv;
     if (l->kind == RT_LIST_EMPTY) {
-        if (rt_val_is_int(v)) { list_reserve_int(l, 1); l->u.i[l->len++] = rt_val_i48(v); return; }
-        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { list_reserve_int(l, 1); l->u.i[l->len++] = iv; return; }
+        if (rt_val_is_int(v)) { list_reserve_int(l, 1); l->u.i[l->len++] = rt_val_i48(v); if (mt) rt_obj_unlock(l); return; }
+        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { list_reserve_int(l, 1); l->u.i[l->len++] = iv; if (mt) rt_obj_unlock(l); return; }
         list_reserve_val(l, 1);
         rt_val *dst = &l->u.v[l->len++];
         *dst = v;
         rt_gc_wb_val(dst, v);
+        if (mt) rt_obj_unlock(l);
         return;
     }
     if (l->kind == RT_LIST_INT) {
-        if (rt_val_is_int(v)) { list_reserve_int(l, l->len + 1); l->u.i[l->len++] = rt_val_i48(v); return; }
-        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { list_reserve_int(l, l->len + 1); l->u.i[l->len++] = iv; return; }
+        if (rt_val_is_int(v)) { list_reserve_int(l, l->len + 1); l->u.i[l->len++] = rt_val_i48(v); if (mt) rt_obj_unlock(l); return; }
+        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { list_reserve_int(l, l->len + 1); l->u.i[l->len++] = iv; if (mt) rt_obj_unlock(l); return; }
         rt_list_box(l);
     }
     if (l->len == l->cap) list_reserve_val(l, l->len + 1);
     rt_val *dst = &l->u.v[l->len++];
     *dst = v;
     rt_gc_wb_val(dst, v);
+    if (mt) rt_obj_unlock(l);
 }
 
 rt_val rt_list_get_slow(rt_list *l, rt_int i)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     if (!index_ok(&i, l->len)) rt_fail("IndexError", "list index out of range");
-    return rt_list_item(l, i);
+    rt_val r = rt_list_item(l, i);
+    if (mt) rt_obj_unlock(l);
+    return r;
 }
 
 void rt_list_set_slow(rt_list *l, rt_int i, rt_val v)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     if (!index_ok(&i, l->len)) rt_fail("IndexError", "list assignment index out of range");
     if (l->kind == RT_LIST_INT) {
         rt_int iv;
-        if (rt_val_is_int(v)) { l->u.i[i] = rt_val_i48(v); return; }
-        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { l->u.i[i] = iv; return; }
+        if (rt_val_is_int(v)) { l->u.i[i] = rt_val_i48(v); if (mt) rt_obj_unlock(l); return; }
+        if (rt_val_is_big(v) && rt_big_to_i64(v, &iv)) { l->u.i[i] = iv; if (mt) rt_obj_unlock(l); return; }
         rt_list_box(l);
     }
     l->u.v[i] = v;
     rt_gc_wb_val(&l->u.v[i], v);
+    if (mt) rt_obj_unlock(l);
 }
 
 
@@ -170,6 +188,8 @@ void rt_list_set_slow(rt_list *l, rt_int i, rt_val v)
 
 void rt_list_delete(rt_list *l, rt_int i)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     if (!index_ok(&i, l->len)) rt_fail("IndexError", "list assignment index out of range");
     if (i + 1 < l->len) {
         if (l->kind == RT_LIST_INT) memmove(l->u.i + i, l->u.i + i + 1, (size_t)(l->len - i - 1) * sizeof(rt_int));
@@ -180,27 +200,36 @@ void rt_list_delete(rt_list *l, rt_int i)
         }
     }
     l->len--;
+    if (mt) rt_obj_unlock(l);
 }
 
 rt_list *rt_list_slice(rt_list *l, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     int64_t start, step;
     int64_t cnt = slice_adjust(l->len, ha, a, hb, b, hc, c, &start, &step);
-    if (cnt <= 0) return rt_list_new();
+    if (cnt <= 0) { if (mt) rt_obj_unlock(l); return rt_list_new(); }
     if (l->kind == RT_LIST_INT) {
         rt_list *r = rt_list_new_int_cap(cnt);
         for (int64_t k = 0; k < cnt; k++) r->u.i[k] = l->u.i[start + k * step];
         r->len = cnt;
+        if (mt) rt_obj_unlock(l);
         return r;
     }
     rt_list *r = rt_list_new_cap(cnt);
     for (int64_t k = 0; k < cnt; k++) r->u.v[k] = l->u.v[start + k * step];
     r->len = cnt;
+    if (mt) rt_obj_unlock(l);
     return r;
 }
 
 rt_list *rt_list_concat(rt_list *a, rt_list *b)
 {
+    if (rt_mt_is_active()) {
+        a = rt_list_copy(a);
+        b = rt_list_copy(b);
+    }
     if (a->len == 0) return rt_list_copy(b);
     if (b->len == 0) return rt_list_copy(a);
     if (a->kind == RT_LIST_INT && b->kind == RT_LIST_INT) {
@@ -232,7 +261,9 @@ static void repeat_into(rt_val *dst, const rt_val *src, int64_t len, int64_t n)
 
 rt_list *rt_list_repeat(rt_list *l, rt_int n)
 {
-    if (n <= 0 || l->len == 0) return rt_list_new();
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
+    if (n <= 0 || l->len == 0) { if (mt) rt_obj_unlock(l); return rt_list_new(); }
     int64_t total;
     if ((uint64_t)n > (uint64_t)RT_MAX_ELEMS / (uint64_t)l->len) rt_fail("MemoryError", "");   /* l->len * n > RT_MAX_ELEMS (n > 1 and len > 0 here) */
     total = l->len * n;
@@ -245,11 +276,13 @@ rt_list *rt_list_repeat(rt_list *l, rt_int n)
             for (int64_t k = 0; k < n; k++) memcpy(r->u.i + k * l->len, l->u.i, (size_t)l->len * sizeof(rt_int));
         }
         r->len = total;
+        if (mt) rt_obj_unlock(l);
         return r;
     }
     rt_list *r = rt_list_new_cap(total);
     repeat_into(r->u.v, l->u.v, l->len, n);
     r->len = total;
+    if (mt) rt_obj_unlock(l);
     return r;
 }
 
@@ -258,12 +291,16 @@ void rt_list_extend(rt_list *l, rt_val iterable)
     list_hint_check(iterable);
     if (rt_val_is_list(iterable)) {
         rt_list *s = rt_val_list_ptr(iterable);
+        bool mt = rt_mt_is_active();
+        if (mt && s != l) s = rt_list_copy(s);
+        if (mt) rt_obj_lock(l);
         int64_t n = s->len;
-        if (n == 0) return;
+        if (n == 0) { if (mt) rt_obj_unlock(l); return; }
         if ((l->kind == RT_LIST_EMPTY || l->kind == RT_LIST_INT) && s->kind == RT_LIST_INT) {
             list_reserve_int(l, l->len + n);              /* l.extend(l): read source after reserve, n is old len */
             memmove(l->u.i + l->len, s->u.i, (size_t)n * sizeof(rt_int));
             l->len += n;
+            if (mt) rt_obj_unlock(l);
             return;
         }
         list_reserve_val(l, l->len + n);                  /* boxes l if needed; if s == l both are now RT_LIST_VAL */
@@ -275,12 +312,15 @@ void rt_list_extend(rt_list *l, rt_val iterable)
             rt_gc_wb_range(l->u.v + l->len, nb);
         }
         l->len += n;
+        if (mt) rt_obj_unlock(l);
         return;
     }
     if (rt_val_is_tuple(iterable)) {
         rt_tuple *t = rt_val_tuple_ptr(iterable);
         int64_t n = t->len;
         if (n == 0) return;
+        bool mt = rt_mt_is_active();
+        if (mt) rt_obj_lock(l);
         if (l->kind == RT_LIST_EMPTY || l->kind == RT_LIST_INT) {
             bool all_int = true;
             for (int64_t k = 0; k < n; k++) if (!rt_val_is_int(t->items[k])) { all_int = false; break; }
@@ -288,6 +328,7 @@ void rt_list_extend(rt_list *l, rt_val iterable)
                 list_reserve_int(l, l->len + n);
                 for (int64_t k = 0; k < n; k++) l->u.i[l->len + k] = rt_val_i48(t->items[k]);
                 l->len += n;
+                if (mt) rt_obj_unlock(l);
                 return;
             }
         }
@@ -296,6 +337,7 @@ void rt_list_extend(rt_list *l, rt_val iterable)
         memcpy(l->u.v + l->len, t->items, nb);
         rt_gc_wb_range(l->u.v + l->len, nb);
         l->len += n;
+        if (mt) rt_obj_unlock(l);
         return;
     }
     rt_iter it = rt_val_iter(iterable);
@@ -306,13 +348,16 @@ void rt_list_extend(rt_list *l, rt_val iterable)
 /* l[start:stop] = src's items, for 0 <= start <= stop <= len; src is a private list (CPython's list_ass_slice) */
 void rt_list_splice(rt_list *l, int64_t start, int64_t stop, rt_list *src)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     int64_t n = src->len, d = n - (stop - start);
     if ((l->kind == RT_LIST_EMPTY || l->kind == RT_LIST_INT) && (src->kind == RT_LIST_EMPTY || src->kind == RT_LIST_INT)) {
-        if (n == 0 && d == 0) return;
+        if (n == 0 && d == 0) { if (mt) rt_obj_unlock(l); return; }
         if (d > 0) list_reserve_int(l, l->len + d);
         if (d != 0 && l->len > stop) memmove(l->u.i + stop + d, l->u.i + stop, (size_t)(l->len - stop) * sizeof(rt_int));
         if (n > 0) memcpy(l->u.i + start, src->u.i, (size_t)n * sizeof(rt_int));
         l->len += d;
+        if (mt) rt_obj_unlock(l);
         return;
     }
     if (l->kind != RT_LIST_VAL) rt_list_box(l);
@@ -321,6 +366,7 @@ void rt_list_splice(rt_list *l, int64_t start, int64_t stop, rt_list *src)
     for (int64_t k = 0; k < n; k++) l->u.v[start + k] = rt_list_item(src, k);
     l->len += d;
     if (l->len > start) rt_gc_wb_range(l->u.v + start, (size_t)(l->len - start) * sizeof(rt_val));
+    if (mt) rt_obj_unlock(l);
 }
 
 /* del l[start], l[start + step], ... (cnt items, all inside the list; step may be negative) */
@@ -331,6 +377,8 @@ void rt_list_delslice(rt_list *l, int64_t start, int64_t step, int64_t cnt)
         start += (cnt - 1) * step;
         step = -step;
     }
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     int64_t w = start;
     if (l->kind == RT_LIST_INT) {
         for (int64_t k = 0; k < cnt; k++) {
@@ -347,10 +395,21 @@ void rt_list_delslice(rt_list *l, int64_t start, int64_t step, int64_t cnt)
         if (w > start) rt_gc_wb_range(l->u.v + start, (size_t)(w - start) * sizeof(rt_val));
     }
     l->len -= cnt;
+    if (mt) rt_obj_unlock(l);
 }
 
 rt_bool rt_list_contains(rt_list *l, rt_val x)
 {
+    if (rt_mt_is_active()) {
+        rt_list *snap = rt_list_copy(l);
+        if (snap->kind == RT_LIST_INT && (rt_val_is_int(x) || rt_val_is_bool(x))) {
+            rt_int t = rt_val_i48(x);
+            for (int64_t i = 0; i < snap->len; i++) if (snap->u.i[i] == t) return true;
+            return false;
+        }
+        for (int64_t i = 0; i < snap->len; i++) if (rt_val_eq(rt_list_item(snap, i), x)) return true;
+        return false;
+    }
     if (l->kind == RT_LIST_INT && (rt_val_is_int(x) || rt_val_is_bool(x))) {
         rt_int t = rt_val_i48(x);
         for (int64_t i = 0; i < l->len; i++) if (l->u.i[i] == t) return true;
@@ -409,10 +468,16 @@ static rt_tuple *rt_empty_tuple;
 rt_tuple *rt_tuple_empty(void)
 {
     if (!rt_empty_tuple) {
-        rt_empty_tuple = rt_alloc_kind(sizeof(rt_tuple), RT_GCK_TUPLE);
-        rt_empty_tuple->len = 0;
-        rt_empty_tuple->py_hash = -1;
-        rt_gc_add_root(&rt_empty_tuple, sizeof rt_empty_tuple);
+        bool mt = rt_mt_is_active();
+        if (mt) rt_lock_acquire(&rt_name_lock);
+        if (!rt_empty_tuple) {
+            rt_tuple *t = rt_alloc_kind(sizeof(rt_tuple), RT_GCK_TUPLE);
+            t->len = 0;
+            t->py_hash = -1;
+            rt_gc_add_root(&rt_empty_tuple, sizeof rt_empty_tuple);
+            rt_empty_tuple = t;
+        }
+        if (mt) rt_lock_release(&rt_name_lock);
     }
     return rt_empty_tuple;
 }
@@ -644,45 +709,58 @@ int64_t dict_find_name(rt_dict *d, const rt_name *n, int64_t *pslot)
 
 rt_bool dict_lookup_name(rt_dict *d, const rt_name *n, rt_val *out)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     int64_t ix = dict_find_name(d, n, NULL);
-    if (ix < 0) return false;
+    if (ix < 0) { if (mt) rt_obj_unlock(d); return false; }
     *out = d->ent[ix].value;
+    if (mt) rt_obj_unlock(d);
     return true;
 }
 
 void dict_set_name(rt_dict *d, const rt_name *n, rt_val v)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     int64_t h = n->dict_hash;
     if (d->keykind == 0) d->keykind = 1;
     if (!d->ent) {
         dict_alloc(d, 8);
     } else {
         int64_t ix = dict_find_name(d, n, NULL);
-        if (ix >= 0) { d->ent[ix].value = v; rt_gc_wb_val(&d->ent[ix], v); return; }
+        if (ix >= 0) { d->ent[ix].value = v; rt_gc_wb_val(&d->ent[ix], v); if (mt) rt_obj_unlock(d); return; }
         if (d->nent >= d->cap) dict_resize(d, d->len);
     }
     rt_val key = rt_val_str_ptr_val(&n->s);
     dict_place_raw(d, key, h, v);
     d->len++;
+    if (mt) rt_obj_unlock(d);
 }
 
 rt_bool dict_delete_name(rt_dict *d, const rt_name *n)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     int64_t slot = 0;
     int64_t ix = dict_find_name(d, n, &slot);
-    if (ix < 0) return false;
+    if (ix < 0) { if (mt) rt_obj_unlock(d); return false; }
     d->idx[slot] = -2;
     d->ent[ix].key = rt_val_dummy();
     d->ent[ix].value = rt_val_none();
     d->len--;
+    if (mt) rt_obj_unlock(d);
     return true;
 }
 
 rt_bool rt_dict_lookup(rt_dict *d, rt_val key, rt_val *out)
 {
-    int64_t ix = dict_find(d, key, dict_key_hash(key), NULL);
-    if (ix < 0) return false;
+    int64_t h = dict_key_hash(key);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
+    int64_t ix = dict_find(d, key, h, NULL);
+    if (ix < 0) { if (mt) rt_obj_unlock(d); return false; }
     *out = d->ent[ix].value;
+    if (mt) rt_obj_unlock(d);
     return true;
 }
 
@@ -700,6 +778,8 @@ rt_val rt_dict_get(rt_dict *d, rt_val key)
 void dict_set_raw(rt_dict *d, rt_val key, rt_val v)
 {
     int64_t h = dict_key_hash(key);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     int kk = rt_val_is_str(key) ? 1 : 2;
     if (d->keykind == 0) d->keykind = kk;
     else if (d->keykind == 1 && kk == 2) { if (d->ent) dict_resize(d, d->len); d->keykind = 2; }   /* CPython converts a str-keyed dict on the first other key, growing it to used*3 */
@@ -707,22 +787,27 @@ void dict_set_raw(rt_dict *d, rt_val key, rt_val v)
         dict_alloc(d, 8);
     } else {
         int64_t ix = dict_find(d, key, h, NULL);
-        if (ix >= 0) { d->ent[ix].value = v; rt_gc_wb_val(&d->ent[ix], v); return; }
+        if (ix >= 0) { d->ent[ix].value = v; rt_gc_wb_val(&d->ent[ix], v); if (mt) rt_obj_unlock(d); return; }
         if (d->nent >= d->cap) dict_resize(d, d->len);              /* CPython: GROWTH_RATE(d) = used * 3 */
     }
     dict_place_raw(d, key, h, v);
     d->len++;
+    if (mt) rt_obj_unlock(d);
 }
 
 void dict_delete_raw(rt_dict *d, rt_val key)
 {
+    int64_t h = dict_key_hash(key);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     int64_t slot = 0;
-    int64_t ix = dict_find(d, key, dict_key_hash(key), &slot);
+    int64_t ix = dict_find(d, key, h, &slot);
     if (ix < 0) key_error(key);
     d->idx[slot] = -2;                                           /* dummy: probing continues over it */
     d->ent[ix].key = rt_val_dummy();
     d->ent[ix].value = rt_val_none();
     d->len--;
+    if (mt) rt_obj_unlock(d);
 }
 
 void rt_dict_set(rt_dict *d, rt_val key, rt_val v)
