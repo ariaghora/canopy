@@ -2424,10 +2424,88 @@ ld_is_global_enum_call :: proc(e: u32) -> bool {
 
 // Expand CPython Lib `@enum.global_enum` classes: register the module in `sys.modules` before the decorator runs,
 // and emit `<M> = <Cls>.<M>` module-level bindings so static name resolution finds exported enum members.
+// Also expand `Cls = enum.Enum('Cls', 'M1 M2', ...)` followed by `globals().update(Cls.__members__)` (e.g. `Lib/plistlib.py`).
 ld_expand_global_enum :: proc(root: u32, mod_name: string) {
 	stmts := list_get(nodes[root].a)
 	has_any := false
 	has_convert := false
+	is_enum_ctor_name :: proc(s: string) -> bool {
+		return s == "Enum" || s == "IntEnum" || s == "StrEnum" || s == "Flag" || s == "IntFlag"
+	}
+	is_globals_members_update :: proc(s: u32) -> (u32, bool) {
+		nd := nodes[s]
+		if nd.kind != .Expr_Stmt {
+			return 0, false
+		}
+		call := nodes[nd.a]
+		if call.kind != .Call {
+			return 0, false
+		}
+		upd := nodes[call.a]
+		if upd.kind != .Attribute || intern_get(upd.b) != "update" {
+			return 0, false
+		}
+		gcall := nodes[upd.a]
+		if gcall.kind != .Call || nodes[gcall.a].kind != .Name || intern_get(nodes[gcall.a].a) != "globals" {
+			return 0, false
+		}
+		args := list_get(call.b)
+		if len(args) != 1 || nodes[args[0]].kind != .Attribute || intern_get(nodes[args[0]].b) != "__members__" {
+			return 0, false
+		}
+		owner := nodes[nodes[args[0]].a]
+		if owner.kind != .Name {
+			return 0, false
+		}
+		return owner.a, true
+	}
+	collect_enum_call_members :: proc(rhs_idx: u32) -> ([dynamic]u32, bool) {
+		rhs := nodes[rhs_idx]
+		if rhs.kind != .Call {
+			return nil, false
+		}
+		callee := nodes[rhs.a]
+		ok_ctor := false
+		if callee.kind == .Name && is_enum_ctor_name(intern_get(callee.a)) {
+			ok_ctor = true
+		} else if callee.kind == .Attribute && is_enum_ctor_name(intern_get(callee.b)) {
+			ok_ctor = true
+		}
+		if !ok_ctor {
+			return nil, false
+		}
+		args := list_get(rhs.b)
+		if len(args) < 2 {
+			return nil, false
+		}
+		names_nd := nodes[args[1]]
+		members := make([dynamic]u32, 0, 8, context.temp_allocator)
+		if names_nd.kind == .Str_Lit {
+			raw := intern_get(names_nd.a)
+			cleaned, _ := strings.replace_all(raw, ",", " ", context.temp_allocator)
+			for tok in strings.fields(cleaned, context.temp_allocator) {
+				if tok != "" {
+					append(&members, intern(tok))
+				}
+			}
+			return members, len(members) > 0
+		}
+		if names_nd.kind == .List_Display || names_nd.kind == .Tuple_Display {
+			for it in list_get(names_nd.a) {
+				ind := nodes[it]
+				if ind.kind == .Str_Lit {
+					append(&members, ind.a)
+				} else if ind.kind == .Tuple_Display || ind.kind == .List_Display {
+					pair := list_get(ind.a)
+					if len(pair) >= 1 && nodes[pair[0]].kind == .Str_Lit {
+						append(&members, nodes[pair[0]].a)
+					}
+				}
+			}
+			return members, len(members) > 0
+		}
+		return nil, false
+	}
 	is_convert_stmt :: proc(s: u32) -> (u32, u32, bool) {
 		nd := nodes[s]
 		if nd.kind != .Expr_Stmt {
@@ -2450,6 +2528,10 @@ ld_expand_global_enum :: proc(root: u32, mod_name: string) {
 	for s in stmts {
 		nd := nodes[s]
 		if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && ld_is_global_enum_call(nd.b) {
+			has_any = true
+			break
+		}
+		if _, ok := is_globals_members_update(s); ok {
 			has_any = true
 			break
 		}
@@ -2551,6 +2633,21 @@ ld_expand_global_enum :: proc(root: u32, mod_name: string) {
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = nd.pos, a = mk}))
 			append(&out, s)
 			if members, ok := cbody_members[cls_name]; ok {
+				for m in members {
+					attr := node_add(Node{kind = .Attribute, pos = nd.pos, a = node_add(Node{kind = .Name, pos = nd.pos, a = cls_id}), b = m})
+					append(&out, node_add(Node{kind = .Assign, pos = nd.pos, a = node_add(Node{kind = .Name, pos = nd.pos, a = m}), b = attr}))
+				}
+			}
+			continue
+		}
+		if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name {
+			if members, ok := collect_enum_call_members(nd.b); ok {
+				cbody_members[intern_get(nodes[nd.a].a)] = members
+			}
+		}
+		if cls_id, ok := is_globals_members_update(s); ok {
+			append(&out, s)
+			if members, ok2 := cbody_members[intern_get(cls_id)]; ok2 {
 				for m in members {
 					attr := node_add(Node{kind = .Attribute, pos = nd.pos, a = node_add(Node{kind = .Name, pos = nd.pos, a = cls_id}), b = m})
 					append(&out, node_add(Node{kind = .Assign, pos = nd.pos, a = node_add(Node{kind = .Name, pos = nd.pos, a = m}), b = attr}))
