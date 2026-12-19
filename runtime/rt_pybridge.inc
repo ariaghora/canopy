@@ -41,6 +41,16 @@ typedef struct pyb_cb_root {
 
 static pyb_cb_root *pyb_cb_head;
 
+typedef struct pyb_exc_cls_entry {
+    PyTypeObject *py_type;
+    rt_class cls;
+    rt_class *bases[1];
+    char *name_copy;
+    struct pyb_exc_cls_entry *next;
+} pyb_exc_cls_entry;
+
+static pyb_exc_cls_entry *pyb_exc_cls_head;
+
 typedef struct {
     PyObject_HEAD
     pyb_cb_root *root;
@@ -70,6 +80,10 @@ static void pyb_gc_mark_roots(void)
     PYB_LOCK(pyb_list_mu);
     for (pyb_cb_root *r = pyb_cb_head; r; r = r->next) {
         rt_gc_scan_range(&r->fn, sizeof r->fn);
+    }
+    for (pyb_exc_cls_entry *e = pyb_exc_cls_head; e; e = e->next) {
+        if (e->cls.mro) rt_gc_scan_range(&e->cls.mro, sizeof e->cls.mro);
+        if (e->cls.extra) rt_gc_scan_range(&e->cls.extra, sizeof e->cls.extra);
     }
     PYB_UNLOCK(pyb_list_mu);
 }
@@ -356,6 +370,42 @@ static PyObject *pyb_make_callback_proxy(rt_val fn)
 
 /* ---------- exception bridging (CPython PyErr -> Canopy rt_raise_val) ---------- */
 
+static rt_class *pyb_custom_exc_class(PyTypeObject *tp, const char *short_nm, rt_class *base_cls)
+{
+    PYB_LOCK(pyb_list_mu);
+    for (pyb_exc_cls_entry *e = pyb_exc_cls_head; e; e = e->next) {
+        if (e->py_type == tp) {
+            PYB_UNLOCK(pyb_list_mu);
+            return &e->cls;
+        }
+    }
+    pyb_exc_cls_entry *e = (pyb_exc_cls_entry *)calloc(1, sizeof *e);
+    if (!e) {
+        PYB_UNLOCK(pyb_list_mu);
+        return base_cls;
+    }
+    size_t nlen = strlen(short_nm);
+    e->name_copy = (char *)malloc(nlen + 1u);
+    if (!e->name_copy) {
+        free(e);
+        PYB_UNLOCK(pyb_list_mu);
+        return base_cls;
+    }
+    memcpy(e->name_copy, short_nm, nlen + 1u);
+    e->py_type = tp;
+    e->bases[0] = base_cls;
+    e->cls.name = e->name_copy;
+    e->cls.size = sizeof(struct rt_exc);
+    e->cls.flags = RT_CLS_BUILTIN;
+    e->cls.bases = e->bases;
+    e->cls.nbases = 1;
+    e->cls.is_exc = 1;
+    e->next = pyb_exc_cls_head;
+    pyb_exc_cls_head = e;
+    PYB_UNLOCK(pyb_list_mu);
+    return &e->cls;
+}
+
 static rt_class *pyb_map_exc_class(PyObject *ptype)
 {
     static const struct { const char *name; rt_class *cls; } tab[] = {
@@ -400,6 +450,7 @@ static rt_class *pyb_map_exc_class(PyObject *ptype)
         { "Exception", &rt_exc_Exception },
         { "BaseException", &rt_exc_BaseException },
     };
+    rt_class *base_cls = &rt_exc_RuntimeError;
     if (ptype && PyType_Check(ptype)) {
         PyObject *mro = ((PyTypeObject *)ptype)->tp_mro;
         if (mro && PyTuple_Check(mro)) {
@@ -412,12 +463,22 @@ static rt_class *pyb_map_exc_class(PyObject *ptype)
                 const char *short_nm = dot ? dot + 1 : nm;
                 if (!short_nm) continue;
                 for (size_t k = 0; k < sizeof tab / sizeof tab[0]; k++) {
-                    if (strcmp(short_nm, tab[k].name) == 0) return tab[k].cls;
+                    if (strcmp(short_nm, tab[k].name) == 0) {
+                        base_cls = tab[k].cls;
+                        goto found_base;
+                    }
                 }
             }
         }
+    found_base:;
+        const char *own_nm = ((PyTypeObject *)ptype)->tp_name;
+        const char *own_dot = own_nm ? strrchr(own_nm, '.') : NULL;
+        const char *own_short = own_dot ? own_dot + 1 : own_nm;
+        if (own_short && own_short[0] && strcmp(own_short, base_cls->name) != 0) {
+            return pyb_custom_exc_class((PyTypeObject *)ptype, own_short, base_cls);
+        }
     }
-    return &rt_exc_RuntimeError;
+    return base_cls;
 }
 
 static _Noreturn void pyb_raise_from_pyerr(PyGILState_STATE gstate)
