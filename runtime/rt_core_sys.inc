@@ -411,6 +411,7 @@ static void nm_build_sys(rt_obj *m)
     nm_set(fl, "safe_path", rt_val_bool(0));
     nm_set(fl, "int_max_str_digits", rt_val_int(4300));
     nm_set(fl, "context_aware_warnings", rt_val_bool(0));
+    nm_set(fl, "thread_inherit_context", rt_val_bool(0));
     nm_set(m, "flags", rt_val_obj(fl));
     nm_set(m, "exit", rt_val_func(&sysf_exit));
     nm_set(m, "modules", rt_val_dict(rt_sys_modules()));

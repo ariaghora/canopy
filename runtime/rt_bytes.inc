@@ -607,6 +607,116 @@ static bool by_norm(rt_str s, char *out, size_t cap)
     return true;
 }
 
+#define CK_IDNA 100
+
+static uint32_t by_puny_adapt(uint32_t delta, uint32_t numpoints, int first)
+{
+    delta = first ? delta / 700u : delta >> 1;
+    delta += delta / numpoints;
+    uint32_t k = 0;
+    while (delta > 455u) { delta /= 35u; k += 36u; }
+    return k + (36u * delta) / (delta + 38u);
+}
+
+static char by_puny_digit(uint32_t d)
+{
+    return (char)(d < 26u ? ('a' + d) : ('0' + (d - 26u)));
+}
+
+static void by_idna_encode_label(const uint32_t *cps, size_t ncp)
+{
+    if (ncp == 0) rt_fail("UnicodeError", "encoding with 'idna' codec failed (UnicodeError: label empty or too long)");
+    bool all_ascii = true;
+    for (size_t i = 0; i < ncp; i++) {
+        if (cps[i] >= 0x80u) { all_ascii = false; break; }
+    }
+    if (all_ascii) {
+        if (ncp > 63u) rt_fail("UnicodeError", "encoding with 'idna' codec failed (UnicodeError: label empty or too long)");
+        for (size_t i = 0; i < ncp; i++) sb_putc((char)cps[i]);
+        return;
+    }
+    size_t start = g_sb.len;
+    sb_puts("xn--");
+    uint32_t b = 0;
+    for (size_t i = 0; i < ncp; i++) {
+        if (cps[i] < 0x80u) {
+            uint32_t c = cps[i];
+            if (c >= 'A' && c <= 'Z') c += 32u;
+            sb_putc((char)c);
+            b++;
+        }
+    }
+    uint32_t h = b;
+    if (b > 0) sb_putc('-');
+    uint32_t n = 128u, delta = 0, bias = 72u;
+    while (h < (uint32_t)ncp) {
+        uint32_t m = 0x110000u;
+        for (size_t i = 0; i < ncp; i++) {
+            uint32_t c = cps[i];
+            if (c >= n && c < m) m = c;
+        }
+        delta += (m - n) * (h + 1u);
+        n = m;
+        for (size_t i = 0; i < ncp; i++) {
+            uint32_t c = cps[i];
+            if (c < n) {
+                delta++;
+            } else if (c == n) {
+                uint32_t q = delta;
+                for (uint32_t k = 36u; ; k += 36u) {
+                    uint32_t t = (k <= bias) ? 1u : (k >= bias + 26u ? 26u : k - bias);
+                    if (q < t) break;
+                    sb_putc(by_puny_digit(t + (q - t) % (36u - t)));
+                    q = (q - t) / (36u - t);
+                }
+                sb_putc(by_puny_digit(q));
+                bias = by_puny_adapt(delta, h + 1u, h == b);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++;
+        n++;
+    }
+    if (g_sb.len - start > 63u) {
+        rt_fail("UnicodeError", "encoding with 'idna' codec failed (UnicodeError: label empty or too long)");
+    }
+}
+
+static rt_val by_encode_idna(rt_str s)
+{
+    if (s.len == 0) return by_new(RT_T_BYTES, NULL, 0);
+    const unsigned char *p = (const unsigned char *)s.p;
+    uint32_t *cps = rt_alloc((size_t)(s.len + 1) * sizeof *cps);
+    size_t ncp = 0;
+    for (int64_t i = 0; i < s.len;) {
+        int step = 0;
+        cps[ncp++] = u8_decode(p + i, &step);
+        i += step;
+    }
+    size_t mark = g_sb.len;
+    bool trailing_dot = false;
+    if (ncp > 0 && (cps[ncp - 1] == '.' || cps[ncp - 1] == 0x3002u || cps[ncp - 1] == 0xFF0Eu || cps[ncp - 1] == 0xFF61u)) {
+        trailing_dot = true;
+        ncp--;
+    }
+    if (ncp == 0 && trailing_dot) {
+        sb_putc('.');
+        return by_take(RT_T_BYTES, mark);
+    }
+    size_t lstart = 0;
+    for (size_t i = 0; i <= ncp; i++) {
+        bool is_dot = (i == ncp) || cps[i] == '.' || cps[i] == 0x3002u || cps[i] == 0xFF0Eu || cps[i] == 0xFF61u;
+        if (is_dot) {
+            if (lstart > 0) sb_putc('.');
+            by_idna_encode_label(cps + lstart, i - lstart);
+            lstart = i + 1;
+        }
+    }
+    if (trailing_dot) sb_putc('.');
+    return by_take(RT_T_BYTES, mark);
+}
+
 int by_codec(rt_val enc, const char *who, const char **canon)
 {
     if (rt_val_is_none(enc)) { *canon = "utf-8"; return CK_UTF8; }
@@ -627,7 +737,9 @@ int by_codec(rt_val enc, const char *who, const char **canon)
     case CK_UNICODE_ESCAPE: *canon = "unicode-escape"; return CK_UNICODE_ESCAPE;
     case CK_UNDEFINED: rt_fail("UnicodeError", "undefined encoding");
     case CK_NOTTEXT: rt_fail_fmt("LookupError", "'%.*s' is not a text encoding; use codecs.%s() to handle arbitrary codecs", (int)s.len, s.p, who);
-    default: rt_fail_fmt("NotImplementedError", "the codec '%.*s' is not supported by canopy (it has utf-8, ascii, latin-1, utf-16, utf-32, utf-8-sig and the single-byte charmap codecs such as cp1252, iso8859-2 and koi8-r)", (int)s.len, s.p);
+    default:
+        if (strcmp(norm, "idna") == 0) { *canon = "idna"; return CK_IDNA; }
+        rt_fail_fmt("NotImplementedError", "the codec '%.*s' is not supported by canopy (it has utf-8, ascii, latin-1, utf-16, utf-32, utf-8-sig and the single-byte charmap codecs such as cp1252, iso8859-2 and koi8-r)", (int)s.len, s.p);
     }
 }
 
@@ -753,6 +865,7 @@ rt_val rt_str_encode(rt_str s, rt_val *args, int64_t nargs)
     rt_val errs = nargs > 1 ? args[1] : rt_val_none();
     int eh = by_handler(errs, "encode");
     if (ck == CK_UTF16 || ck == CK_UTF32) return by_encode_wide(s, ck, canon, eh, errs);
+    if (ck == CK_IDNA) return by_encode_idna(s);
     if (ck == CK_UNICODE_ESCAPE) {
         size_t mark = g_sb.len;
         const unsigned char *p = (const unsigned char *)s.p;
@@ -947,6 +1060,7 @@ rt_val by_decode(const unsigned char *p, int64_t n, rt_val *args, int64_t nargs,
     rt_val errs = nargs > 1 ? args[1] : rt_val_none();
     int eh = by_handler(errs, who);
     if (ck == CK_UTF16 || ck == CK_UTF32) return by_decode_wide(p, n, ck, canon, eh, errs);
+    if (ck == CK_IDNA) return by_decode(p, n, &(rt_val){0}, 0, who);
     if (ck == CK_UNICODE_ESCAPE) {
         size_t mark = g_sb.len;
         int64_t i = 0;

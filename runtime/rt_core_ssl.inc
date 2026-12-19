@@ -880,7 +880,7 @@ static rt_val ssl_ctx_new(rt_val *a, int64_t n)
 
     if (proto == PY_SSL_VERSION_TLS_CLIENT) {
         o->check_hostname = 1;
-        SSL_CTX_set_verify(sctx, SSL_VERIFY_PEER, NULL);
+        SSL_CTX_set_verify(sctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
         SSL_CTX_set_min_proto_version(sctx, TLS1_2_VERSION);
     } else {
         o->check_hostname = 0;
