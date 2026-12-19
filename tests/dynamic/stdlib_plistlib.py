@@ -5,7 +5,7 @@ import io
 import plistlib
 
 # 1. Format constants (including globals().update(PlistFormat.__members__))
-print("formats:", plistlib.FMT_XML, plistlib.FMT_BINARY, plistlib.FMT_XML is plistlib.PlistFormat.FMT_XML, plistlib.FMT_BINARY is plistlib.PlistFormat.FMT_BINARY)
+print("formats:", plistlib.FMT_XML, plistlib.FMT_BINARY, plistlib.FMT_XML == plistlib.PlistFormat.FMT_XML, plistlib.FMT_BINARY == plistlib.PlistFormat.FMT_BINARY, id(plistlib.FMT_XML) == id(plistlib.PlistFormat.FMT_XML), id(plistlib.FMT_BINARY) == id(plistlib.PlistFormat.FMT_BINARY))
 
 # 2. Comprehensive data types round-trip in BOTH XML and BINARY formats
 sample = {

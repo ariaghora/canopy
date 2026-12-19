@@ -107,18 +107,21 @@ print("unparsed_ent:", ue_events)
 
 # 6. ordered_attributes and specified_attributes (all 4 combinations)
 xml_attr = b'<!DOCTYPE r [<!ATTLIST r d CDATA "def">]><r b="2" a="1"/>'
+def test_attrs(ord_a, spec_a):
+    pa = expat.ParserCreate()
+    pa.ordered_attributes = ord_a
+    pa.specified_attributes = spec_a
+    out = []
+    pa.StartElementHandler = lambda n, a: out.append((n, a))
+    pa.Parse(xml_attr, True)
+    print("attrs:", ord_a, spec_a, out)
+
 for ord_a in (False, True):
     for spec_a in (False, True):
-        pa = expat.ParserCreate()
-        pa.ordered_attributes = ord_a
-        pa.specified_attributes = spec_a
-        out = []
-        pa.StartElementHandler = lambda n, a: out.append((n, a))
-        pa.Parse(xml_attr, True)
-        print("attrs:", ord_a, spec_a, out)
+        test_attrs(ord_a, spec_a)
 
 # 7. buffer_text, buffer_size, buffer_used, flushing rules & UTF-8 splits
-for bsize, payload in [(5, b"<r>123&amp;456789</r>"), (5, b"<r>ab&amp;cd&amp;ef</r>"), (3, "<r>α&amp;β&amp;γ</r>".encode("utf-8"))]:
+def test_buf_split(bsize, payload):
     pb = expat.ParserCreate()
     pb.buffer_text = True
     pb.buffer_size = bsize
@@ -126,6 +129,9 @@ for bsize, payload in [(5, b"<r>123&amp;456789</r>"), (5, b"<r>ab&amp;cd&amp;ef<
     pb.CharacterDataHandler = lambda s: chunks.append(s)
     pb.Parse(payload, True)
     print("buf_split:", bsize, chunks, pb.buffer_used)
+
+for bsize, payload in [(5, b"<r>123&amp;456789</r>"), (5, b"<r>ab&amp;cd&amp;ef</r>"), (3, "<r>α&amp;β&amp;γ</r>".encode("utf-8"))]:
+    test_buf_split(bsize, payload)
 
 # Streaming buffer_text flush at end of each Parse() chunk
 pb2 = expat.ParserCreate()
@@ -180,12 +186,15 @@ except expat.ExpatError as e:
     print("not_standalone_fail:", e.code, str(e))
 
 # 10. Parse with str, bytearray, memoryview, and ParseFile with BytesIO & custom reader
-for label, val in [("str", "<r>héllo 🌍</r>"), ("bytearray", bytearray(b"<r>ba</r>")), ("memoryview", memoryview(b"<r>mv</r>"))]:
+def test_parse_input(label, val):
     px = expat.ParserCreate()
     got = []
     px.CharacterDataHandler = lambda s: got.append(s)
     px.Parse(val, True)
     print("parse_input:", label, got)
+
+for label, val in [("str", "<r>héllo 🌍</r>"), ("bytearray", bytearray(b"<r>ba</r>")), ("memoryview", memoryview(b"<r>mv</r>"))]:
+    test_parse_input(label, val)
 
 class ChunkReader:
     def __init__(self, parts):
@@ -204,16 +213,19 @@ pf2.StartElementHandler = lambda n, a: pf_ev2.append(n)
 print("parsefile_custom:", pf2.ParseFile(ChunkReader([b"<x", b"><y/", b"></x>"])), pf_ev2)
 
 # 11. Encodings: latin-1, utf-16, and single-byte cp1252 via UnknownEncodingHandler
-for label, raw in [
-    ("latin1", b'<?xml version="1.0" encoding="iso-8859-1"?><r>\xe9</r>'),
-    ("utf16", '<?xml version="1.0" encoding="utf-16"?><r>é</r>'.encode("utf-16")),
-    ("cp1252", '<?xml version="1.0" encoding="cp1252"?><r>€</r>'.encode("cp1252")),
-]:
+def test_enc(label, raw):
     penc = expat.ParserCreate()
     got = []
     penc.CharacterDataHandler = lambda s: got.append(s)
     penc.Parse(raw, True)
     print("enc:", label, got)
+
+for label, raw in [
+    ("latin1", b'<?xml version="1.0" encoding="iso-8859-1"?><r>\xe9</r>'),
+    ("utf16", '<?xml version="1.0" encoding="utf-16"?><r>é</r>'.encode("utf-16")),
+    ("cp1252", '<?xml version="1.0" encoding="cp1252"?><r>€</r>'.encode("cp1252")),
+]:
+    test_enc(label, raw)
 
 # 12. ExpatError attributes and position tracking
 perr = expat.ParserCreate()
@@ -298,14 +310,17 @@ except TypeError as e:
     print("noncallable:", type(e).__name__, str(e))
 
 # 15. GC stress: allocate & finalize many parsers cleanly
-total_tags = 0
-for i in range(150):
-    pg = expat.ParserCreate()
-    pg.buffer_text = True
-    seen = []
-    pg.StartElementHandler = lambda n, a, s=seen: s.append(n)
-    pg.CharacterDataHandler = lambda d, s=seen: s.append(d)
-    pg.Parse(f"<item id='{i}'>val{i}</item>".encode("utf-8"), True)
-    total_tags += len(seen)
-gc.collect()
-print("gc_stress:", total_tags)
+def test_gc_stress():
+    total_tags = 0
+    for i in range(150):
+        pg = expat.ParserCreate()
+        pg.buffer_text = True
+        seen = []
+        pg.StartElementHandler = lambda n, a, s=seen: s.append(n)
+        pg.CharacterDataHandler = lambda d, s=seen: s.append(d)
+        pg.Parse(f"<item id='{i}'>val{i}</item>".encode("utf-8"), True)
+        total_tags += len(seen)
+    gc.collect()
+    print("gc_stress:", total_tags)
+
+test_gc_stress()
