@@ -859,10 +859,95 @@ static rt_val ond_setattr(rt_val *a, int64_t n) { ond_argc(n, 2); rt_raw_setattr
 static rt_val ond_delattr(rt_val *a, int64_t n) { ond_argc(n, 1); rt_raw_delattr(a[0], ond_attr_name(a[1])); return rt_val_none(); }
 static rt_val ond_getattribute(rt_val *a, int64_t n) { ond_argc(n, 1); return rt_raw_getattr(a[0], ond_attr_name(a[1])); }
 static rt_val ond_subclasshook(rt_val *a, int64_t n) { (void)a; ond_argc(n, 1); return rt_not_implemented(); }
-static rt_val ond_reduce(rt_val *a, int64_t n) { (void)a; ond_argc(n, 0); rt_fail("TypeError", "object.__reduce__() is not implemented"); }
-static rt_val ond_reduce_ex(rt_val *a, int64_t n) { (void)a; ond_argc(n, 1); rt_fail("TypeError", "object.__reduce_ex__() is not implemented"); }
 static rt_val ond_dir(rt_val *a, int64_t n) { ond_argc(n, 0); return rt_dir_default(a[0]); }
-static rt_val ond_getstate(rt_val *a, int64_t n) { (void)a; ond_argc(n, 0); return rt_val_none(); }
+static rt_val ond_newobj(rt_val *a, int64_t n)
+{
+    if (n < 1) rt_fail("TypeError", "__newobj__() missing 1 required positional argument: 'cls'");
+    rt_val nw;
+    if (attr_lookup(a[0], rt_wk(RT_WK_NEW), &nw)) return rt_val_call(nw, a, n);
+    return cls_native_new(a, n);
+}
+static rt_func ond_f_newobj = { .fn = ond_newobj, .name = "__newobj__", .nparams = -1 };
+static void ond_collect_slot(const rt_obj *o, const char *cname, rt_val sv, rt_dict **slotstate)
+{
+    if (!rt_val_is_str(sv)) return;
+    const rt_name *nm = cls_mangle_slot(cname, *rt_val_str_ptr(sv));
+    if (nm->wk == RT_WK_DICT || nm->wk == RT_WK_WEAKREF) return;
+    rt_val val;
+    if (!rt_obj_extra_get(o, nm, &val)) return;
+    if (!*slotstate) *slotstate = rt_dict_new();
+    rt_val kv = rt_val_str(nm->s);
+    if (!rt_dict_has(*slotstate, kv)) rt_dict_set(*slotstate, kv, val);
+}
+static rt_val ond_getstate(rt_val *a, int64_t n)
+{
+    ond_argc(n, 0);
+    if (!rt_val_is_obj(a[0])) return rt_val_none();
+    rt_obj *o = rt_val_obj_ptr(a[0]);
+    rt_class *c = o->cls;
+    class_ready(c);
+    rt_val state_dict = rt_val_none();
+    if (!cls_slots_deny(c, rt_wk(RT_WK_DICT))) {
+        rt_val dv = rt_val_getattr_default(a[0], rt_wk(RT_WK_DICT), rt_val_none());
+        if (rt_val_is_dict(dv) && rt_val_dict_ptr(dv)->len > 0) {
+            const rt_dict *src = rt_val_dict_ptr(dv);
+            rt_dict *cp = rt_dict_new();
+            for (int64_t i = 0; i < src->nent; i++) {
+                if (!rt_val_is_dummy(src->ent[i].key)) rt_dict_set(cp, src->ent[i].key, src->ent[i].value);
+            }
+            state_dict = rt_val_dict(cp);
+        }
+    }
+    static const rt_name *n_slots;
+    if (!n_slots) n_slots = rt_name_c("__slots__");
+    rt_dict *slotstate = NULL;
+    for (int32_t k = 0; k < c->nmro; k++) {
+        const ntab_ent *se = ntab_find((const ntab *)c->mro[k]->extra, n_slots);
+        if (!se) continue;
+        const char *cname = c->mro[k]->name;
+        if (rt_val_is_str(se->v)) {
+            ond_collect_slot(o, cname, se->v, &slotstate);
+        } else if (rt_val_is_tuple(se->v)) {
+            const rt_tuple *t = rt_val_tuple_ptr(se->v);
+            for (int64_t i = 0; i < t->len; i++) ond_collect_slot(o, cname, t->items[i], &slotstate);
+        } else if (rt_val_is_list(se->v)) {
+            rt_list *l = rt_val_list_ptr(se->v);
+            rt_list_box(l);
+            for (int64_t i = 0; i < l->len; i++) ond_collect_slot(o, cname, l->u.v[i], &slotstate);
+        } else if (rt_val_is_dict(se->v)) {
+            const rt_dict *sd = rt_val_dict_ptr(se->v);
+            for (int64_t i = 0; i < sd->nent; i++) {
+                if (!rt_val_is_dummy(sd->ent[i].key)) ond_collect_slot(o, cname, sd->ent[i].key, &slotstate);
+            }
+        }
+    }
+    if (slotstate && slotstate->len > 0) {
+        rt_val pair[2] = { state_dict, rt_val_dict(slotstate) };
+        return rt_val_tuple(rt_tuple_from(2, pair));
+    }
+    return state_dict;
+}
+static rt_val ond_reduce_common(rt_val self)
+{
+    if (!rt_val_is_obj(self)) rt_fail_fmt("TypeError", "cannot pickle '%s' object", tag_name(self));
+    rt_class *cls = rt_val_obj_ptr(self)->cls;
+    rt_val cv = rt_val_class(cls);
+    rt_tuple *args = rt_tuple_from(1, &cv);
+    rt_val state = rt_obj_call_method(self, rt_wk(RT_WK_GETSTATE), NULL, 0);
+    rt_val tup[5] = { rt_val_func(&ond_f_newobj), rt_val_tuple(args), state, rt_val_none(), rt_val_none() };
+    return rt_val_tuple(rt_tuple_from(5, tup));
+}
+static rt_val ond_reduce(rt_val *a, int64_t n) { ond_argc(n, 0); return ond_reduce_common(a[0]); }
+static rt_val ond_reduce_ex(rt_val *a, int64_t n)
+{
+    ond_argc(n, 1);
+    if (rt_val_is_obj(a[0])) {
+        rt_val red;
+        if (mro_method(rt_val_obj_ptr(a[0])->cls, rt_wk(RT_WK_REDUCE), &red))
+            return call_self(red, a[0], NULL, 0);
+    }
+    return ond_reduce_common(a[0]);
+}
 static rt_val ond_sizeof(rt_val *a, int64_t n) { (void)a; ond_argc(n, 0); return rt_val_int(32); }
 static rt_func ond_f_eq = { .fn = ond_eq, .name = "object.__eq__", .nparams = -1 };
 static rt_func ond_f_ne = { .fn = ond_ne, .name = "object.__ne__", .nparams = -1 };
