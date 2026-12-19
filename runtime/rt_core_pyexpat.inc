@@ -317,12 +317,12 @@ static int XMLCALL px_cb_unknown_encoding(void *data, const XML_Char *name, XML_
         rt_val decoded = rt_bytes_decode_val(all_b, dargs, 2);
         if (rt_val_is_str(decoded)) {
             const rt_str *ds = rt_val_str_ptr(decoded);
-            int64_t pos = 0;
-            int count = 0;
+            volatile int64_t pos = 0;
+            volatile int count = 0;
             int map[256];
             while (pos < ds->len && count < 256) {
                 unsigned char b0 = (unsigned char)ds->p[pos];
-                int clen = (b0 < 0x80u) ? 1 : ((b0 & 0xE0u) == 0xC0u) ? 2 : ((b0 & 0xF0u) == 0xE0u) ? 3 : 4;
+                volatile int clen = (b0 < 0x80u) ? 1 : ((b0 & 0xE0u) == 0xC0u) ? 2 : ((b0 & 0xF0u) == 0xE0u) ? 3 : 4;
                 if (pos + clen > ds->len) { count = -1; break; }
                 uint32_t cp = 0;
                 if (!px_decode_u8_one(ds->p + pos, clen, &cp)) { count = -1; break; }
