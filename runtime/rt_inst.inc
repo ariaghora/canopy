@@ -444,12 +444,16 @@ static ntab **func_attrs(const rt_func *f, bool create)
 static void obj_mro_lookup(rt_class *c, const rt_name *n, uint8_t *out_res, rt_val *out_val)
 {
     uint32_t slot = mro_cache_slot(c, n, MRO_MODE_OBJ);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     mro_cache_ent *ce = &mro_cache[slot];
     if (ce->epoch == mro_epoch && ce->cls == c && ce->name == n && ce->mode == MRO_MODE_OBJ) {
         *out_res = ce->res;
         *out_val = ce->val;
+        if (mt) rt_lock_release(&rt_mro_lock);
         return;
     }
+    if (mt) rt_lock_release(&rt_mro_lock);
     rt_val v = RT_VAL_NONE_INIT;
     uint8_t res = MRO_RES_MISS;
     bool shadowed_by_desc = false;
@@ -497,6 +501,7 @@ classify:
         }
     }
 store:
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     ce = &mro_cache[slot];
     ce->epoch = mro_epoch;
     ce->cls = c;
@@ -504,6 +509,7 @@ store:
     ce->val = v;
     ce->mode = MRO_MODE_OBJ;
     ce->res = res;
+    if (mt) rt_lock_release(&rt_mro_lock);
     *out_res = res;
     *out_val = v;
 }
@@ -604,13 +610,17 @@ bool class_find(rt_class *c, const rt_name *n, rt_val *out)
     }
     bool cacheable = (n->flags & RT_NMF_CLS_TAIL) == 0;
     uint32_t slot = 0;
+    bool mt = rt_mt_is_active();
     if (cacheable) {
         slot = mro_cache_slot(c, n, MRO_MODE_CLASS);
+        if (mt) rt_lock_acquire(&rt_mro_lock);
         mro_cache_ent *ce = &mro_cache[slot];
         if (ce->epoch == mro_epoch && ce->cls == c && ce->name == n && ce->mode == MRO_MODE_CLASS) {
-            if (ce->res) { *out = ce->val; return true; }
+            if (ce->res) { *out = ce->val; if (mt) rt_lock_release(&rt_mro_lock); return true; }
+            if (mt) rt_lock_release(&rt_mro_lock);
             return false;
         }
+        if (mt) rt_lock_release(&rt_mro_lock);
     }
     rt_val v = RT_VAL_NONE_INIT;
     uint8_t found = 0;
@@ -674,6 +684,7 @@ bool class_find(rt_class *c, const rt_name *n, rt_val *out)
     }
 done:
     if (cacheable) {
+        if (mt) rt_lock_acquire(&rt_mro_lock);
         mro_cache_ent *ce = &mro_cache[slot];
         ce->epoch = mro_epoch;
         ce->cls = c;
@@ -681,6 +692,7 @@ done:
         ce->val = v;
         ce->mode = MRO_MODE_CLASS;
         ce->res = found;
+        if (mt) rt_lock_release(&rt_mro_lock);
     }
     if (found) { *out = v; return true; }
     return false;

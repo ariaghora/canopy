@@ -35,12 +35,17 @@ static void rt_obj_run_finalizer(rt_obj *o);
 
 const rt_name *rt_name_intern(rt_str s)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_name_lock);
     if (!obj_roots_done) obj_roots_init();
     if ((name_len + 1) * 2 > name_cap) name_grow();
     uint64_t mask = (uint64_t)(name_cap - 1), j = name_hash(s.p, s.len) & mask;
     while (name_tab[j]) {
         const rt_name *n = name_tab[j];
-        if (n->s.len == s.len && (s.len == 0 || memcmp(n->s.p, s.p, (size_t)s.len) == 0)) return n;
+        if (n->s.len == s.len && (s.len == 0 || memcmp(n->s.p, s.p, (size_t)s.len) == 0)) {
+            if (mt) rt_lock_release(&rt_name_lock);
+            return n;
+        }
         j = (j + 1) & mask;
     }
     rt_name *n = rt_alloc_kind(sizeof *n, RT_GCK_PTR0);
@@ -57,6 +62,7 @@ const rt_name *rt_name_intern(rt_str s)
     n->bm = 0;
     name_tab[j] = n;
     rt_gc_wb(&name_tab[j]);
+    if (mt) rt_lock_release(&rt_name_lock);
     return n;
 }
 
@@ -202,15 +208,8 @@ static rt_val ntab_key(const rt_name *n) { return rt_val_str_ptr_val(&n->s); }  
 
 static uint64_t ntab_hash(const rt_name *n) { return ((uint64_t)n->id * 0x9E3779B97F4A7C15ULL) >> 32; }
 
-ntab_ent *ntab_find(const ntab *t, const rt_name *n)
+static ntab_ent *ntab_find_unlocked(const ntab *t, const rt_name *n)
 {
-    if (t && t->dict) {
-        rt_val v;
-        if (!dict_lookup_name(t->dict, n, &v)) return NULL;
-        ntab_dscratch.name = n;
-        ntab_dscratch.v = v;
-        return &ntab_dscratch;
-    }
     if (!t || !t->cap) return NULL;
     uint64_t mask = (uint64_t)t->cap - 1, i = ntab_hash(n) & mask;
     for (;;) {
@@ -219,6 +218,30 @@ ntab_ent *ntab_find(const ntab *t, const rt_name *n)
         if (e->name == n) return e;
         i = (i + 1) & mask;
     }
+}
+
+ntab_ent *ntab_find(const ntab *t, const rt_name *n)
+{
+    if (!t) return NULL;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(t);
+    if (t->dict) {
+        rt_dict *d = t->dict;
+        if (mt) rt_obj_unlock(t);
+        rt_val v;
+        if (!dict_lookup_name(d, n, &v)) return NULL;
+        ntab_dscratch.name = n;
+        ntab_dscratch.v = v;
+        return &ntab_dscratch;
+    }
+    ntab_ent *e = ntab_find_unlocked(t, n);
+    if (mt) {
+        if (!e) { rt_obj_unlock(t); return NULL; }
+        ntab_dscratch = *e;
+        rt_obj_unlock(t);
+        return &ntab_dscratch;
+    }
+    return e;
 }
 
 static void ntab_insert_raw(ntab *t, const rt_name *n, rt_val v, int64_t seq)
@@ -247,29 +270,45 @@ static void ntab_rehash(ntab *t)
 
 void ntab_put(ntab **tp, const rt_name *n, rt_val v)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     ntab *t = *tp;
     if (!t) {
         t = rt_alloc_kind(sizeof *t, RT_GCK_NTAB);
         *tp = t;
         rt_gc_wb_ntab_slot(tp);
     }
-    if (t->dict) { dict_set_name(t->dict, n, v); return; }
-    ntab_ent *e = ntab_find(t, n);
-    if (e) { e->v = v; rt_gc_wb_val(e, v); return; }
+    if (mt) rt_lock_release(&rt_mro_lock);
+    if (mt) rt_obj_lock(t);
+    if (t->dict) {
+        rt_dict *d = t->dict;
+        if (mt) rt_obj_unlock(t);
+        dict_set_name(d, n, v);
+        return;
+    }
+    ntab_ent *e = ntab_find_unlocked(t, n);
+    if (e) { e->v = v; rt_gc_wb_val(e, v); if (mt) rt_obj_unlock(t); return; }
     if ((t->used + 1) * 3 > t->cap * 2) ntab_rehash(t);
     ntab_insert_raw(t, n, v, t->next++);
     t->live++;
+    if (mt) rt_obj_unlock(t);
 }
 
 static bool ntab_del(ntab *t, const rt_name *n)
 {
-    if (t && t->dict) {
-        return dict_delete_name(t->dict, n);
+    if (!t) return false;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(t);
+    if (t->dict) {
+        rt_dict *d = t->dict;
+        if (mt) rt_obj_unlock(t);
+        return dict_delete_name(d, n);
     }
-    ntab_ent *e = ntab_find(t, n);
-    if (!e) return false;
+    ntab_ent *e = ntab_find_unlocked(t, n);
+    if (!e) { if (mt) rt_obj_unlock(t); return false; }
     e->name = &ntab_tomb;
     t->live--;
+    if (mt) rt_obj_unlock(t);
     return true;
 }
 
@@ -296,13 +335,26 @@ typedef struct {
     uint8_t res;
 } mro_cache_ent;
 uint64_t rt_mro_epoch = 1;
+static rt_atomic_u32 rt_mro_epoch_a = 1;
 #define mro_epoch rt_mro_epoch
 static mro_cache_ent mro_cache[MRO_CACHE_SZ];
 static int getattribute_mutated = 0;
 static int getattr_mutated = 0;
 static int setattr_mutated = 0;
 
-void rt_mro_cache_invalidate(void) { if ((uint32_t)(++mro_epoch) == 0u) mro_epoch++; }
+static inline uint32_t rt_mro_epoch_load(void)
+{
+    return rt_mt_is_active() ? (uint32_t)RT_ATOMIC_LOAD_ACQ(&rt_mro_epoch_a) : (uint32_t)rt_mro_epoch;
+}
+
+void rt_mro_cache_invalidate(void)
+{
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_mro_lock);
+    if ((uint32_t)(++mro_epoch) == 0u) mro_epoch++;
+    RT_ATOMIC_STORE_REL(&rt_mro_epoch_a, (uint32_t)mro_epoch);
+    if (mt) rt_lock_release(&rt_mro_lock);
+}
 
 static void mro_cache_gc_clear(void)
 {
@@ -376,6 +428,11 @@ static void class_compute_mro(rt_class *c)
 void class_ready(rt_class *c)
 {
     if (c->ready & RT_CLS_READY) return;
+    bool mt = rt_mt_is_active();
+    if (mt) {
+        rt_lock_acquire(&rt_mro_lock);
+        if (c->ready & RT_CLS_READY) { rt_lock_release(&rt_mro_lock); return; }
+    }
     c->ready |= RT_CLS_READY;
     rt_gc_register_class(c);
     for (int32_t i = 0; i < c->nbases; i++) class_ready(c->bases[i]);
@@ -485,6 +542,7 @@ void class_ready(rt_class *c)
         }
     }
     rt_gc_class_wb(c);
+    if (mt) rt_lock_release(&rt_mro_lock);
 }
 #define class_ready(c) rt_class_ready_inline(c)
 
@@ -582,11 +640,15 @@ bool mro_method(rt_class *c, const rt_name *n, rt_val *fn)
 {
     class_ready(c);
     uint32_t slot = mro_cache_slot(c, n, MRO_MODE_METHOD);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     mro_cache_ent *ce = &mro_cache[slot];
     if (ce->epoch == mro_epoch && ce->cls == c && ce->name == n && ce->mode == MRO_MODE_METHOD) {
-        if (ce->res) { *fn = ce->val; return true; }
+        if (ce->res) { *fn = ce->val; if (mt) rt_lock_release(&rt_mro_lock); return true; }
+        if (mt) rt_lock_release(&rt_mro_lock);
         return false;
     }
+    if (mt) rt_lock_release(&rt_mro_lock);
     rt_val found_val = RT_VAL_NONE_INIT;
     uint8_t found = 0;
     for (int32_t k = 0; k < c->nmro; k++) {
@@ -599,6 +661,7 @@ bool mro_method(rt_class *c, const rt_name *n, rt_val *fn)
         if (rt_cls_ops && rt_cls_ops->pl_member(m, n, &found_val)) { found = 1; goto done; }   /* the special methods of a builtin type on the mro */
     }
 done:
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     ce = &mro_cache[slot];
     ce->epoch = mro_epoch;
     ce->cls = c;
@@ -606,6 +669,7 @@ done:
     ce->val = found_val;
     ce->mode = MRO_MODE_METHOD;
     ce->res = found;
+    if (mt) rt_lock_release(&rt_mro_lock);
     if (found) { *fn = found_val; return true; }
     return false;
 }

@@ -165,6 +165,14 @@ void rt_obj_lock(const void *p);
 void rt_obj_unlock(const void *p);
 void rt_ic_lock(const void *p);
 void rt_ic_unlock(const void *p);
+extern rt_atomic_u32 rt_ic_seq[64];
+static inline rt_atomic_u32 *rt_ic_seq_slot(const void *p)
+{
+    uintptr_t x = (uintptr_t)p;
+    return &rt_ic_seq[((x >> 7) ^ (x >> 13)) & 63u];
+}
+void rt_ic_write_begin(const void *p);
+void rt_ic_write_end(const void *p);
 void rt_locks_unwind_to(int target_n);
 void *rt_gc_mcache_alloc(void);
 void rt_gc_mcache_release(void *mc);

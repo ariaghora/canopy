@@ -34,6 +34,8 @@ typedef _Atomic size_t rt_atomic_size;
 #define RT_ATOMIC_ADD_RELAXED(p, v)       atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
 #define RT_ATOMIC_OR_RELAXED(p, v)        atomic_fetch_or_explicit((p), (v), memory_order_relaxed)
 #define RT_ATOMIC_CAS_ACQREL(p, exp, des) atomic_compare_exchange_strong_explicit((p), (exp), (des), memory_order_acq_rel, memory_order_acquire)
+#define RT_ATOMIC_FENCE_ACQ()             atomic_thread_fence(memory_order_acquire)
+#define RT_ATOMIC_FENCE_REL()             atomic_thread_fence(memory_order_release)
 #else
 typedef volatile int rt_atomic_int;
 typedef volatile uint32_t rt_atomic_u32;
@@ -49,6 +51,8 @@ typedef volatile size_t rt_atomic_size;
 #define RT_ATOMIC_ADD_RELAXED(p, v)       ((*(p) += (v)) - (v))
 #define RT_ATOMIC_OR_RELAXED(p, v)        ((*(p) |= (v)))
 #define RT_ATOMIC_CAS_ACQREL(p, exp, des) ((*(p) == *(exp)) ? (*(p) = (des), 1) : (*(exp) = *(p), 0))
+#define RT_ATOMIC_FENCE_ACQ()             ((void)0)
+#define RT_ATOMIC_FENCE_REL()             ((void)0)
 #endif
 
 extern rt_atomic_int rt_mt_active;      /* 0 until first worker thread spawns; gates all MT locks & safepoints */

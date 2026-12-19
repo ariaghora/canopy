@@ -712,13 +712,17 @@ int64_t rt_obj_hash(rt_val o, const char **bad)
     const rt_name *hash_name = rt_wk(RT_WK_HASH), *eq_name = rt_wk(RT_WK_EQ);
     if (rt_cls_ops && rt_cls_ops->pl_base_kind(c)) return rt_cls_ops->pl_obj_hash(o, bad);     /* an instance of a class that derives from a builtin type: the __hash__ of a class of the program, else the builtin's */
     uint32_t slot = mro_cache_slot(c, hash_name, MRO_MODE_HASH);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_mro_lock);
     mro_cache_ent *ce = &mro_cache[slot];
     uint8_t hres;
     rt_val hfn = rt_val_none();
     if (ce->epoch == mro_epoch && ce->cls == c && ce->name == hash_name && ce->mode == MRO_MODE_HASH) {
         hres = ce->res;
         hfn = ce->val;
+        if (mt) rt_lock_release(&rt_mro_lock);
     } else {
+        if (mt) rt_lock_release(&rt_mro_lock);
         hres = MRO_HASH_IDENTITY;
         for (int32_t k = 0; k < c->nmro; k++) {
             rt_class *m = c->mro[k];
@@ -740,6 +744,7 @@ int64_t rt_obj_hash(rt_val o, const char **bad)
             }
             if (has_eq) { hres = MRO_HASH_UNHASHABLE; break; }
         }
+        if (mt) rt_lock_acquire(&rt_mro_lock);
         ce = &mro_cache[slot];
         ce->epoch = mro_epoch;
         ce->cls = c;
@@ -747,6 +752,7 @@ int64_t rt_obj_hash(rt_val o, const char **bad)
         ce->val = hfn;
         ce->mode = MRO_MODE_HASH;
         ce->res = hres;
+        if (mt) rt_lock_release(&rt_mro_lock);
     }
     if (hres == MRO_HASH_UNHASHABLE) { *bad = c->name; return 0; }
     if (hres == MRO_HASH_CUSTOM) {

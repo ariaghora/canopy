@@ -152,13 +152,17 @@ rt_str rt_str_append(rt_str a, rt_str b)
     if (a.len == 0) return b;
     if (a.len > INT64_MAX - b.len) rt_fail("MemoryError", "");
     int64_t n = a.len + b.len;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_sbuf_lock);
     sbuf *e = sbuf_find(a.p);
     if (e && e->used == (size_t)a.len && e->cap - e->used >= (size_t)b.len) {
         memcpy(e->base + e->used, b.p, (size_t)b.len);
         e->used = (size_t)n;
         e->ncp += cp_count(b.p, b.len);
+        if (mt) rt_lock_release(&rt_sbuf_lock);
         return (rt_str){ a.p, n };
     }
+    if (mt) rt_lock_release(&rt_sbuf_lock);
     if (n < SBUF_MIN) return rt_str_concat(a, b);
     size_t extra = n < ((int64_t)64 << 20) ? (size_t)n : (size_t)n / 2;
     size_t cap = (size_t)n + extra;
@@ -166,7 +170,10 @@ rt_str rt_str_append(rt_str a, rt_str b)
     char *p = rt_alloc_atomic(cap);
     memcpy(p, a.p, (size_t)a.len);
     memcpy(p + a.len, b.p, (size_t)b.len);
-    sbuf_add(p, (size_t)n, cap, rt_str_len(a) + cp_count(b.p, b.len));
+    int64_t total_ncp = rt_str_len(a) + cp_count(b.p, b.len);
+    if (mt) rt_lock_acquire(&rt_sbuf_lock);
+    sbuf_add(p, (size_t)n, cap, total_ncp);
+    if (mt) rt_lock_release(&rt_sbuf_lock);
     return (rt_str){ p, n };
 }
 
@@ -192,8 +199,15 @@ rt_str rt_str_repeat(rt_str s, rt_int n)
 rt_int rt_str_len(rt_str s)
 {
     if (s.len >= SBUF_MIN) {
+        bool mt = rt_mt_is_active();
+        if (mt) rt_lock_acquire(&rt_sbuf_lock);
         const sbuf *e = sbuf_find(s.p);
-        if (e && e->used == (size_t)s.len) return e->ncp;
+        if (e && e->used == (size_t)s.len) {
+            int64_t ncp = e->ncp;
+            if (mt) rt_lock_release(&rt_sbuf_lock);
+            return ncp;
+        }
+        if (mt) rt_lock_release(&rt_sbuf_lock);
     }
     return cp_count(s.p, s.len);
 }

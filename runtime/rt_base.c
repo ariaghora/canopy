@@ -401,6 +401,8 @@ void rt_obj_unlock(const void *p)
     rt_lock_release(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
 }
 
+rt_atomic_u32 rt_ic_seq[64];
+
 void rt_ic_lock(const void *p)
 {
     if (!rt_mt_is_active()) return;
@@ -413,6 +415,25 @@ void rt_ic_unlock(const void *p)
     if (!rt_mt_is_active()) return;
     uintptr_t x = (uintptr_t)p;
     rt_lock_release(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
+}
+
+void rt_ic_write_begin(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    rt_ic_lock(p);
+    rt_atomic_u32 *sp = rt_ic_seq_slot(p);
+    uint32_t s = (uint32_t)RT_ATOMIC_LOAD_RELAXED(sp);
+    RT_ATOMIC_STORE_RELAXED(sp, s + 1u);
+    RT_ATOMIC_FENCE_REL();
+}
+
+void rt_ic_write_end(const void *p)
+{
+    if (!rt_mt_is_active()) return;
+    rt_atomic_u32 *sp = rt_ic_seq_slot(p);
+    uint32_t s = (uint32_t)RT_ATOMIC_LOAD_RELAXED(sp);
+    RT_ATOMIC_STORE_REL(sp, s + 1u);
+    rt_ic_unlock(p);
 }
 #else
 void rt_gc_safepoint_slow(void) {}
@@ -427,6 +448,8 @@ void rt_obj_lock(const void *p) { (void)p; }
 void rt_obj_unlock(const void *p) { (void)p; }
 void rt_ic_lock(const void *p) { (void)p; }
 void rt_ic_unlock(const void *p) { (void)p; }
+void rt_ic_write_begin(const void *p) { (void)p; }
+void rt_ic_write_end(const void *p) { (void)p; }
 #endif
 
 void (*rt_fail_hook)(const char *error_name, const char *message);
