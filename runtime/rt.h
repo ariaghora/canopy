@@ -57,9 +57,10 @@ typedef volatile size_t rt_atomic_size;
 
 extern rt_atomic_int rt_mt_active;      /* 0 until first worker thread spawns; gates all MT locks & safepoints */
 extern rt_atomic_int rt_gc_stw_req;     /* 1 while a stop-the-world GC pause is requested */
+extern rt_atomic_int rt_main_interrupt_pending; /* non-zero when _thread.interrupt_main() signaled the main thread */
 static inline int rt_mt_is_active(void) { return RT_ATOMIC_LOAD_RELAXED(&rt_mt_active); }
 void rt_gc_safepoint_slow(void);
-static inline void rt_gc_safepoint(void) { if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow(); }
+static inline void rt_gc_safepoint(void) { if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req) || RT_ATOMIC_LOAD_RELAXED(&rt_main_interrupt_pending)) rt_gc_safepoint_slow(); }
 
 typedef int64_t rt_int;
 typedef double rt_float;

@@ -114,6 +114,7 @@ extern rt_val (*rt_exec_val_hook)(void);
 extern rt_val (*rt_compile_val_hook)(void);
 extern bool (*rt_dyn_import_hook)(rt_str full, rt_val *out);
 extern void (*rt_atexit_run_hook)(void);
+extern void (*rt_thread_shutdown_hook)(void);
 rt_dict *rt_sys_modules(void);
 extern void (*rt_gc_shutdown_hook)(void);
 extern rt_str (*rt_big_to_str_hook)(rt_val a);

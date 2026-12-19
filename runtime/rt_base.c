@@ -8,6 +8,7 @@
 
 rt_atomic_int rt_mt_active = 0;
 rt_atomic_int rt_gc_stw_req = 0;
+rt_atomic_int rt_main_interrupt_pending = 0;
 
 rt_thread_state rt_main_tls = {
     .depth = 1,
@@ -217,10 +218,20 @@ void rt_gc_safepoint_slow(void)
     if (!rt_mt_is_active()) return;
     rt_thread_state *ts = rt_tls_cur();
     if (!ts || !ts->registered) return;
-    jmp_buf regs;
-    memset(&regs, 0, sizeof regs);
-    if (RT_SETJMP(regs) != 0) return;
-    rt_gc_safepoint_body_fn(ts, &regs, sizeof regs);
+    if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) {
+        jmp_buf regs;
+        memset(&regs, 0, sizeof regs);
+        if (RT_SETJMP(regs) == 0) {
+            rt_gc_safepoint_body_fn(ts, &regs, sizeof regs);
+        }
+    }
+    if (ts->is_main && RT_ATOMIC_LOAD_RELAXED(&rt_main_interrupt_pending)) {
+        int sig = RT_ATOMIC_LOAD_ACQ(&rt_main_interrupt_pending);
+        if (sig) {
+            RT_ATOMIC_STORE_REL(&rt_main_interrupt_pending, 0);
+            rt_fail("KeyboardInterrupt", "");
+        }
+    }
 }
 
 static void rt_gc_detach_body(rt_thread_state *ts, const void *regs_ptr, size_t regs_size, uintptr_t sp_anchor)
@@ -467,6 +478,7 @@ rt_val (*rt_exec_val_hook)(void);
 rt_val (*rt_compile_val_hook)(void);
 bool (*rt_dyn_import_hook)(rt_str full, rt_val *out);
 void (*rt_atexit_run_hook)(void);
+void (*rt_thread_shutdown_hook)(void);
 void (*rt_gc_shutdown_hook)(void);
 rt_str (*rt_big_to_str_hook)(rt_val a);
 void (*rt_abc_check_abstract_hook)(rt_class *c);
@@ -578,6 +590,7 @@ void rt_run_main(void (*fn)(int, char **), int argc, char **argv)
 
 void rt_finish(void)
 {
+    if (rt_thread_shutdown_hook) rt_thread_shutdown_hook();
     if (rt_atexit_run_hook) rt_atexit_run_hook();
     rt_finalizing = 1;
     if (rt_io_flush_std_hook) rt_io_flush_std_hook();
