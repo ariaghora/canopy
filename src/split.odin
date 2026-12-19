@@ -313,7 +313,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 			i += 1
 			continue
 		}
-		if strings.has_prefix(line, "#include") || strings.has_prefix(line, "#pragma") {
+		if strings.has_prefix(line, "#include") || strings.has_prefix(line, "#pragma") || strings.has_prefix(line, "#define RT_SINGLE_THREADED") {
 			if len(items) > 0 || len(front) > 0 {
 				return nil, false
 			}

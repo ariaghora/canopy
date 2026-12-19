@@ -106,6 +106,9 @@ emit_c :: proc() -> string {
 	emc_prepare()
 	ir_analyze(stmts)
 
+	if !native_thread_used && !ck_eval_globals {
+		em_ln("#define RT_SINGLE_THREADED 1")
+	}
 	em_ln("#include \"rt.h\"")
 	em_ln("#include <math.h>")
 	// Python recursion without a base case is a RecursionError at run time (rt_enter), not a build error.
