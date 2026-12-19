@@ -216,7 +216,7 @@ static void (*volatile rt_gc_safepoint_body_fn)(rt_thread_state *, const void *,
 void rt_gc_safepoint_slow(void)
 {
     if (!rt_mt_is_active()) return;
-    rt_thread_state *ts = rt_tls_cur();
+    rt_thread_state *volatile ts = rt_tls_cur();
     if (!ts || !ts->registered) return;
     if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) {
         jmp_buf regs;
@@ -256,7 +256,7 @@ static void (*volatile rt_gc_detach_body_fn)(rt_thread_state *, const void *, si
 void rt_gc_detach_enter(rt_gc_detach_guard *g)
 {
     if (!rt_mt_is_active()) { g->active = 0; return; }
-    rt_thread_state *ts = rt_tls_cur();
+    rt_thread_state *volatile ts = rt_tls_cur();
     if (!ts || !ts->registered || RT_ATOMIC_LOAD_RELAXED(&ts->gc_state) == RT_GC_SAFE) {
         g->active = 0;
         return;

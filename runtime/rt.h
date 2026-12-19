@@ -5,8 +5,16 @@
 #ifndef RT_H
 #define RT_H
 
-#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__) && defined(__unix__)
+#if !defined(__APPLE__) && defined(__unix__)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #endif
 
 #include <math.h>

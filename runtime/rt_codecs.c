@@ -1,4 +1,5 @@
 /* canopy runtime: CPython codec & charmap tables (isolated for dead-stripping). */
+#include "rt.h"
 #include "codec_tables.h"
 #include "rt_internal.h"
 

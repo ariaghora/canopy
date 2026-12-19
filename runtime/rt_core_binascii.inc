@@ -1240,7 +1240,7 @@ static void ba_init_crchqx(void)
     for (uint32_t i = 0; i < 256U; i++) {
         uint16_t c = (uint16_t)(i << 8);
         for (int k = 0; k < 8; k++) {
-            c = (uint16_t)((c & 0x8000U) ? ((c << 1) ^ 0x1021U) : (c << 1));
+            c = (uint16_t)((c & 0x8000U) ? (((unsigned)c << 1) ^ 0x1021U) : ((unsigned)c << 1));
         }
         ba_crchqx_tab[i] = c;
     }

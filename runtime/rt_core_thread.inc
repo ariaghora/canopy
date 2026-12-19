@@ -803,7 +803,7 @@ static void *thr_os_entry(void *arg)
         rt_val exc = rt_try_caught(&t);
         bool is_sysexit = rt_val_is_obj(exc) && rt_class_is_subclass(rt_val_obj_ptr(exc)->cls, &rt_exc_SystemExit);
         if (!is_sysexit) {
-            const char *ename = rt_val_is_obj(exc) ? rt_val_obj_ptr(exc)->cls->name : "Exception";
+            const char *volatile ename = rt_val_is_obj(exc) ? rt_val_obj_ptr(exc)->cls->name : "Exception";
             rt_try t2;
             rt_try_push(&t2);
             if (RT_SETJMP(t2.jb) == 0) {

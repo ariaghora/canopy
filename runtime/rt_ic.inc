@@ -26,7 +26,7 @@ static inline rt_val call_ic_dispatch(rt_val recv, const rt_class *c, const rt_c
             for (int64_t i = 0; i < nargs; i++) av[i + 1] = args[i];
             return fn->fn(av, nargs + 1);
         }
-        /* fall through to call_func for default args / TypeError */
+        /* fall through */
     case RT_CIC_FUNC: {
         if (nargs == 0) return call_func(fn, &recv, 1);
         rt_val sbuf[16];

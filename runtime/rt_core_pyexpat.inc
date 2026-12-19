@@ -86,16 +86,43 @@ static _Noreturn void px_raise_msg(const char *msg)
     rt_raise_val(exc_new_instance(&px_error_class, &arg, 1));
 }
 
+#if defined(XML_MAJOR_VERSION) && (XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 9))
+static inline int64_t px_get_line(XML_Parser p) { return (int64_t)XML_GetCurrentLineNumber64(p); }
+static inline int64_t px_get_col(XML_Parser p) { return (int64_t)XML_GetCurrentColumnNumber64(p); }
+static inline int64_t px_get_byte_idx(XML_Parser p) { return (int64_t)XML_GetCurrentByteIndex64(p); }
+static inline const char *px_get_input_ctx(XML_Parser p, int64_t *off, int64_t *sz)
+{
+    int64_t o = 0;
+    uint64_t s = 0;
+    const char *r = XML_GetInputContext64(p, &o, &s);
+    *off = o;
+    *sz = (int64_t)s;
+    return r;
+}
+#else
+static inline int64_t px_get_line(XML_Parser p) { return (int64_t)XML_GetCurrentLineNumber(p); }
+static inline int64_t px_get_col(XML_Parser p) { return (int64_t)XML_GetCurrentColumnNumber(p); }
+static inline int64_t px_get_byte_idx(XML_Parser p) { return (int64_t)XML_GetCurrentByteIndex(p); }
+static inline const char *px_get_input_ctx(XML_Parser p, int64_t *off, int64_t *sz)
+{
+    int o = 0, s = 0;
+    const char *r = XML_GetInputContext(p, &o, &s);
+    *off = (int64_t)o;
+    *sz = (int64_t)s;
+    return r;
+}
+#endif
+
 static _Noreturn void px_seterror(px_parser_obj *self, enum XML_Error code)
 {
     px_init_classes();
-    XML_Size lineno = self->itself ? XML_GetErrorLineNumber(self->itself) : 0;
-    XML_Size colno = self->itself ? XML_GetErrorColumnNumber(self->itself) : 0;
+    int64_t lineno = self->itself ? px_get_line(self->itself) : 0;
+    int64_t colno = self->itself ? px_get_col(self->itself) : 0;
     const char *estr = XML_ErrorString(code);
     if (!estr) estr = "unknown error";
     char buf[320];
-    int n = snprintf(buf, sizeof buf, "%.200s: line %lu, column %lu",
-                     estr, (unsigned long)lineno, (unsigned long)colno);
+    int n = snprintf(buf, sizeof buf, "%.200s: line %lld, column %lld",
+                     estr, (long long)lineno, (long long)colno);
     if (n < 0) buf[0] = '\0';
     rt_val msg = sys_cstr(buf);
     rt_val err = exc_new_instance(&px_error_class, &msg, 1);
@@ -1106,11 +1133,11 @@ static rt_val px_m_get_input_context(rt_val *a, int64_t n)
     px_parser_obj *self = px_self(a, n, "GetInputContext");
     if (n != 1) rt_fail_fmt("TypeError", "GetInputContext() takes no arguments (%lld given)", (long long)(n - 1));
     if (self->in_callback <= 0) return rt_val_none();
-    int offset = 0;
-    int size = 0;
-    const char *buf = XML_GetInputContext(self->itself, &offset, &size);
+    int64_t offset = 0;
+    int64_t size = 0;
+    const char *buf = px_get_input_ctx(self->itself, &offset, &size);
     if (!buf || offset < 0 || size < offset) return rt_val_none();
-    return rt_bytes_from(buf + offset, (int64_t)(size - offset));
+    return rt_bytes_from(buf + offset, size - offset);
 }
 
 static rt_val px_m_set_reparse_deferral(rt_val *a, int64_t n)
@@ -1304,19 +1331,19 @@ static rt_val px_p_intern_get(rt_val *a, int64_t n)
 static rt_val px_p_cur_line_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "CurrentLineNumber");
-    return rt_val_int((rt_int)XML_GetCurrentLineNumber(self->itself));
+    return rt_val_int((rt_int)px_get_line(self->itself));
 }
 
 static rt_val px_p_cur_col_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "CurrentColumnNumber");
-    return rt_val_int((rt_int)XML_GetCurrentColumnNumber(self->itself));
+    return rt_val_int((rt_int)px_get_col(self->itself));
 }
 
 static rt_val px_p_cur_byte_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "CurrentByteIndex");
-    return rt_val_int((rt_int)XML_GetCurrentByteIndex(self->itself));
+    return rt_val_int((rt_int)px_get_byte_idx(self->itself));
 }
 
 static rt_val px_p_err_code_get(rt_val *a, int64_t n)
@@ -1328,19 +1355,19 @@ static rt_val px_p_err_code_get(rt_val *a, int64_t n)
 static rt_val px_p_err_line_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "ErrorLineNumber");
-    return rt_val_int((rt_int)XML_GetErrorLineNumber(self->itself));
+    return rt_val_int((rt_int)px_get_line(self->itself));
 }
 
 static rt_val px_p_err_col_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "ErrorColumnNumber");
-    return rt_val_int((rt_int)XML_GetErrorColumnNumber(self->itself));
+    return rt_val_int((rt_int)px_get_col(self->itself));
 }
 
 static rt_val px_p_err_byte_get(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "ErrorByteIndex");
-    return rt_val_int((rt_int)XML_GetErrorByteIndex(self->itself));
+    return rt_val_int((rt_int)px_get_byte_idx(self->itself));
 }
 
 /* ---------- handler property getters & setters (22 handlers) ---------- */

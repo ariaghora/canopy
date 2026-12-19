@@ -292,7 +292,7 @@ static int ev_hex_val(int c)
 
 static EvTokKind ev_keyword_kind(const char *s, size_t n)
 {
-    struct { const char *kw; size_t len; EvTokKind kind; } static const kws[] = {
+    static const struct { const char *kw; size_t len; EvTokKind kind; } kws[] = {
         { "False", 5, EV_TOK_FALSE },
         { "None", 4, EV_TOK_NONE },
         { "True", 4, EV_TOK_TRUE },
@@ -7329,18 +7329,19 @@ static rt_val ev_eval_comp(EvFrame *F, EvNode *n)
             cf.frees[i] = fs.from_free ? F->frees[fs.parent_idx] : F->slots[fs.parent_idx];
         }
     }
-    rt_val accum = (n->kind == EV_N_LISTCOMP) ? rt_val_list(rt_list_new())
-                 : (n->kind == EV_N_SETCOMP) ? rt_set_empty(0)
-                 : rt_val_dict(rt_dict_new());
-    EvFrame *saved = ev_cur_frame;
+    volatile rt_val accum = (n->kind == EV_N_LISTCOMP) ? rt_val_list(rt_list_new())
+                          : (n->kind == EV_N_SETCOMP) ? rt_set_empty(0)
+                          : rt_val_dict(rt_dict_new());
+    EvFrame *volatile saved = ev_cur_frame;
     ev_cur_frame = &cf;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
-        ev_eval_comp_clause(&cf, n, 0, first_iter_v, accum);
+        rt_val acc = accum;
+        ev_eval_comp_clause(&cf, n, 0, first_iter_v, acc);
         rt_try_pop(&t);
         ev_cur_frame = saved;
-        return accum;
+        return acc;
     } else {
         rt_val exc = rt_try_caught(&t);
         ev_cur_frame = saved;
@@ -8019,8 +8020,8 @@ static EvRes ev_exec_with_step(EvFrame *F, EvWithItem *items, int idx, int nitem
 static EvRes ev_exec_try_core(EvFrame *F, EvNode *n)
 {
     EvRes res = ev_res_none();
-    int raised = 0;
-    rt_val exc = rt_val_none();
+    volatile int raised = 0;
+    volatile rt_val exc_v = rt_val_none();
 
     rt_try t;
     rt_try_push(&t);
@@ -8028,7 +8029,7 @@ static EvRes ev_exec_try_core(EvFrame *F, EvNode *n)
         res = ev_exec_suite(F, n->u.trystmt.body);
         rt_try_pop(&t);
     } else {
-        exc = rt_try_caught(&t);
+        exc_v = rt_try_caught(&t);
         raised = 1;
     }
 
@@ -8039,6 +8040,7 @@ static EvRes ev_exec_try_core(EvFrame *F, EvNode *n)
         return res;
     }
 
+    rt_val exc = exc_v;
     for (int i = 0; i < n->u.trystmt.nhandlers; i++) {
         EvHandler *h = &n->u.trystmt.handlers[i];
         int matched = 1;
@@ -8347,20 +8349,20 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         if (n->u.trystmt.is_star) ev_not_impl("except* (exception groups) in eval/exec are not implemented yet");
         if (!n->u.trystmt.finalbody) return ev_exec_try_core(F, n);
         EvRes res = ev_res_none();
-        int has_exc = 0;
-        rt_val exc = rt_val_none();
+        volatile int has_exc = 0;
+        volatile rt_val exc_v = rt_val_none();
         rt_try ft;
         rt_try_push(&ft);
         if (RT_SETJMP(ft.jb) == 0) {
             res = ev_exec_try_core(F, n);
             rt_try_pop(&ft);
         } else {
-            exc = rt_try_caught(&ft);
+            exc_v = rt_try_caught(&ft);
             has_exc = 1;
         }
         EvRes fres = ev_exec_suite(F, n->u.trystmt.finalbody);
         if (fres.flow != EV_FLOW_NONE) return fres;
-        if (has_exc) rt_raise_again(exc);
+        if (has_exc) { rt_val exc = exc_v; rt_raise_again(exc); }
         return res;
     }
     case EV_N_WITH:
@@ -10387,17 +10389,19 @@ static int ev_gen_resume(rt_gen *g, int mode, rt_val sent, rt_val *out)
 {
     EvGenObj *G = (EvGenObj *)g;
     rt_enter();
-    EvFrame *saved_cur = ev_cur_frame;
+    EvFrame *volatile saved_cur = ev_cur_frame;
     G->entry_handled = rt_handled;
     G->frame.prev = saved_cur;
     ev_cur_frame = G->cur_frame;
 
-    int cur_mode = mode;
-    rt_val cur_sent = sent;
+    volatile int cur_mode_v = mode;
+    volatile rt_val cur_sent_v = sent;
     for (;;) {
         rt_try t;
         rt_try_push(&t);
         if (RT_SETJMP(t.jb) == 0) {
+            int cur_mode = cur_mode_v;
+            rt_val cur_sent = cur_sent_v;
             int r = ev_bc_run(G, &cur_mode, &cur_sent, out);
             rt_try_pop(&t);
             ev_cur_frame = saved_cur;
@@ -10411,8 +10415,8 @@ static int ev_gen_resume(rt_gen *g, int mode, rt_val sent, rt_val *out)
                 rt_leave();
                 rt_raise_again(exc);
             }
-            cur_mode = RT_GEN_SEND;
-            cur_sent = rt_val_none();
+            cur_mode_v = RT_GEN_SEND;
+            cur_sent_v = rt_val_none();
         }
     }
 }

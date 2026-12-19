@@ -1551,7 +1551,7 @@ static void sq3_bind_parameters(rt_sqlite_conn *conn, sqlite3_stmt *stmt, rt_val
 {
     int nparams = sqlite3_bind_parameter_count(stmt);
     if (sq3_is_mapping_params(params)) {
-        for (int i = 1; i <= nparams; i++) {
+        for (volatile int i = 1; i <= nparams; i++) {
             const char *pname = sqlite3_bind_parameter_name(stmt, i);
             if (!pname || pname[0] == '\0') {
                 sq3_raise_fmt(&sq3_exc_ProgrammingError,
@@ -1723,7 +1723,7 @@ static rt_val sq3_cursor_execute(rt_val *a, int64_t n)
     if (cur->locked) sq3_raise_msg(&sq3_exc_ProgrammingError, "Recursive use of cursors not allowed.");
     int64_t sql_len = 0;
     const char *sql = sq3_str_cstr_no_nul(a[1], "sql", &sql_len);
-    rt_val params = (n >= 3 && !SQ3_ISDUM(a[2])) ? a[2] : rt_val_tuple(rt_tuple_empty());
+    volatile rt_val params_v = (n >= 3 && !SQ3_ISDUM(a[2])) ? a[2] : rt_val_tuple(rt_tuple_empty());
 
     sq3_cursor_clear_stmt(cur);
     cur->description = rt_val_none();
@@ -1753,6 +1753,7 @@ static rt_val sq3_cursor_execute(rt_val *a, int64_t n)
         }
         int is_dml = sq3_sql_is_dml(sql);
         sq3_maybe_begin_dml(conn, sql);
+        rt_val params = params_v;
         sq3_bind_parameters(conn, stmt, params);
         cur->stmt_node = sq3_stmt_node_new(conn, stmt);
         stmt = NULL; /* owned by cur->stmt_node now */

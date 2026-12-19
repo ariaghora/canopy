@@ -1347,10 +1347,13 @@ static rt_val typ_fref_eval_impl(rt_val self, rt_val owner, rt_val globals, rt_v
     }
     rt_val code = typ_fref_code(&self, 1);
     if (!rt_eval_val_hook) return self;
+    volatile rt_val v_code = code;
+    volatile rt_val v_globals = globals;
+    volatile rt_val v_locals = locals;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
-        rt_val eargs[3] = { code, globals, locals };
+        rt_val eargs[3] = { v_code, v_globals, v_locals };
         rt_val res = rt_val_call(rt_eval_val_hook(), eargs, 3);
         rt_try_pop(&t);
         return res;
