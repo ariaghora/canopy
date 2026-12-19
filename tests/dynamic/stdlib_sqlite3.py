@@ -1,6 +1,7 @@
 # Differential test: unmodified CPython 3.15.3 Lib/sqlite3 over the native _sqlite3 core.
 import sqlite3
 import datetime
+import gc
 
 print("version types:", type(sqlite3.sqlite_version).__name__, type(sqlite3.sqlite_version_info).__name__,
       len(sqlite3.sqlite_version_info) >= 3)
@@ -236,3 +237,31 @@ try:
     cur.execute("SELECT 1")
 except sqlite3.ProgrammingError as e:
     print("closed cursor:", e)
+
+# executemany error handling and rollback
+con8 = sqlite3.connect(":memory:")
+con8.execute("CREATE TABLE uniq(k INTEGER PRIMARY KEY, v TEXT)")
+try:
+    with con8:
+        con8.executemany("INSERT INTO uniq VALUES (?, ?)", [(1, "a"), (2, "b"), (1, "dup")])
+except sqlite3.IntegrityError as e:
+    print("executemany err:", type(e).__name__, e.sqlite_errorname)
+print("executemany after rollback:", con8.execute("SELECT * FROM uniq").fetchall())
+con8.close()
+
+# GC cleanup stress (unclosed and closed connections, cursors, blobs)
+for i in range(60):
+    c_tmp = sqlite3.connect(":memory:")
+    c_tmp.execute("CREATE TABLE g(x INTEGER, b BLOB)")
+    c_tmp.execute("INSERT INTO g VALUES (?, zeroblob(4))", (i,))
+    cur_tmp = c_tmp.execute("SELECT x FROM g")
+    if i % 3 == 0:
+        cur_tmp.fetchone()
+        bl_tmp = c_tmp.blobopen("g", "b", 1)
+        bl_tmp.write(b"test")
+        if i % 6 == 0:
+            bl_tmp.close()
+    if i % 2 == 0:
+        c_tmp.close()
+gc.collect()
+print("gc stress ok")
