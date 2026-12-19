@@ -24,7 +24,7 @@ rt_thread_state rt_main_tls = {
     .is_main = 1,
 };
 
-static _Thread_local rt_thread_state *rt_tls_slot = NULL;
+_Thread_local rt_thread_state *rt_tls_slot = NULL;
 
 rt_thread_state *rt_tls_cur(void)
 {
@@ -332,7 +332,7 @@ void rt_stw_end(void)
     pthread_mutex_unlock(&rt_stw_mu);
 }
 
-void rt_lock_acquire(rt_rlock *lk)
+void rt_lock_acquire_slow(rt_rlock *lk)
 {
     if (!rt_mt_is_active()) return;
     rt_thread_state *ts = rt_tls_cur();
@@ -365,7 +365,7 @@ static void rt_lock_release_raw(rt_rlock *lk)
     pthread_mutex_unlock(&lk->mu);
 }
 
-void rt_lock_release(rt_rlock *lk)
+void rt_lock_release_slow(rt_rlock *lk)
 {
     if (!rt_mt_is_active()) return;
     rt_thread_state *ts = rt_tls_cur();
@@ -400,51 +400,51 @@ static inline size_t rt_obj_stripe_idx(const void *p)
     return (size_t)(((x >> 4) ^ (x >> 13)) & (RT_OBJ_STRIPES - 1u));
 }
 
-void rt_obj_lock(const void *p)
+void rt_obj_lock_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
-    rt_lock_acquire(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
+    rt_lock_acquire_slow(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
 }
 
-void rt_obj_unlock(const void *p)
+void rt_obj_unlock_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
-    rt_lock_release(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
+    rt_lock_release_slow(&rt_obj_stripes[rt_obj_stripe_idx(p)].lk);
 }
 
 rt_atomic_u32 rt_ic_seq[64];
 
-void rt_ic_lock(const void *p)
+void rt_ic_lock_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
     uintptr_t x = (uintptr_t)p;
-    rt_lock_acquire(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
+    rt_lock_acquire_slow(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
 }
 
-void rt_ic_unlock(const void *p)
+void rt_ic_unlock_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
     uintptr_t x = (uintptr_t)p;
-    rt_lock_release(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
+    rt_lock_release_slow(&rt_ic_stripes[((x >> 7) ^ (x >> 13)) & (RT_IC_STRIPES - 1u)].lk);
 }
 
-void rt_ic_write_begin(const void *p)
+void rt_ic_write_begin_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
-    rt_ic_lock(p);
+    rt_ic_lock_slow(p);
     rt_atomic_u32 *sp = rt_ic_seq_slot(p);
     uint32_t s = (uint32_t)RT_ATOMIC_LOAD_RELAXED(sp);
     RT_ATOMIC_STORE_RELAXED(sp, s + 1u);
     RT_ATOMIC_FENCE_REL();
 }
 
-void rt_ic_write_end(const void *p)
+void rt_ic_write_end_slow(const void *p)
 {
     if (!rt_mt_is_active()) return;
     rt_atomic_u32 *sp = rt_ic_seq_slot(p);
     uint32_t s = (uint32_t)RT_ATOMIC_LOAD_RELAXED(sp);
     RT_ATOMIC_STORE_REL(sp, s + 1u);
-    rt_ic_unlock(p);
+    rt_ic_unlock_slow(p);
 }
 #else
 void rt_gc_safepoint_slow(void) {}
@@ -452,15 +452,15 @@ void rt_gc_detach_enter(rt_gc_detach_guard *g) { g->active = 0; }
 void rt_gc_detach_leave(rt_gc_detach_guard *g) { g->active = 0; }
 int rt_stw_begin(const void *regs_ptr, size_t regs_size) { (void)regs_ptr; (void)regs_size; return 1; }
 void rt_stw_end(void) {}
-void rt_lock_acquire(rt_rlock *lk) { (void)lk; }
-void rt_lock_release(rt_rlock *lk) { (void)lk; }
+void rt_lock_acquire_slow(rt_rlock *lk) { (void)lk; }
+void rt_lock_release_slow(rt_rlock *lk) { (void)lk; }
 void rt_locks_unwind_to(int target_n) { (void)target_n; }
-void rt_obj_lock(const void *p) { (void)p; }
-void rt_obj_unlock(const void *p) { (void)p; }
-void rt_ic_lock(const void *p) { (void)p; }
-void rt_ic_unlock(const void *p) { (void)p; }
-void rt_ic_write_begin(const void *p) { (void)p; }
-void rt_ic_write_end(const void *p) { (void)p; }
+void rt_obj_lock_slow(const void *p) { (void)p; }
+void rt_obj_unlock_slow(const void *p) { (void)p; }
+void rt_ic_lock_slow(const void *p) { (void)p; }
+void rt_ic_unlock_slow(const void *p) { (void)p; }
+void rt_ic_write_begin_slow(const void *p) { (void)p; }
+void rt_ic_write_end_slow(const void *p) { (void)p; }
 #endif
 
 void (*rt_fail_hook)(const char *error_name, const char *message);

@@ -776,6 +776,7 @@ native_hidden:  map[u32]u32 // hidden alias name -> interned module name (made b
 native_aliases: map[u32]u32 // the name bound by a top-level `import m [as x]` of a native core -> interned module name; known before the checker runs
 native_used:    bool        // the program imports a native core
 native_sys_used: bool       // the program has `import sys` (sys is native for everything but argv: see ck_sys_attr)
+native_thread_used: bool    // the program imports `_thread` (may spawn OS threads)
 
 // The attributes of `sys` that runtime/rt_core_sys.inc provides (the ones the import closure of Lib/random.py reads); sys.argv is the compiler's own.
 SYS_NATIVE_ATTRS := [?]string {
@@ -851,6 +852,9 @@ native_hidden_alias :: proc(module_id: u32) -> u32 {
 	}
 	native_hidden[hid] = module_id
 	native_used = true
+	if intern_get(module_id) == "_thread" {
+		native_thread_used = true
+	}
 	return hid
 }
 
@@ -858,6 +862,9 @@ native_hidden_alias :: proc(module_id: u32) -> u32 {
 native_import :: proc(pos: u32, module_id: u32, alias: u32) {
 	bound := alias if alias != 0 else module_id
 	native_used = true
+	if intern_get(module_id) == "_thread" {
+		native_thread_used = true
+	}
 	if old, exists := ck_mod_aliases[bound]; exists {
 		if old.kind != .Native || old.native != module_id {
 			fatal(pos, "cannot import '%s' as '%s': that name is already an imported module", intern_get(module_id), intern_get(bound))
@@ -897,6 +904,9 @@ native_desugar_imports :: proc() {
 				if native_module_known(intern_get(words[i])) {
 					native_aliases[words[i + 1] if words[i + 1] != 0 else words[i]] = words[i]
 					native_used = true
+					if intern_get(words[i]) == "_thread" {
+						native_thread_used = true
+					}
 				}
 			}
 		}

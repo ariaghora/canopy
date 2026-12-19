@@ -422,10 +422,13 @@ typedef struct rt_thread_state {
 } rt_thread_state;
 
 extern rt_thread_state rt_main_tls;
+extern _Thread_local rt_thread_state *rt_tls_slot;
 rt_thread_state *rt_tls_cur(void);
 static inline rt_thread_state *rt_tls_get(void)
 {
-    return rt_mt_is_active() ? rt_tls_cur() : &rt_main_tls;
+    if (!rt_mt_is_active()) return &rt_main_tls;
+    rt_thread_state *ts = rt_tls_slot;
+    return ts ? ts : &rt_main_tls;
 }
 
 #define rt_stack_floor (rt_tls_get()->stack_floor)
@@ -442,13 +445,19 @@ static inline void rt_enter(void)
         ts = &rt_main_tls;
     } else {
         if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow();
-        ts = rt_tls_cur();
+        ts = rt_tls_slot;
+        if (!ts) ts = &rt_main_tls;
     }
     if (++ts->depth > RT_RECURSION_LIMIT) rt_recursion_fail();
     /* a function with a huge frame must raise RecursionError, not overflow the C stack */
     if ((uintptr_t)&probe < ts->stack_floor) rt_recursion_fail();
 }
-static inline void rt_leave(void) { --rt_tls_get()->depth; }
+static inline void rt_leave(void)
+{
+    if (!rt_mt_is_active()) { --rt_main_tls.depth; return; }
+    rt_thread_state *ts = rt_tls_slot;
+    --(ts ? ts : &rt_main_tls)->depth;
+}
 static inline void rt_nest_enter(void)
 {
     char probe;
