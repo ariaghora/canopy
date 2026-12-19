@@ -1656,8 +1656,23 @@ typedef struct {
     int has_timeout;        /* 0 = blocking (None); 1 = timeout_sec */
     double timeout_sec;
 } rt_socket_obj;
+typedef struct {
+    rt_obj hdr;
+    void *ssl_ctx;          /* SSL_CTX* (opaque in rt.h so OpenSSL headers stay in rt_core_ssl.c) */
+    int protocol;
+    int check_hostname;
+    unsigned int host_flags;
+    rt_val sni_callback;
+    rt_val msg_callback;
+    rt_val keylog_filename;
+    void *keylog_bio;
+    unsigned char *alpn_protos;
+    size_t alpn_protos_len;
+    int post_handshake_auth;
+} rt_ssl_ctx_obj;
 extern rt_class rt_nc__random_Random;                                    /* _random.Random */
 extern rt_class rt_nc__socket_socket;                                    /* _socket.socket */
+extern rt_class rt_nc__ssl__SSLContext;                                  /* _ssl._SSLContext */
 extern rt_class rt_native_module_class;
 rt_val rt_mod_new(rt_str name);
 rt_val rt_mod_register(rt_str name);
@@ -1717,6 +1732,8 @@ void rt_reg_mod_pyexpat(void);
 void rt_reg_mod_zlib(void);
 void rt_reg_mod__bz2(void);
 void rt_reg_mod__lzma(void);
+void rt_reg_mod__ssl(void);
+void rt_reg_mod__hashlib(void);
 
 /* ======================= generators (runtime/rt_gen.inc; docs/DESIGN.md "Generators") =======================
  * A generator function compiles to a factory and a resume function. The frame is `struct gf_N { rt_gen g; <the locals>; }` allocated with

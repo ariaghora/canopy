@@ -78,3 +78,9 @@
 #ifdef CANOPY_WITH_LZMA
 #include "rt_core_lzma.c"
 #endif
+#ifdef CANOPY_WITH_SSL
+#include "rt_core_ssl.c"
+#endif
+#ifdef CANOPY_WITH_HASHLIB
+#include "rt_core_hashlib.c"
+#endif

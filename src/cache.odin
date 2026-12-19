@@ -167,6 +167,22 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		fallback_libs = {"-llzma"},
 		homebrew_pkg  = "xz",
 	},
+	{
+		unit          = {"rt_core_ssl", "rt_core_ssl.c", {"rt_core_ssl.c", "rt_core_ssl.inc"}},
+		native_mod    = "_ssl",
+		define        = "CANOPY_WITH_SSL",
+		pkg_name      = "openssl",
+		fallback_libs = {"-lssl", "-lcrypto"},
+		homebrew_pkg  = "openssl@3",
+	},
+	{
+		unit          = {"rt_core_hashlib", "rt_core_hashlib.c", {"rt_core_hashlib.c", "rt_core_hashlib.inc"}},
+		native_mod    = "_hashlib",
+		define        = "CANOPY_WITH_HASHLIB",
+		pkg_name      = "libcrypto",
+		fallback_libs = {"-lcrypto"},
+		homebrew_pkg  = "openssl@3",
+	},
 }
 
 Ext_Lib_Flags :: struct {
