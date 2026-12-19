@@ -519,6 +519,11 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
     ext_objs, ext_libs, ext_err = ext_link_args(ctx, c_text)
     if ext_err:
         return None, ext_err, []
+    if csrc.stat().st_size >= 4 * 1024 * 1024:
+        split_exe, split_err = split_build(ctx, path, wd, flags)
+        if split_exe is None:
+            return None, split_err, []
+        return split_exe, "", warnings
     cc = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
     if cc.rc != 0:
         return None, (f"generated C failed to compile with {' '.join(CFLAGS)} ({describe_rc(cc)}):\n"
@@ -542,8 +547,7 @@ def split_build(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None) -> tupl
         tmp.chmod(0o755)
         os.replace(tmp, wrapper)
     exe = wd / "out.split.bin"
-    env = dict(os.environ, CANOPY_SPLIT_STRICT="1", CANOPY_CACHE_DIR=str(ctx.work / "split_cache"))
-    env.pop("CANOPY_RUNTIME", None)
+    env = dict(os.environ, CANOPY_SPLIT_STRICT="1", CANOPY_CACHE_DIR=str(ctx.work / "split_cache"), CANOPY_RUNTIME=str(ctx.runtime))
     p = subprocess.run([str(ctx.canopy), str(path), "-o", str(exe), "--cc", str(wrapper), *(flags or [])],
                        capture_output=True, env=env, timeout=max(300.0, ctx.timeout * 2))
     if p.returncode != 0 or not exe.is_file():
