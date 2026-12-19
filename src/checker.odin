@@ -3313,6 +3313,9 @@ ck_visit :: proc(fi: int, c: []u64, visited: []bool, cond: [][]u64, stack: ^[dyn
 		append(touched, fi)
 		return true
 	}
+	if len(cond[fi]) == 0 {
+		return false
+	}
 	m := ck_cond_meet(cond[fi], c)
 	if ck_cond_same(m, cond[fi]) {
 		return false
@@ -3333,7 +3336,33 @@ ck_check_calls :: proc() {
 	n_funcs := len(ck_funcs)
 	mod_escapees := make([dynamic]Mod_Escapee, 0, 16, context.temp_allocator)
 	fn_escapees_by := make([][dynamic]int, n_funcs, context.temp_allocator)
+	fn_is_lib := make([]bool, n_funcs, context.temp_allocator)
+	fn_is_init := make([]bool, n_funcs, context.temp_allocator)
+	fn_calls := make([][]int, n_funcs, context.temp_allocator)
+	fn_named := make([][]int, n_funcs, context.temp_allocator)
+
 	for fn, ei in ck_funcs {
+		fn_name := intern_get(symbols[fn.sym].name)
+		if ck_has_prefix(fn_name, "__canopy_getmod_") || ck_has_prefix(fn_name, "__canopy_init_") {
+			fn_is_init[ei] = true
+		}
+		if ld_pos_is_lib_or_tp(nodes[fn.node].pos) {
+			fn_is_lib[ei] = true
+		}
+		if len(fn.calls) > 0 {
+			cs := make([]int, len(fn.calls), context.temp_allocator)
+			for callee, ci in fn.calls {
+				cs[ci] = ck_func_of[callee]
+			}
+			fn_calls[ei] = cs
+		}
+		if len(fn.named) > 0 {
+			ns := make([]int, len(fn.named), context.temp_allocator)
+			for callee, ni in fn.named {
+				ns[ni] = ck_func_of[callee]
+			}
+			fn_named[ei] = ns
+		}
 		if fn.method != 0 || !ck_insts[fn.inst].dyn {
 			continue
 		}
@@ -3408,11 +3437,17 @@ ck_check_calls :: proc() {
 				if me.min_top > site.top_order {
 					break
 				}
+				if visited[me.ei] && len(cond[me.ei]) == 0 {
+					continue
+				}
 				if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
 					ck_visit(me.ei, c, visited, cond, &stack, &touched)
 				}
 			}
 			for ei in ran_escapees {
+				if visited[ei] && len(cond[ei]) == 0 {
+					continue
+				}
 				if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
 					ck_visit(ei, c, visited, cond, &stack, &touched)
 				}
@@ -3425,49 +3460,46 @@ ck_check_calls :: proc() {
 					append(&popped_for_esc, fi)
 				}
 				fn := ck_funcs[fi]
-				fn_name := intern_get(symbols[fn.sym].name)
 				if fn.top_order > site.top_order {
-					if ck_has_prefix(fn_name, "__canopy_getmod_") || ck_has_prefix(fn_name, "__canopy_init_") {
+					if fn_is_init[fi] {
 						continue
 					}
 					if fi == root {
 						fatal(site.pos, "function '%s' is called before its definition has executed (a module-level call runs the body at that point)", root_name)
 					}
-					if ld_pos_is_lib_or_tp(nodes[fn.node].pos) {
+					if fn_is_lib[fi] {
 						continue
 					}
+					fn_name := intern_get(symbols[fn.sym].name)
 					fatal(site.pos, "call to '%s' runs '%s' (reachable through calls), which is defined later in the file than this call", root_name, fn_name)
 				}
-				for g in fn.reads {
-					if !ck_bits_has(site.assigned, g) && !ck_bits_has(cond[fi], g) && !cdef_own_binding(fn.sym, g) && !rtc_hidden_cls_var(g) {
-						if ck_has_prefix(fn_name, "__canopy_getmod_") || ck_has_prefix(fn_name, "__canopy_init_") {
-							continue
+				if !fn_is_init[fi] && (fi == root || !fn_is_lib[fi]) {
+					for g in fn.reads {
+						if !ck_bits_has(site.assigned, g) && !ck_bits_has(cond[fi], g) && !cdef_own_binding(fn.sym, g) && !rtc_hidden_cls_var(g) {
+							if fn_is_lib[fi] && symbols[g].needs_set_flag {
+								continue
+							}
+							var_name := intern_get(symbols[g].name)
+							if fi == root {
+								fatal(site.pos, "call to '%s' reads the module variable '%s', which is not definitely assigned at this point", root_name, var_name)
+							}
+							fn_name := intern_get(symbols[fn.sym].name)
+							if root < 0 {
+								fatal(site.pos, "a call through a function value may run '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", fn_name, var_name, var_name)
+							}
+							fatal(site.pos, "call to '%s' runs '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", root_name, fn_name, var_name, var_name)
 						}
-						if ld_pos_is_lib_or_tp(nodes[fn.node].pos) && symbols[g].needs_set_flag {
-							continue
-						}
-						var_name := intern_get(symbols[g].name)
-						if fi == root {
-							fatal(site.pos, "call to '%s' reads the module variable '%s', which is not definitely assigned at this point", root_name, var_name)
-						}
-						if ld_pos_is_lib_or_tp(nodes[fn.node].pos) {
-							continue // a function of a Lib module: the analysis follows every function that is ever a value, which CPython's run does not
-						}
-						if root < 0 {
-							fatal(site.pos, "a call through a function value may run '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", fn_name, var_name, var_name)
-						}
-						fatal(site.pos, "call to '%s' runs '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", root_name, fn_name, var_name, var_name)
 					}
 				}
-				for callee in fn.calls {
-					ck_visit(ck_func_of[callee], cond[fi], visited, cond, &stack, &touched)
+				for callee_fi in fn_calls[fi] {
+					ck_visit(callee_fi, cond[fi], visited, cond, &stack, &touched)
 				}
-				for callee in fn.named {
+				for callee_fi in fn_named[fi] {
 					// a method of a class whose statement has not run at this site cannot be reached by name
-					if ck_funcs[ck_func_of[callee]].top_order > site.top_order {
+					if ck_funcs[callee_fi].top_order > site.top_order {
 						continue
 					}
-					ck_visit(ck_func_of[callee], cond[fi], visited, cond, &stack, &touched)
+					ck_visit(callee_fi, cond[fi], visited, cond, &stack, &touched)
 				}
 				if fn.dyn_calls {
 					dyn_seen = true
@@ -3482,6 +3514,9 @@ ck_check_calls :: proc() {
 						if me.min_top > site.top_order {
 							break
 						}
+						if visited[me.ei] && len(cond[me.ei]) == 0 {
+							continue
+						}
 						if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
 							if ck_visit(me.ei, c, visited, cond, &stack, &touched) {
 								progressed = true
@@ -3489,6 +3524,9 @@ ck_check_calls :: proc() {
 						}
 					}
 					for ei in ran_escapees {
+						if visited[ei] && len(cond[ei]) == 0 {
+							continue
+						}
 						if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
 							if ck_visit(ei, c, visited, cond, &stack, &touched) {
 								progressed = true
@@ -3499,6 +3537,9 @@ ck_check_calls :: proc() {
 				if len(popped_for_esc) > 0 {
 					for by_fi in popped_for_esc {
 						for ei in fn_escapees_by[by_fi] {
+							if visited[ei] && len(cond[ei]) == 0 {
+								continue
+							}
 							if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
 								if ck_visit(ei, c, visited, cond, &stack, &touched) {
 									progressed = true
