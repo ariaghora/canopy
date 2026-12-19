@@ -369,6 +369,10 @@ queue_runtime_jobs :: proc(
 			append(&args, ..ef.cflags)
 			append(&ext_libs, ..ef.libs)
 		}
+		if pybridge_enabled {
+			append(&args, ..pybridge_compile_flags())
+			append(&ext_libs, ..pybridge_link_flags())
+		}
 		append(&args, strings.concatenate({rt_dir, "/rt.c"}), "-I", rt_dir, "-o", obj)
 		append(jobs, Cc_Job {
 			module = -1,
@@ -440,6 +444,45 @@ queue_runtime_jobs :: proc(
 				if bytes, hit := cache_lookup_indexed(cache_dir, index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
 					rt_cached += 1
 					continue
+				}
+			}
+		}
+		size := 0
+		if src_bytes, s_ok := rt_file_bytes(u.src, rt_dir, embedded); s_ok {
+			size = len(src_bytes)
+		}
+		args := make([dynamic]string)
+		append(&args, ..cc_flags[:])
+		append(&args, strings.concatenate({rt_dir, "/", u.src}), "-I", rt_dir, "-o", obj)
+		append(jobs, Cc_Job {
+			module = -1,
+			label  = u.src,
+			args   = args[:],
+			object = obj,
+			key    = key,
+			log    = fmt.aprintf("%s/%s.log", tmp, u.name),
+			size   = size,
+		})
+	}
+	if pybridge_enabled {
+		u := PYBRIDGE_RT_UNIT
+		pflags := pybridge_compile_flags()
+		plibs := pybridge_link_flags()
+		append(&ext_libs, ..plibs)
+		cc_flags := make([dynamic]string)
+		append(&cc_flags, ..RT_CC_FLAGS[:])
+		append(&cc_flags, ..pflags)
+		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
+		append(&rt_objects, obj)
+		rt_total += 1
+		key := ""
+		if use_cache && h_ok && ih_ok {
+			pyb_fp := strings.concatenate({fp, "|pyb|", pybridge_cfg.fingerprint})
+			if k, k_ok := rt_unit_cache_key_with_headers(pyb_fp, rt_dir, embedded, cc_flags[:], u, rt_h, rt_ih); k_ok {
+				key = k
+				if bytes, hit := cache_lookup_indexed(cache_dir, index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
+					rt_cached += 1
+					return rt_objects, ext_libs, rt_cached, rt_total
 				}
 			}
 		}

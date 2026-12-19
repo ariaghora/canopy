@@ -24,6 +24,8 @@ Options :: struct {
 	no_split:       bool, // --no-split
 	no_strip:       bool, // --no-strip
 	lib_notes:      bool, // --lib-notes
+	pybridge:       bool, // --pybridge
+	pybridge_python: string, // --pybridge-python <path>
 	paths:          [dynamic]string, // --path dir (repeatable)
 }
 
@@ -49,7 +51,7 @@ raise_stack_limit :: proc() {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes]")
+	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [--pybridge] [--pybridge-python path] [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes]")
 	fmt.eprintln("  without -o, --emit-c, --dump-tokens or --dump-ast, canopy builds the executable ./file in the")
 	fmt.eprintln("  current directory (the source's base name without its extension; file.exe on Windows)")
 	fmt.eprintln("  --path dir adds a directory to the module search path after the script directory (repeatable; PYTHONPATH and site-packages are also searched)")
@@ -63,6 +65,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("  executables are dead-stripped and have debug/symbol tables stripped by default; --no-strip keeps symbols for debugging")
 	fmt.eprintln("  notes about imports inside functions of CPython Lib files that canopy cannot compile (they raise ImportError when run)")
 	fmt.eprintln("  are collapsed into one line; --lib-notes prints each of them")
+	fmt.eprintln("  --pybridge enables the opt-in libpython bridge for C-extension wheels (.so/.pyd); --pybridge-python path selects the Python")
 	os.exit(2)
 }
 
@@ -117,7 +120,7 @@ parse_args :: proc() -> Options {
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		switch arg {
-		case "-o", "--emit-c", "--cc", "--path":
+		case "-o", "--emit-c", "--cc", "--path", "--pybridge-python":
 			if i + 1 >= len(args) {
 				usage()
 			}
@@ -129,9 +132,14 @@ parse_args :: proc() -> Options {
 				opts.emit_c = args[i]
 			case "--path":
 				append(&opts.paths, args[i])
+			case "--pybridge-python":
+				opts.pybridge = true
+				opts.pybridge_python = args[i]
 			case:
 				opts.cc = args[i]
 			}
+		case "--pybridge":
+			opts.pybridge = true
 		case "--dump-tokens":
 			opts.dump_tokens = true
 		case "--dump-ast":
@@ -492,6 +500,7 @@ main :: proc() {
 		dump_ast()
 		return
 	}
+	pybridge_init(opts)
 	_ = load_user_modules_and_flatten(opts.input, opts.paths[:])
 	progress_parsed()
 	lib_notes_report()
