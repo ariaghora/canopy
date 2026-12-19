@@ -17,7 +17,8 @@ static rt_val sig_handlers[RT_SIG_MAX];
 static uint8_t sig_handler_custom[RT_SIG_MAX];
 static volatile sig_atomic_t sig_tripped[RT_SIG_MAX];
 static int sig_state_ready;
-static int sig_wakeup_fd = -1;
+static volatile sig_atomic_t sig_wakeup_fd = -1;
+static volatile sig_atomic_t sig_wakeup_warn = 1;
 
 static rt_class *sig_itimer_bases[1] = { &rt_exc_OSError };
 static rt_class sig_itimer_error_class = {
@@ -32,9 +33,26 @@ SYS_FUNC(sigf_default_int_handler, sig_default_int_handler, "default_int_handler
 
 static void sig_c_trampoline(int signum)
 {
+    int saved_errno = errno;
     if (signum > 0 && signum < RT_SIG_MAX) {
         sig_tripped[signum] = 1;
     }
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = (int)sig_wakeup_fd;
+    if (fd != -1) {
+        unsigned char byte = (unsigned char)signum;
+        ssize_t rc;
+        do {
+            rc = write(fd, &byte, 1);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && sig_wakeup_warn) {
+            static const char wmsg[] = "Exception ignored when trying to write to the signal wakeup fd:\nBlockingIOError: Resource temporarily unavailable\n";
+            ssize_t w = write(STDERR_FILENO, wmsg, sizeof wmsg - 1);
+            (void)w;
+        }
+    }
+#endif
+    errno = saved_errno;
 }
 
 static void sig_ensure_init(void)
@@ -388,10 +406,23 @@ static rt_val sig_setitimer(rt_val *a, int64_t n)
 
 static rt_val sig_set_wakeup_fd(rt_val *a, int64_t n)
 {
-    if (n < 1 || n > 2) rt_fail_fmt("TypeError", "set_wakeup_fd() takes 1 or 2 arguments (%lld given)", (long long)n);
-    int fd = (int)sig_to_int(a[0]);
-    int old = sig_wakeup_fd;
-    sig_wakeup_fd = fd;
+    /* rt_sig: fd, *, warn_on_full_buffer=<RT_T_DUMMY> */
+    (void)n;
+    int64_t fdv = sig_to_int(a[0]);
+    if (fdv < INT_MIN || fdv > INT_MAX) rt_fail("OverflowError", "Python int too large to convert to C int");
+    int fd = (int)fdv;
+    int warn = rt_val_is_dummy(a[1]) ? 1 : (rt_val_truthy(a[1]) ? 1 : 0);
+    if (fd != -1) {
+        if (fd < 0) rt_fail("ValueError", "invalid fd value");
+#if defined(__unix__) || defined(__APPLE__)
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0) rt_fail("ValueError", "invalid fd value");
+        if (!(fl & O_NONBLOCK)) rt_fail_fmt("ValueError", "the fd %d must be in non-blocking mode", fd);
+#endif
+    }
+    int old = (int)sig_wakeup_fd;
+    sig_wakeup_warn = (sig_atomic_t)warn;
+    sig_wakeup_fd = (sig_atomic_t)fd;
     return rt_val_int(old);
 }
 
@@ -412,7 +443,13 @@ SYS_FUNC(sigf_strsignal, sig_strsignal, "strsignal");
 SYS_FUNC(sigf_valid_signals, sig_valid_signals, "valid_signals");
 SYS_FUNC(sigf_alarm, sig_alarm, "alarm");
 SYS_FUNC(sigf_pause, sig_pause, "pause");
-SYS_FUNC(sigf_set_wakeup_fd, sig_set_wakeup_fd, "set_wakeup_fd");
+static const char *const sig_wakeup_pnames[] = { "fd", "warn_on_full_buffer" };
+static const uint8_t sig_wakeup_kwhasdef[] = { 1 };
+static const rt_sig sig_wakeup_sig = { .nposonly = 1, .nkwonly = 1, .kwhasdef = sig_wakeup_kwhasdef };
+static rt_func sigf_set_wakeup_fd = {
+    .fn = sig_set_wakeup_fd, .name = "set_wakeup_fd", .nparams = 1, .ndefaults = 0, .defaults = NULL,
+    .pnames = sig_wakeup_pnames, .sig = &sig_wakeup_sig,
+};
 SYS_FUNC(sigf_pthread_kill, sig_pthread_kill, "pthread_kill");
 #if defined(__unix__) || defined(__APPLE__)
 SYS_FUNC(sigf_pthread_sigmask, sig_pthread_sigmask, "pthread_sigmask");

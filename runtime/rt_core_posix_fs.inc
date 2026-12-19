@@ -741,6 +741,32 @@ static rt_class pfs_terminal_size_class = {
     .nbases = 1,
 };
 
+static rt_val posix_get_terminal_size(rt_val *a, int64_t n)
+{
+    if (n > 1) rt_fail_fmt("TypeError", "get_terminal_size() takes at most 1 argument (%lld given)", (long long)n);
+    int fd = STDOUT_FILENO;
+    if (n == 1) {
+        int64_t v = tm_int_arg(a[0]);
+        if (v < INT_MIN || v > INT_MAX) rt_fail("OverflowError", "Python int too large to convert to C int");
+        fd = (int)v;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    struct winsize ws;
+    memset(&ws, 0, sizeof ws);
+    if (ioctl(fd, TIOCGWINSZ, &ws) < 0) pfs_error(errno, rt_val_none(), rt_val_none());
+    rt_val vals[2] = { rt_val_int((rt_int)ws.ws_col), rt_val_int((rt_int)ws.ws_row) };
+#else
+    (void)fd;
+    rt_val vals[2] = { rt_val_int(80), rt_val_int(24) };
+#endif
+    rt_pobj *po = (rt_pobj *)rt_obj_new(&pfs_terminal_size_class, sizeof(rt_pobj));
+    po->payload = rt_val_tuple(rt_tuple_from(2, vals));
+    pfs_put(&po->hdr, "columns", vals[0]);
+    pfs_put(&po->hdr, "lines", vals[1]);
+    return rt_val_obj(&po->hdr);
+}
+SYS_FUNC(posixf_get_terminal_size, posix_get_terminal_size, "get_terminal_size");
+
 static rt_class pfs_uname_result_class;
 
 static rt_val pfs_uname_init(rt_val *a, int64_t n)
@@ -1018,6 +1044,7 @@ static void posix_fs_build(rt_obj *m)
     ntab_put((ntab **)&pfs_terminal_size_class.extra, rt_name_c("n_sequence_fields"), rt_val_int(2));
     ntab_put((ntab **)&pfs_terminal_size_class.extra, rt_name_c("n_unnamed_fields"), rt_val_int(0));
     nm_set(m, "terminal_size", rt_val_class(&pfs_terminal_size_class));
+    nm_set(m, "get_terminal_size", sys_func_val(&posixf_get_terminal_size));
     rt_class_init(&pfs_uname_result_class);
     ntab_put((ntab **)&pfs_uname_result_class.extra, rt_name_c("n_fields"), rt_val_int(5));
     ntab_put((ntab **)&pfs_uname_result_class.extra, rt_name_c("n_sequence_fields"), rt_val_int(5));
