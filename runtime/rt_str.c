@@ -337,59 +337,7 @@ rt_int rt_str_to_int(rt_str s)
     return neg ? (rt_int)(0 - v) : (rt_int)v;
 }
 
-static int digit_value(unsigned char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
-    return 99;
-}
 
-rt_int str_to_int_base(rt_str orig, int base)
-{
-    const int given = base;
-    rt_str s = ascii_for_number(orig);
-    const unsigned char *p, *e;
-    trim_spaces(s, &p, &e);
-    bool neg = false, old_octal = false, overflow = false;
-    if (p < e && (*p == '+' || *p == '-')) neg = *p++ == '-';
-    if (base == 0) {
-        base = 10;
-        if (p < e && *p == '0') {
-            if (p + 1 < e && (p[1] | 0x20) == 'x') base = 16;
-            else if (p + 1 < e && (p[1] | 0x20) == 'o') base = 8;
-            else if (p + 1 < e && (p[1] | 0x20) == 'b') base = 2;
-            else old_octal = true;
-        }
-    }
-    if (p + 1 < e && p[0] == '0' && ((base == 16 && (p[1] | 0x20) == 'x') || (base == 8 && (p[1] | 0x20) == 'o') || (base == 2 && (p[1] | 0x20) == 'b'))) {
-        p += 2;
-        if (p < e && *p == '_') p++;
-    }
-    uint64_t v = 0, limit = neg ? (uint64_t)1 << 63 : ((uint64_t)1 << 63) - 1;
-    size_t n = 0;
-    bool after_us = false;
-    for (; p < e; p++) {
-        if (*p == '_') {
-            if (n == 0 || after_us) break;
-            after_us = true;
-            continue;
-        }
-        int dv = digit_value(*p);
-        if (dv >= base) break;
-        if (v > (limit - (uint64_t)dv) / (uint64_t)base) overflow = true;
-        else v = v * (uint64_t)base + (uint64_t)dv;
-        after_us = false;
-        n++;
-    }
-    if (n == 0 || after_us || p != e || (old_octal && v != 0)) {
-        char pre[64];
-        snprintf(pre, sizeof pre, "invalid literal for int() with base %d: ", given);
-        fail_with_repr("ValueError", pre, orig);
-    }
-    if (overflow) rt_overflow();
-    return neg ? (rt_int)(0 - v) : (rt_int)v;
-}
 
 static bool ieq(const unsigned char *p, const unsigned char *e, const char *word)
 {

@@ -1,4 +1,4 @@
-/* canopy runtime amalgamation: includes all 36 standalone plain-C11 translation units.
+/* canopy runtime amalgamation: includes all standalone plain-C11 translation units.
  * Canopy's driver compiles each rt_*.c unit individually into its build cache and links them as a static archive;
  * this file keeps single-TU compilation (e.g. tests/big_driver.c, tests/difftest.py, cc prog.c runtime/rt.c) working identically. */
 #ifdef CANOPY_WITH_PYBRIDGE

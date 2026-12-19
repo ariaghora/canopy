@@ -24,22 +24,6 @@ static const char *const int_impl[] = { "as_integer_ratio", "bit_count", "bit_le
 static const char *const float_impl[] = { "as_integer_ratio", "conjugate", "is_integer", NULL };
 static const char *const complex_impl[] = { "conjugate", NULL };
 
-/* every name CPython has on the type (no dunders) */
-const char *const *known_methods(rt_val v)
-{
-    switch (rt_val_tag(v)) {
-    case RT_T_LIST: return list_methods;
-    case RT_T_DICT: return dict_methods;
-    case RT_T_STR: return str_methods;
-    case RT_T_TUPLE: return tuple_methods;
-    case RT_T_INT: case RT_T_BOOL: case RT_T_BIG: return int_known;
-    case RT_T_FLOAT: return float_known;
-    case RT_T_COMPLEX: return complex_known;
-    case RT_T_RANGE: return range_known;
-    case RT_T_VIEW: return view_known;
-    default: return NULL;
-    }
-}
 static const char *const set_impl[] = {
     "__contains__", "__iter__", "__len__", "add", "clear", "copy", "difference", "difference_update", "discard", "intersection", "intersection_update",
     "isdisjoint", "issubset", "issuperset", "pop", "remove", "symmetric_difference", "symmetric_difference_update", "union", "update", NULL };

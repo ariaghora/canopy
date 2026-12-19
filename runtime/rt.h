@@ -232,7 +232,6 @@ typedef struct rt_pyobj rt_pyobj;
 #define RT_PTR_TAG_BITS(p, s) (((uint64_t)(p) << 48) | (uint64_t)(s))
 
 #define RT_VAL_FALSE_BITS     UINT64_C(0x0001000000000000)
-#define RT_VAL_TRUE_BITS      UINT64_C(0x0001000000000001)
 #define RT_VAL_NONE_BITS      UINT64_C(0x0001000100000000)
 #define RT_VAL_SET_NULL_BITS  UINT64_C(0x0001000200000000)
 #define RT_VAL_DUMMY_BITS     UINT64_C(0x0001000300000000)
@@ -258,7 +257,6 @@ typedef struct rt_pyobj rt_pyobj;
 #define RT_VAL_INT_INIT(i)    { ((uint64_t)(int64_t)(i)) & RT_INT48_MASK }
 #define RT_VAL_BOOL_INIT(b)   { RT_VAL_FALSE_BITS | (uint64_t)((b) ? 1u : 0u) }
 #define RT_VAL_NONE_INIT      { RT_VAL_NONE_BITS }
-#define RT_VAL_SET_NULL_INIT  { RT_VAL_SET_NULL_BITS }
 #define RT_VAL_DUMMY_INIT     { RT_VAL_DUMMY_BITS }
 
 struct rt_val {
@@ -430,8 +428,6 @@ static inline rt_thread_state *rt_tls_get(void)
     return rt_mt_is_active() ? rt_tls_cur() : &rt_main_tls;
 }
 
-#define rt_depth       (rt_tls_get()->depth)
-#define rt_nest        (rt_tls_get()->nest)
 #define rt_stack_floor (rt_tls_get()->stack_floor)
 #define rt_try_top     (rt_tls_get()->try_top)
 #define rt_cur_exc     (rt_tls_get()->cur_exc)
@@ -795,7 +791,6 @@ rt_val rt_bytes_decode_val(rt_val b, rt_val *args, int64_t nargs);       /* str(
 rt_val rt_int_to_bytes(rt_val self, rt_val *args, int64_t nargs);        /* int.to_bytes(length=1, byteorder='big', signed=False) (int64 values; F13 widens it) */
 rt_val rt_int_from_bytes(rt_val *args, int64_t nargs);                   /* int.from_bytes(bytes, byteorder='big', signed=False); OverflowError beyond int64 (F13) */
 bool rt_builtin_class_attr(rt_class *c, const rt_name *n, rt_val *out);  /* int.from_bytes, bytes.fromhex, bytes.maketrans, bytearray.fromhex */
-#define RT_NUM_INT 0
 #define RT_NUM_FLOAT 1
 #define RT_NUM_BOOL 2                       /* a bool kept as a bool (value in v.i); arithmetic treats it as int */
 static inline rt_num rt_num_int(rt_int i) { return rt_val_int(i); }

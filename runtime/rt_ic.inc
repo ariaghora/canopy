@@ -944,10 +944,6 @@ rt_val rt_obj_call_slot(rt_obj *o, rt_slot *s, rt_val *args, int64_t nargs)
     return rt_obj_call_method(rt_val_obj(o), s->id, args, nargs);
 }
 
-rt_val obj_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs)
-{
-    return rt_obj_call_method(recv, rt_name_c(name), args, nargs);
-}
 
 /* ---------- globals() ---------- */
 

@@ -369,7 +369,6 @@ int uni_decimal_digit(uint32_t cp);
 /* ---------- rt_codecs.c ---------- */
 bool rt_codec_lookup(const char *norm, int *kind_out, int *arg_out, const char **name_out);
 uint32_t rt_codec_cm_char(int arg, unsigned char b);
-size_t rt_codec_count(void);
 
 /* ---------- rt_str.c ---------- */
 #define g_sb (rt_tls_get()->sb)
@@ -378,7 +377,6 @@ _Noreturn void fail_with_repr(const char *name, const char *what, rt_str s);
 void trim_spaces(rt_str s, const unsigned char **pp, const unsigned char **ep);
 rt_str ascii_for_number(rt_str s);
 size_t scan_digits(const unsigned char **pp, const unsigned char *end, char *out);
-rt_int str_to_int_base(rt_str orig, int base);
 uint32_t u8_decode(const unsigned char *p, int *n);
 size_t u8_encode(uint32_t cp, char *o);
 void sb_grow(size_t extra);
@@ -539,7 +537,6 @@ bool builtin_method_call_nm(rt_val recv, const rt_name *nm, rt_val *args, int64_
 bool builtin_is_known_bm(rt_val recv, uint16_t bid);
 bool builtin_type_method_by_tag_nm(int tag, int frozen, const rt_name *nm, rt_val *out);
 bool builtin_pl_has_method_nm(int tag, int frozen, const rt_name *nm);
-const char *const *known_methods(rt_val v);
 rt_val rt_str_maketrans(rt_val *args, int64_t nargs);
 
 /* ---------- rt_obj.c (obj + sig + descr + suggest + payload + cls) ---------- */
@@ -582,7 +579,6 @@ rt_val super_class_get(rt_val cls, rt_val v);
 void rt_raw_setattr(rt_val o, const rt_name *name, rt_val v);
 void rt_raw_delattr(rt_val o, const rt_name *name);
 rt_val call_func_kw(const rt_func *fn, rt_val *pos, int64_t npos, const char *const *kn, rt_val *kv, int64_t nkw);
-rt_val obj_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs);
 void sg_note(rt_val e, const char *msg);
 const char *sg_suffix(rt_val exc, char *buf, size_t cap);
 const char *sg_fallback_suffix(const char *msg, char *buf, size_t cap);

@@ -27,7 +27,3 @@ uint32_t rt_codec_cm_char(int arg, unsigned char b)
     return rt_cm_tab[off + b];
 }
 
-size_t rt_codec_count(void)
-{
-    return sizeof rt_codecs / sizeof rt_codecs[0];
-}
