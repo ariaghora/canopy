@@ -501,6 +501,7 @@ Builtin :: enum u8 {
 	Next, // next(it) / next(it, default): rt_next_builtin
 	Iter, // iter(x) / iter(callable, sentinel): rt_iter_builtin
 	With_Fn, // the hidden calls of the with statement: __canopy_with_enter(m), __canopy_with_exit(m, exc), __canopy_with_exit_none(m)
+	Pybridge_Fn, // opt-in --pybridge internal calls: __canopy_pybridge_import(name), __canopy_pybridge_from(mod, mod_name, attr)
 	Await, // F12: the hidden call `__canopy_await(x)` the parser makes for `await x`: delegates to the awaitable like `yield from`; the value is its result
 	Yield_From,
 	Frozendict, // the name `frozendict`: only a class value (`Mapping.register(frozendict)`); a call is a compile error

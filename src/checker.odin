@@ -1334,6 +1334,7 @@ CK_NEW_BUILTINS := [?]struct {
 	{"__canopy_iter", .Iter},
 	{"__canopy_with_enter", .With_Fn}, {"__canopy_with_exit", .With_Fn}, {"__canopy_with_exit_none", .With_Fn},
 	{"__canopy_with_aenter", .With_Fn}, {"__canopy_with_aexit", .With_Fn}, {"__canopy_with_aexit_none", .With_Fn},
+	{"__canopy_pybridge_import", .Pybridge_Fn}, {"__canopy_pybridge_from", .Pybridge_Fn},
 	{"__canopy_aiter", .With_Fn}, {"__canopy_anext", .With_Fn}, {"__canopy_await", .Await},
 	{"__canopy_match_args", .With_Fn},
 	{"__canopy_interp", .With_Fn}, {"__canopy_template", .With_Fn},
@@ -1418,7 +1419,7 @@ ck_init :: proc() {
 	for entry in CK_NEW_BUILTINS {
 		// any and all take two symbol ids (and two interned names): register them only when the program mentions the names, so that every
 		// other program keeps the symbol numbers, and the C names built from them, that it had before they existed
-		if (entry.builtin == .Any || entry.builtin == .All || entry.builtin == .Bytes_Lit || entry.builtin == .Bytes || entry.builtin == .Bytearray || entry.builtin == .Memoryview || entry.builtin == .Misc_Fn || entry.builtin == .Yield || entry.builtin == .Yield_From || entry.builtin == .Next || entry.builtin == .Iter || entry.builtin == .With_Fn || entry.builtin == .Await || entry.builtin == .Map || entry.builtin == .Filter || entry.builtin == .Open) && entry.text not_in intern_map {
+		if (entry.builtin == .Any || entry.builtin == .All || entry.builtin == .Bytes_Lit || entry.builtin == .Bytes || entry.builtin == .Bytearray || entry.builtin == .Memoryview || entry.builtin == .Misc_Fn || entry.builtin == .Yield || entry.builtin == .Yield_From || entry.builtin == .Next || entry.builtin == .Iter || entry.builtin == .With_Fn || entry.builtin == .Pybridge_Fn || entry.builtin == .Await || entry.builtin == .Map || entry.builtin == .Filter || entry.builtin == .Open) && entry.text not_in intern_map {
 			continue
 		}
 		id := intern(entry.text)
@@ -5488,6 +5489,7 @@ ck_compare :: proc(nd: Node) -> Type_Id {
 	prev_node := nd.a
 	prev := ck_expr_view(nd.a, ck_cmp_view_ok(ops, 0))
 	first_link: Ck_Flow
+	rich_dyn := false
 	for i := 0; i + 1 < len(ops); i += 2 {
 		op := Op(ops[i])
 		rhs := ops[i + 1]
@@ -5497,6 +5499,12 @@ ck_compare :: proc(nd: Node) -> Type_Id {
 		}
 		if prev != TY_INVALID && cur != TY_INVALID {
 			ck_compare_link(nd, op, prev_node, prev, rhs, cur)
+			if pybridge_enabled && (ck_is_dyn(prev) || ck_is_dyn(cur)) {
+				#partial switch op {
+				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+					rich_dyn = true
+				}
+			}
 		}
 		prev = cur
 		prev_node = rhs
@@ -5504,7 +5512,7 @@ ck_compare :: proc(nd: Node) -> Type_Id {
 	if have_walrus && len(ops) > 2 {
 		ck_flow = ck_flow_merge(first_link, ck_flow)
 	}
-	return TY_BOOL
+	return TY_VALUE if rich_dyn else TY_BOOL
 }
 
 // ---------------------------------------------------------------------------
@@ -5664,6 +5672,9 @@ ck_method_call :: proc(n: u32) -> Type_Id {
 	nodes[nd.a].type = TY_INVALID
 	nodes[nd.a].c = 0
 	nodes[n].builtin = .None
+	if pybridge_enabled && rt != TY_INVALID && types[rt].kind == .Value {
+		return ck_user_name_call(n)
+	}
 	if types[rt].kind == .Value && rt != TY_INVALID && native_receiver_has(callee.a, callee.b) {
 		return ck_native_name_call(n)
 	}
@@ -7118,7 +7129,7 @@ ck_user_name_call :: proc(n: u32) -> Type_Id {
 	nd := nodes[n]
 	name := nodes[nd.a].b
 	lib_dunder_call := ld_pos_is_lib_or_tp(nd.pos)
-	if ck_is_dunder(name) && !ck_is_special(name) && intern_get(name) != "__new__" && intern_get(name) != "__prepare__" && intern_get(name) != "__mro_entries__" && !lib_dunder_call {
+	if ck_is_dunder(name) && !ck_is_special(name) && intern_get(name) != "__new__" && intern_get(name) != "__prepare__" && intern_get(name) != "__mro_entries__" && !lib_dunder_call && !pybridge_enabled {
 		fatal(nd.pos, "dunder attributes are not supported: '.%s'", intern_get(name))
 	}
 	nodes[n].d = u32(Method.Value_Method)
@@ -7162,7 +7173,7 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 		return ck_super_attr(n, mode)
 	}
 	lib_next_ok := ld_pos_is_lib_or_tp(nd.pos)
-	if ck_is_dunder(name) && !(mode == .Load && ck_is_loadable_dunder(name)) && !lib_next_ok && text != "__wrapped__" && !(mode == .Store && ck_dunder_class_store_ok(n)) { // `__wrapped__`: what functools.wraps / update_wrapper set on a wrapper function
+	if ck_is_dunder(name) && !(mode == .Load && ck_is_loadable_dunder(name)) && !lib_next_ok && !pybridge_enabled && text != "__wrapped__" && !(mode == .Store && ck_dunder_class_store_ok(n)) { // `__wrapped__`: what functools.wraps / update_wrapper set on a wrapper function
 		fatal(nd.pos, "dunder attributes are not supported: '.%s'", text)
 	}
 	nodes[n].c = 0
@@ -7209,7 +7220,7 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 			nodes[n].d = ATTR_DYNAMIC
 			return TY_FLOAT
 		}
-		if mode == .Load && (ck_py_only_name(name) || ck_unimpl_name(name)) && !(tm_bound_name(text) && !ck_unimpl_name(name)) && !ld_pos_is_lib_or_tp(nd.pos) {
+		if mode == .Load && (ck_py_only_name(name) || ck_unimpl_name(name)) && !(tm_bound_name(text) && !ck_unimpl_name(name)) && !ld_pos_is_lib_or_tp(nd.pos) && !pybridge_enabled {
 			fatal(nd.pos, "attribute '.%s' of a builtin type is not supported: a value of unknown type could hold an int, str, list or dict, whose '%s' is not implemented", text, text)
 		}
 		nodes[n].d = ATTR_DYNAMIC
@@ -8732,6 +8743,12 @@ ck_builtin_call :: proc(n: u32, b: Builtin, name: string) -> Type_Id {
 			ck_expr(arg, false)
 		}
 		return TY_BOOL if name == "__canopy_with_exit" else TY_VALUE
+	case .Pybridge_Fn:
+		args := ck_args(nd, name, 1, 3)
+		for arg in args {
+			ck_expr(arg, false)
+		}
+		return TY_VALUE
 	case .Property:
 		args := list_get(nd.b)
 		if len(args) > 4 {

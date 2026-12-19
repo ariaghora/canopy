@@ -43,6 +43,7 @@ Ld_Bind_Kind :: enum u8 {
 	Attr, // `from m import n [as k]`: the name n of module `target`
 	Star, // `from m import *`
 	Native, // math, sys or typing: the checker knows these
+	Pybridge, // opt-in --pybridge: C-extension module/package imported via rt_pybridge_import()
 }
 
 Ld_Bind :: struct {
@@ -216,6 +217,7 @@ ld_env_probed:    bool
 ld_site_paths:    [dynamic]string
 ld_site_probed:   bool
 ld_ext_cache:     map[string][]string // dir -> sorted .so/.pyd filenames in that dir
+ld_pkg_ext_cache: map[string]bool // package dir -> whether its directory tree holds any .so/.pyd extension
 ld_dir_cache:     map[string]map[string]bool // dir -> exact-case directory entries (for case-sensitive module lookup on macOS/Windows)
 ld_guarded_depth: int // > 0 while speculatively loading a module for a guarded try/except ImportError fallback
 ld_guarded_abort: bool // set when a speculatively loaded module hits an unguarded C module or C extension
@@ -543,7 +545,108 @@ ld_site_dirs :: proc() -> []string {
 			}
 		}
 	}
+	if pybridge_enabled {
+		for sp in pybridge_cfg.sys_paths {
+			// Include target Python site-packages, dist-packages, and lib-dynload (skip base stdlib dir so Canopy's CPython 3.15 Lib/ stays primary).
+			if strings.contains(sp, "site-packages") || strings.contains(sp, "dist-packages") || strings.has_suffix(sp, "lib-dynload") {
+				ld_add_site_dir(sp, &seen)
+			}
+		}
+	}
 	return ld_site_paths[:]
+}
+
+// Walk a package directory (BFS, bounded) to detect whether any compiled C extension (.so/.pyd) lives inside it.
+ld_pkg_has_ext :: proc(dir: string) -> bool {
+	if dir == "" {
+		return false
+	}
+	if cached, ok := ld_pkg_ext_cache[dir]; ok {
+		return cached
+	}
+	queue := make([dynamic]string, 0, 16, context.temp_allocator)
+	append(&queue, dir)
+	found := false
+	visited := 0
+	for qi := 0; qi < len(queue) && visited < 192 && !found; qi += 1 {
+		cur := queue[qi]
+		visited += 1
+		infos, err := os.read_directory_by_path(cur, -1, context.temp_allocator)
+		if err != nil {
+			continue
+		}
+		for fi in infos {
+			name := fi.name
+			if name == "__pycache__" || name == ".git" || name == "tests" || name == "testing" || name == "doc" || name == "docs" {
+				continue
+			}
+			full := ld_join(cur, name)
+			if strings.has_suffix(name, ".so") || strings.has_suffix(name, ".pyd") {
+				if os.is_file(full) {
+					found = true
+					break
+				}
+			} else if os.is_dir(full) {
+				append(&queue, full)
+			}
+		}
+	}
+	ld_pkg_ext_cache[dir] = found
+	return found
+}
+
+// Decide whether importing top-level package/module `first` (part of `full`) should be routed through --pybridge.
+ld_is_bridged_top :: proc(ctx: Ld_Ctx, first: string) -> bool {
+	if !pybridge_enabled || first == "" {
+		return false
+	}
+	if ld_native_text(first) {
+		return false
+	}
+	f := ld_find_top(first)
+	if f.kind == .Extension {
+		if ctx.guarded && ld_allows_c_fallback(ctx.mi) {
+			return false
+		}
+		return true
+	}
+	if f.kind == .Package && f.third_party && ld_pkg_has_ext(f.dir) {
+		return true
+	}
+	if f.kind == .None && ld_is_c_module(first) {
+		if ctx.guarded && ld_allows_c_fallback(ctx.mi) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// Collect every identifier referenced by a module AST (used to narrow `from bridged_pkg import *` bindings).
+ld_collect_used_names :: proc(root: u32, used: ^map[u32]bool) -> bool {
+	all_needed := false
+	g_id := intern("globals")
+	l_id := intern("locals")
+	e_id := intern("eval")
+	x_id := intern("exec")
+	start := root
+	_ = start
+	// Scan nodes belonging to the module range [node_start, node_end).
+	for i in 0 ..< len(ld_modules) {
+		if ld_modules[i].root == root {
+			for idx := ld_modules[i].node_start; idx < ld_modules[i].node_end; idx += 1 {
+				nd := nodes[idx]
+				if nd.kind == .Name {
+					used[nd.a] = true
+					if nd.a == g_id || nd.a == l_id || nd.a == e_id || nd.a == x_id {
+						all_needed = true
+					}
+				}
+			}
+			break
+		}
+	}
+	return all_needed
 }
 
 // Check whether `entry` exists in `dir` with exact case (matching CPython importlib on case-insensitive filesystems).
@@ -3719,6 +3822,25 @@ ld_resolve_import_item :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, dotted: u
 		append(&site.binds, Ld_Bind{kind = .Native, name = bound, native = dotted, alias = alias})
 		return
 	}
+	if pybridge_enabled {
+		first_seg := text
+		dot_i := strings.index_byte(text, '.')
+		if dot_i >= 0 {
+			first_seg = text[:dot_i]
+		}
+		if ld_is_bridged_top(ctx, first_seg) {
+			pybridge_used = true
+			if alias != 0 {
+				append(&site.binds, Ld_Bind{kind = .Pybridge, name = alias, native = dotted})
+			} else if dot_i >= 0 {
+				first_id := intern(first_seg)
+				append(&site.binds, Ld_Bind{kind = .Pybridge, name = first_id, native = dotted, alias = first_id})
+			} else {
+				append(&site.binds, Ld_Bind{kind = .Pybridge, name = dotted, native = dotted})
+			}
+			return
+		}
+	}
 	resolved_text := text
 	is_frozen_alias := false
 	if mapped, ok := ld_frozen_alias(ctx, text); ok {
@@ -3812,6 +3934,38 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 			append(&site.binds, Ld_Bind{kind = .Native, name = bound, attr = names[i], native = native, alias = names[i + 1]})
 		}
 		return
+	}
+	if nd.b == 0 && pybridge_enabled {
+		first_seg := text
+		if dot_i := strings.index_byte(text, '.'); dot_i >= 0 {
+			first_seg = text[:dot_i]
+		}
+		if ld_is_bridged_top(ctx, first_seg) {
+			pybridge_used = true
+			mod_id := intern(text)
+			if nd.d == 1 {
+				exports := pybridge_star_exports(text)
+				used := make(map[u32]bool, 32, context.temp_allocator)
+				all_needed := ld_collect_used_names(ld_modules[ctx.mi].root, &used)
+				added := 0
+				for exp in exports {
+					eid := intern(exp)
+					if all_needed || used[eid] {
+						append(&site.binds, Ld_Bind{kind = .Pybridge, name = eid, native = mod_id, attr = eid})
+						added += 1
+					}
+				}
+				if added == 0 {
+					append(&site.binds, Ld_Bind{kind = .Pybridge, name = 0, native = mod_id})
+				}
+				return
+			}
+			for i := 0; i + 1 < len(names); i += 2 {
+				bound := names[i + 1] if names[i + 1] != 0 else names[i]
+				append(&site.binds, Ld_Bind{kind = .Pybridge, name = bound, native = mod_id, attr = names[i]})
+			}
+			return
+		}
 	}
 	target := ld_resolve_path(ctx, stmt, site, text)
 	if target > 0 && text == "typing" {
@@ -4211,6 +4365,12 @@ ld_compute_site :: proc(mi: int, stmt: u32, site: ^Ld_Site) {
 		case .Native:
 			// Re-apply in statement order so `from _warnings import warn` overrides an earlier `from _py_warnings import warn`.
 			ld_compute_native(mi, site, b)
+		case .Pybridge:
+			if b.name != 0 {
+				mangled := ld_mangle(mi, b.name)
+				ld_modules[mi].rename[b.name] = mangled
+				ld_add_export(mi, b.name, .Global, mangled, false, site.top)
+			}
 		}
 	}
 }
@@ -5381,6 +5541,74 @@ ld_is_ancestor :: proc(anc: int, mi: int) -> bool {
 	return false
 }
 
+ld_pybridge_tmp_seq: int
+
+// Emit AST statements for all .Pybridge binds of `site` (both module-level and function-level).
+ld_emit_pybridge_binds :: proc(site: ^Ld_Site, pos: u32, out: ^[dynamic]u32, in_func: bool) {
+	imp_nm := intern("__canopy_pybridge_import")
+	from_nm := intern("__canopy_pybridge_from")
+	cached_mod: u32 = 0
+	cached_tmp: u32 = 0
+	for b in site.binds {
+		if b.kind != .Pybridge {
+			continue
+		}
+		target_nm: u32 = 0
+		if b.name != 0 {
+			target_nm = b.name if in_func else ld_mangle(site.mi, b.name)
+		}
+		if b.attr == 0 {
+			// `import pkg`, `import pkg as alias`, `import pkg.sub`, `import pkg.sub as alias`, or empty `from pkg import *`
+			imp_call := node_add(Node{
+				kind = .Call,
+				pos  = pos,
+				a    = node_add(Node{kind = .Name, pos = pos, a = imp_nm}),
+				b    = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = b.native})}),
+			})
+			if b.alias != 0 && target_nm != 0 {
+				// `import pkg.sub`: load pkg.sub first, then bind top-level `pkg`.
+				append(out, node_add(Node{kind = .Expr_Stmt, pos = pos, a = imp_call}))
+				top_call := node_add(Node{
+					kind = .Call,
+					pos  = pos,
+					a    = node_add(Node{kind = .Name, pos = pos, a = imp_nm}),
+					b    = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = b.alias})}),
+				})
+				append(out, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = target_nm}), b = top_call}))
+			} else if target_nm != 0 {
+				append(out, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = target_nm}), b = imp_call}))
+			} else {
+				append(out, node_add(Node{kind = .Expr_Stmt, pos = pos, a = imp_call}))
+			}
+		} else {
+			// `from pkg[.sub] import attr [as bound]`
+			if cached_mod != b.native {
+				ld_pybridge_tmp_seq += 1
+				cached_mod = b.native
+				cached_tmp = intern(fmt.tprintf("__canopy_pb_%d", ld_pybridge_tmp_seq))
+				imp_call := node_add(Node{
+					kind = .Call,
+					pos  = pos,
+					a    = node_add(Node{kind = .Name, pos = pos, a = imp_nm}),
+					b    = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = b.native})}),
+				})
+				append(out, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = cached_tmp}), b = imp_call}))
+			}
+			from_call := node_add(Node{
+				kind = .Call,
+				pos  = pos,
+				a    = node_add(Node{kind = .Name, pos = pos, a = from_nm}),
+				b    = list_add([]u32{
+					node_add(Node{kind = .Name, pos = pos, a = cached_tmp}),
+					node_add(Node{kind = .Str_Lit, pos = pos, a = b.native}),
+					node_add(Node{kind = .Str_Lit, pos = pos, a = b.attr}),
+				}),
+			})
+			append(out, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = target_nm}), b = from_call}))
+		}
+	}
+}
+
 // An import statement at module level (flat depth `depth`): run the modules it loads (in place, or through their init function: ld_visit_module), then bind
 // what it names. A module that is already being expanded is partly run: the import binds what the module has bound so far (CPython's partial module).
 rw_site :: proc(n: u32, out: ^[dynamic]u32, depth: int) {
@@ -5437,6 +5665,7 @@ rw_site :: proc(n: u32, out: ^[dynamic]u32, depth: int) {
 			ld_emit_native(site, n, b, out, in_place)
 		}
 	}
+	ld_emit_pybridge_binds(site, pos, out, false)
 	if site.err_class != "" && !site.lazy_deferred {
 		append(out, ld_raise_node(pos, site.err_class, site.err_text))
 	}
@@ -5496,9 +5725,10 @@ rw_func_site :: proc(n: u32, out: ^[dynamic]u32) {
 			}
 		case .Native:
 			ld_emit_native(site, n, b, out, false)
-		case .Alias, .Star:
+		case .Alias, .Star, .Pybridge:
 		}
 	}
+	ld_emit_pybridge_binds(site, pos, out, true)
 	if site.err_class != "" {
 		for name in site.unbound {
 			// the names the import would bind are declared (None) so that the rest of the function compiles; the raise below ends the path
@@ -5563,6 +5793,10 @@ rw_f_bind :: proc(stmt: u32) {
 			}
 		case .Star:
 			fatal(nodes[stmt].pos, "import * only allowed at module level")
+		case .Pybridge:
+			if b.name != 0 {
+				rw_push_shadow(b.name)
+			}
 		}
 	}
 }
@@ -6111,6 +6345,10 @@ ld_collect_sync_items :: proc(mi: int, stmt: u32, items: ^[dynamic]Ld_Sync_Item)
 					if ren, ok := ld_modules[mi].rename[b.name]; ok {
 						append(items, Ld_Sync_Item{attr = b.name, mangled = ren, mod_idx = -1})
 					}
+				case .Pybridge:
+					if ren, ok := ld_modules[mi].rename[b.name]; ok {
+						append(items, Ld_Sync_Item{attr = b.name, mangled = ren, mod_idx = -1})
+					}
 				case .Star:
 				}
 			}
@@ -6324,6 +6562,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_site_paths)
 	ld_site_probed = false
 	clear(&ld_ext_cache)
+	clear(&ld_pkg_ext_cache)
 	clear(&ld_dir_cache)
 	ld_guarded_depth = 0
 	ld_guarded_abort = false

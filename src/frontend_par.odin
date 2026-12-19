@@ -714,6 +714,9 @@ wave_resolve_dotted :: proc(
 				return
 			}
 			f = ld_find_top(seg)
+			if pybridge_enabled && (f.kind == .Extension || (f.kind == .Package && f.third_party && ld_pkg_has_ext(f.dir))) {
+				return
+			}
 		} else {
 			if !has_parent || !parent_info.is_package {
 				return

@@ -245,6 +245,21 @@ emit_c :: proc() -> string {
 		em_ln(fmt.tprintf("for (size_t i = 0; i < %d; i++) canopy_nm[i] = rt_name_intern(canopy_nm_strs[i]);", len(em_cached_order)))
 	}
 	em_ln("rt_init_args(argc, argv);")
+	if pybridge_enabled {
+		pyb_paths := pybridge_runtime_paths()
+		if len(pyb_paths) > 0 {
+			em_ln(fmt.tprintf("static const char *const canopy_pyb_paths[%d] = {{", len(pyb_paths)))
+			em_ind += 1
+			for p in pyb_paths {
+				em_ln(emf_c_lit(p), ",")
+			}
+			em_ind -= 1
+			em_ln("};")
+			em_ln(fmt.tprintf("rt_pybridge_configure(%s, %s, canopy_pyb_paths, %d);", emf_c_lit(pybridge_cfg.python_exe), emf_c_lit(pybridge_cfg.base_prefix), len(pyb_paths)))
+		} else {
+			em_ln(fmt.tprintf("rt_pybridge_configure(%s, %s, NULL, 0);", emf_c_lit(pybridge_cfg.python_exe), emf_c_lit(pybridge_cfg.base_prefix)))
+		}
+	}
 	for name in em_init_calls {
 		em_ln(name, "();")
 	}
@@ -3268,6 +3283,18 @@ em_compare_expr :: proc(op: Op, a: string, at: Type_Id, b: string, bt: Type_Id, 
 	return fmt.tprintf("(%s %s %s)", x, em_op_text(op), y)
 }
 
+em_richcmp_code :: proc(op: Op) -> int {
+	#partial switch op {
+	case .Eq: return 0
+	case .Ne: return 1
+	case .Lt: return 2
+	case .Le: return 3
+	case .Gt: return 4
+	case .Ge: return 5
+	}
+	return -1
+}
+
 // A comparison chain `a < b < c`: every operand is evaluated once, later operands only if needed.
 em_compare :: proc(i: u32, inline_ok: bool) -> string {
 	n := nodes[i]
@@ -3279,6 +3306,48 @@ em_compare :: proc(i: u32, inline_ok: bool) -> string {
 	y := em_lower(pairs[1])
 	yt := nodes[pairs[1]].type
 	yr := ir_range_of(pairs[1])
+	if n.type == TY_VALUE {
+		op0 := Op(pairs[0])
+		code0 := em_richcmp_code(op0)
+		e0: string
+		if code0 >= 0 && (em_is_dyn(xt) || em_is_dyn(yt)) {
+			e0 = fmt.tprintf("rt_val_richcmp(%d, %s, %s)", code0, em_box(x, xt), em_box(y, yt))
+		} else {
+			e0 = fmt.tprintf("rt_val_bool(%s)", em_compare_expr(op0, x, xt, y, yt, xr, yr))
+		}
+		if count == 1 {
+			r0 := em_temp(TY_VALUE, e0)
+			if inline_ok {
+				return fmt.tprintf("rt_val_truthy(%s)", r0)
+			}
+			return r0
+		}
+		res := em_temp(TY_VALUE, e0)
+		em_ln("do {")
+		em_ind += 1
+		for k in 1 ..< count {
+			em_ln("if (!rt_val_truthy(", res, ")) break;")
+			x, xt, xr = y, yt, yr
+			y = em_lower(pairs[2 * k + 1])
+			yt = nodes[pairs[2 * k + 1]].type
+			yr = ir_range_of(pairs[2 * k + 1])
+			opk := Op(pairs[2 * k])
+			codek := em_richcmp_code(opk)
+			next: string
+			if codek >= 0 && (em_is_dyn(xt) || em_is_dyn(yt)) {
+				next = fmt.tprintf("rt_val_richcmp(%d, %s, %s)", codek, em_box(x, xt), em_box(y, yt))
+			} else {
+				next = fmt.tprintf("rt_val_bool(%s)", em_compare_expr(opk, x, xt, y, yt, xr, yr))
+			}
+			em_ln(res, " = ", next, ";")
+		}
+		em_ind -= 1
+		em_ln("} while (0);")
+		if inline_ok {
+			return fmt.tprintf("rt_val_truthy(%s)", res)
+		}
+		return res
+	}
 	e := em_compare_expr(Op(pairs[0]), x, xt, y, yt, xr, yr)
 	if count == 1 {
 		if inline_ok {
@@ -3657,6 +3726,17 @@ em_call :: proc(n: Node) -> string {
 			return em_temp(TY_BOOL if wname == "__canopy_with_exit" else TY_VALUE, fmt.tprintf("%s(%s, %s)", wfn, w0, w1))
 		}
 		return em_temp(TY_VALUE, fmt.tprintf("%s(%s)", wfn, w0))
+	case .Pybridge_Fn:
+		pargs := list_get(n.b)
+		pname := intern_get(nodes[n.a].a)
+		if pname == "__canopy_pybridge_import" {
+			a0 := em_lower(pargs[0])
+			return em_temp(TY_VALUE, fmt.tprintf("rt_pybridge_import(%s)", a0))
+		}
+		a0 := em_box(em_lower(pargs[0]), nodes[pargs[0]].type)
+		a1 := em_lower(pargs[1])
+		a2 := em_lower(pargs[2])
+		return em_temp(TY_VALUE, fmt.tprintf("rt_pybridge_from(%s, %s, %s)", a0, a1, a2))
 	case .Next, .Iter:
 		nargs := list_get(n.b)
 		a0: string
