@@ -2787,8 +2787,8 @@ ld_load :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 // unguarded C module or C extension (.so/.pyd) — roll back the speculative modules and return -1 so the
 // caller raises ModuleNotFoundError and takes its `except` branch.
 ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_c: bool) -> (idx: int, missing_ext: int) {
-	if idx, known := ld_by_name[name_id]; known {
-		return idx, -1
+	if existing, known := ld_by_name[name_id]; known {
+		return existing, -1
 	}
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
