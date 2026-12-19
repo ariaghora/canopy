@@ -356,14 +356,19 @@ void rt_bytes_setitem(rt_val x, rt_val i, rt_val v)
     if (rt_val_is_memview(x) && rt_val_bytes_ptr(x)->ro) rt_fail("TypeError", "cannot modify read-only memory");
     if (!BY_ISINT(i)) by_index_fail(x, i);
     int64_t k = rt_val_i48(i);
-    if (!index_ok(&k, rt_val_bytes_ptr(x)->len)) rt_fail("IndexError", rt_val_is_bytearray(x) ? "bytearray index out of range" : "index out of bounds on dimension 1");
+    rt_bytes *b = rt_val_bytes_ptr(x);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(b);
+    if (!index_ok(&k, b->len)) rt_fail("IndexError", rt_val_is_bytearray(x) ? "bytearray index out of range" : "index out of bounds on dimension 1");
     if (rt_val_is_memview(x)) {
         if (!BY_ISINT(v) && !rt_val_is_big(v)) rt_fail("TypeError", "memoryview: invalid type for format 'B'");
         if (rt_val_is_big(v) || rt_val_i48(v) < 0 || rt_val_i48(v) > 255) rt_fail("ValueError", "memoryview: invalid value for format 'B'");
-        rt_val_bytes_ptr(x)->p[k * rt_val_bytes_ptr(x)->stride] = (unsigned char)rt_val_i48(v);
+        b->p[k * b->stride] = (unsigned char)rt_val_i48(v);
+        if (mt) rt_obj_unlock(b);
         return;
     }
-    rt_val_bytes_ptr(x)->p[k] = by_byte(v);
+    b->p[k] = by_byte(v);
+    if (mt) rt_obj_unlock(b);
 }
 
 void rt_bytes_delitem(rt_val x, rt_val i)
@@ -372,10 +377,13 @@ void rt_bytes_delitem(rt_val x, rt_val i)
     if (!BY_ISINT(i)) by_index_fail(x, i);
     rt_bytes *b = rt_val_bytes_ptr(x);
     int64_t k = rt_val_i48(i);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(b);
     if (!index_ok(&k, b->len)) rt_fail("IndexError", "bytearray index out of range");
     memmove(b->p + k, b->p + k + 1, (size_t)(b->len - k - 1));
     b->len--;
     b->p[b->len] = 0;
+    if (mt) rt_obj_unlock(b);
 }
 /* x[a:b:c] = v and del x[a:b:c] on a bytearray or a memoryview (CPython's bytearray_ass_subscript and memory_ass_sub). v is copied first, so that
  * `b[1:3] = b` is safe. A bytearray grows or shrinks for a step of 1; an extended slice needs the same size (or an empty v, which deletes). */
@@ -412,9 +420,12 @@ void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool de
             for (int64_t k = 0; k < ns; k++) src[k] = by_byte(rt_list_item(l, k));
         }
     }
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(s);
     if (rt_val_is_memview(x)) {
         if (ns != cnt) rt_fail("ValueError", "memoryview assignment: lvalue and rvalue have different structures");
         for (int64_t k = 0; k < cnt; k++) s->p[(start + k * step) * s->stride] = src[k];
+        if (mt) rt_obj_unlock(s);
         return;
     }
     if (step == 1) {
@@ -425,10 +436,11 @@ void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool de
         s->len += growth;
         s->p[s->len] = 0;
         if (ns) memcpy(s->p + start, src, (size_t)ns);
+        if (mt) rt_obj_unlock(s);
         return;
     }
     if (del || ns == 0) {
-        if (cnt <= 0) return;
+        if (cnt <= 0) { if (mt) rt_obj_unlock(s); return; }
         if (step < 0) { start += step * (cnt - 1); step = -step; }
         int64_t w = start, r = start;
         for (int64_t k = 0; k < cnt; k++) {
@@ -440,10 +452,12 @@ void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool de
         memmove(s->p + w, s->p + r, (size_t)(s->len - r));
         s->len = w + (s->len - r);
         s->p[s->len] = 0;
+        if (mt) rt_obj_unlock(s);
         return;
     }
     if (ns != cnt) rt_fail_fmt("ValueError", "attempt to assign bytes of size %lld to extended slice of size %lld", (long long)ns, (long long)cnt);
     for (int64_t k = 0; k < cnt; k++) s->p[start + k * step] = src[k];
+    if (mt) rt_obj_unlock(s);
 }
 
 rt_val rt_bytes_slice(rt_val x, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c)

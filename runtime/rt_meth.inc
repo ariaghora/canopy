@@ -1076,9 +1076,8 @@ static void seq_range(int64_t len, rt_val *args, int64_t nargs, int64_t *st, int
 }
 
 /* sort: CPython's count_run + binary insertion for runs shorter than minrun; only `<` is used */
-rt_val *sort_keys;                                           /* while an index array is sorted by list.sort(key=): the keys it indexes */
-rt_val *sort_keys_next;                                      /* handed to the next sort_values call */
-static bool sort_keys_rooted;
+_Thread_local rt_val *sort_keys;                             /* while an index array is sorted by list.sort(key=): the keys it indexes */
+_Thread_local rt_val *sort_keys_next;                        /* handed to the next sort_values call */
 static bool sort_lt(rt_val a, rt_val b) { return sort_keys ? rt_val_lt(sort_keys[rt_val_i48(a)], sort_keys[rt_val_i48(b)]) : rt_val_lt(a, b); }
 
 static void sort_binary(rt_val *a, int64_t n, int64_t sorted_upto)
@@ -1167,11 +1166,6 @@ static void sort_values_run(rt_val *a, int64_t n)
  * starts while another one compares (a user __lt__ that sorts) does not see the outer keys */
 static void sort_values(rt_val *a, int64_t n)
 {
-    if (!sort_keys_rooted) {
-        sort_keys_rooted = true;
-        rt_gc_add_root(&sort_keys, sizeof sort_keys);
-        rt_gc_add_root(&sort_keys_next, sizeof sort_keys_next);
-    }
     rt_val *saved = sort_keys;
     sort_keys = sort_keys_next;
     sort_keys_next = NULL;
@@ -1244,18 +1238,25 @@ static void sort_i64_run(rt_int *a, int64_t n)
 static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val *args, int64_t nargs, bool *found)
 {
     *found = true;
+    bool mt = rt_mt_is_active();
     switch (bid) {
     case RT_BM_append: need_args("list", name, nargs, 1, 1); rt_list_append(l, args[0]); return none_val();
-    case RT_BM_clear: need_args("list", name, nargs, 0, 0); l->len = 0; return none_val();
+    case RT_BM_clear:
+        need_args("list", name, nargs, 0, 0);
+        if (mt) rt_obj_lock(l);
+        l->len = 0;
+        if (mt) rt_obj_unlock(l);
+        return none_val();
     case RT_BM_copy: need_args("list", name, nargs, 0, 0); return rt_val_list(rt_list_copy(l));
     case RT_BM_count: {
         need_args("list", name, nargs, 1, 1);
         int64_t c = 0;
-        if (l->kind == RT_LIST_INT && (rt_val_is_int(args[0]) || rt_val_is_bool(args[0]))) {
+        rt_list *src = mt ? rt_list_copy(l) : l;
+        if (src->kind == RT_LIST_INT && (rt_val_is_int(args[0]) || rt_val_is_bool(args[0]))) {
             rt_int t = rt_val_i48(args[0]);
-            for (int64_t i = 0; i < l->len; i++) if (l->u.i[i] == t) c++;
+            for (int64_t i = 0; i < src->len; i++) if (src->u.i[i] == t) c++;
         } else {
-            for (int64_t i = 0; i < l->len; i++) if (rt_val_eq(rt_list_item(l, i), args[0])) c++;
+            for (int64_t i = 0; i < src->len; i++) if (rt_val_eq(rt_list_item(src, i), args[0])) c++;
         }
         return rt_val_int(c);
     }
@@ -1263,18 +1264,20 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
     case RT_BM_index: {
         need_args("list", name, nargs, 1, 3);
         int64_t st, en;
-        seq_range(l->len, args, nargs, &st, &en);
-        if (l->kind == RT_LIST_INT && (rt_val_is_int(args[0]) || rt_val_is_bool(args[0]))) {
+        rt_list *src = mt ? rt_list_copy(l) : l;
+        seq_range(src->len, args, nargs, &st, &en);
+        if (src->kind == RT_LIST_INT && (rt_val_is_int(args[0]) || rt_val_is_bool(args[0]))) {
             rt_int t = rt_val_i48(args[0]);
-            for (int64_t i = st; i < en && i < l->len; i++) if (l->u.i[i] == t) return rt_val_int(i);
+            for (int64_t i = st; i < en && i < src->len; i++) if (src->u.i[i] == t) return rt_val_int(i);
         } else {
-            for (int64_t i = st; i < en && i < l->len; i++) if (rt_val_eq(rt_list_item(l, i), args[0])) return rt_val_int(i);
+            for (int64_t i = st; i < en && i < src->len; i++) if (rt_val_eq(rt_list_item(src, i), args[0])) return rt_val_int(i);
         }
         rt_fail("ValueError", "list.index(x): x not in list");
     }
     case RT_BM_insert: {
         need_args("list", name, nargs, 2, 2);
         int64_t i = arg_index(args[0]);
+        if (mt) rt_obj_lock(l);
         if (i < 0) { i += l->len; if (i < 0) i = 0; }
         if (i > l->len) i = l->len;
         rt_list_append(l, args[1]);
@@ -1287,11 +1290,13 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
             l->u.v[i] = args[1];
             rt_gc_wb_range(l->u.v + i, (size_t)(l->len - i) * sizeof(rt_val));
         }
+        if (mt) rt_obj_unlock(l);
         return none_val();
     }
     case RT_BM_pop: {
         need_args("list", name, nargs, 0, 1);
         int64_t i = nargs > 0 ? arg_index(args[0]) : -1;
+        if (mt) rt_obj_lock(l);
         if (l->len == 0) rt_fail("IndexError", "pop from empty list");
         if (i < 0) i += l->len;
         if (i < 0 || i >= l->len) rt_fail("IndexError", "pop index out of range");
@@ -1308,16 +1313,19 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
             }
         }
         l->len--;
+        if (mt) rt_obj_unlock(l);
         return v;
     }
     case RT_BM_remove: {
         need_args("list", name, nargs, 1, 1);
+        if (mt) rt_obj_lock(l);
         if (l->kind == RT_LIST_INT && (rt_val_is_int(args[0]) || rt_val_is_bool(args[0]))) {
             rt_int t = rt_val_i48(args[0]);
             for (int64_t i = 0; i < l->len; i++) {
                 if (l->u.i[i] != t) continue;
                 if (i + 1 < l->len) memmove(l->u.i + i, l->u.i + i + 1, (size_t)(l->len - i - 1) * sizeof(rt_int));
                 l->len--;
+                if (mt) rt_obj_unlock(l);
                 return none_val();
             }
             rt_fail("ValueError", "list.remove(x): x not in list");
@@ -1333,11 +1341,17 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
                 }
             }
             l->len--;
+            if (mt) rt_obj_unlock(l);
             return none_val();
         }
         rt_fail("ValueError", "list.remove(x): x not in list");
     }
-    case RT_BM_reverse: need_args("list", name, nargs, 0, 0); list_reverse_items(l); return none_val();
+    case RT_BM_reverse:
+        need_args("list", name, nargs, 0, 0);
+        if (mt) rt_obj_lock(l);
+        list_reverse_items(l);
+        if (mt) rt_obj_unlock(l);
+        return none_val();
     case RT_BM_sort:
         if (nargs != 0) rt_fail("TypeError", "sort() takes no positional arguments");
         rt_list_sort_kw(l, rt_val_none(), rt_val_bool(false));
@@ -1354,10 +1368,13 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
 void rt_list_sort_kw(rt_list *l, rt_val key, rt_val reverse)
 {
     bool rev = rt_val_truthy(reverse);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(l);
     int64_t n = l->len, cap = l->cap;
     if (l->kind == RT_LIST_INT) {
         rt_int *items = l->u.i;
         l->u.i = NULL; l->len = 0; l->cap = 0; l->kind = RT_LIST_EMPTY;
+        if (mt) rt_obj_unlock(l);
         if (rt_val_is_none(key)) {
             sort_i64_run(items, n);
             if (rev) sort_i64_reverse(items, n);
@@ -1379,14 +1396,17 @@ void rt_list_sort_kw(rt_list *l, rt_val key, rt_val reverse)
             }
             if (rev) sort_i64_reverse(items, n);
         }
+        if (mt) rt_obj_lock(l);
         if (l->kind != RT_LIST_EMPTY || l->u.v != NULL || l->len != 0 || l->cap != 0) rt_fail("ValueError", "list modified during sort");
         l->u.i = items; l->len = n; l->cap = cap; l->kind = RT_LIST_INT;
         rt_gc_wb(l);
+        if (mt) rt_obj_unlock(l);
         return;
     }
-    if (l->kind == RT_LIST_EMPTY) return;
+    if (l->kind == RT_LIST_EMPTY) { if (mt) rt_obj_unlock(l); return; }
     rt_val *items = l->u.v;
     l->u.v = NULL; l->len = 0; l->cap = 0; l->kind = RT_LIST_EMPTY;
+    if (mt) rt_obj_unlock(l);
     rt_val *keys = NULL;
     if (!rt_val_is_none(key) && n > 0) {
         keys = rt_alloc((size_t)n * sizeof(rt_val));
@@ -1407,10 +1427,12 @@ void rt_list_sort_kw(rt_list *l, rt_val key, rt_val reverse)
         memcpy(items, out, (size_t)n * sizeof(rt_val));
     }
     if (rev) sort_reverse_run(items, n);
+    if (mt) rt_obj_lock(l);
     if (l->kind != RT_LIST_EMPTY || l->u.v != NULL || l->len != 0 || l->cap != 0) rt_fail("ValueError", "list modified during sort");
     l->u.v = items; l->len = n; l->cap = cap; l->kind = RT_LIST_VAL;
     rt_gc_wb(l);
     if (n > 0) rt_gc_wb_range(items, (size_t)n * sizeof(rt_val));
+    if (mt) rt_obj_unlock(l);
 }
 
 rt_val rt_val_sort_kw(rt_val recv, rt_val key, rt_val reverse)
@@ -1607,6 +1629,7 @@ static rt_val dict_method_bm(rt_dict *d, uint16_t bid, const char *name, rt_val 
 {
     *found = true;
     if (d->proxy && (bid == RT_BM_pop || bid == RT_BM_popitem || bid == RT_BM_setdefault || bid == RT_BM_update || bid == RT_BM_clear)) { *found = false; return none_val(); }   /* a mappingproxy has none of these */
+    bool mt = rt_mt_is_active();
     switch (bid) {
     case RT_BM_get: {
         need_args("dict", name, nargs, 1, 2);
@@ -1616,31 +1639,38 @@ static rt_val dict_method_bm(rt_dict *d, uint16_t bid, const char *name, rt_val 
     }
     case RT_BM_pop: {
         need_args("dict", name, nargs, 1, 2);
+        if (mt) rt_obj_lock(d);
         if (d->len == 0) {
+            if (mt) rt_obj_unlock(d);
             if (nargs > 1) return args[1];
             rt_fail_key(args[0]);
         }
         rt_val v;
-        if (rt_dict_lookup(d, args[0], &v)) { rt_dict_delete(d, args[0]); return v; }
+        if (rt_dict_lookup(d, args[0], &v)) { rt_dict_delete(d, args[0]); if (mt) rt_obj_unlock(d); return v; }
+        if (mt) rt_obj_unlock(d);
         if (nargs > 1) return args[1];
         rt_fail_key(args[0]);
     }
     case RT_BM_popitem: {
         need_args("dict", name, nargs, 0, 0);
+        if (mt) rt_obj_lock(d);
         if (d->len == 0) rt_fail_key(rt_val_str(RT_STR("popitem(): dictionary is empty")));
         int64_t i = d->nent - 1;
         while (rt_val_is_dummy(d->ent[i].key)) i--;
         rt_val k = d->ent[i].key, v = d->ent[i].value;
         rt_dict_delete(d, k);
         d->nent = i;                                                  /* the entry and the dead ones behind it are free again, as in CPython */
+        if (mt) rt_obj_unlock(d);
         return pair(k, v);
     }
     case RT_BM_setdefault: {
         need_args("dict", name, nargs, 1, 2);
+        if (mt) rt_obj_lock(d);
         rt_val v;
-        if (rt_dict_lookup(d, args[0], &v)) return v;
+        if (rt_dict_lookup(d, args[0], &v)) { if (mt) rt_obj_unlock(d); return v; }
         v = nargs > 1 ? args[1] : none_val();
         rt_dict_set(d, args[0], v);
+        if (mt) rt_obj_unlock(d);
         return v;
     }
     case RT_BM_update:
@@ -1649,6 +1679,7 @@ static rt_val dict_method_bm(rt_dict *d, uint16_t bid, const char *name, rt_val 
         return none_val();
     case RT_BM_clear:
         need_args("dict", name, nargs, 0, 0);
+        if (mt) rt_obj_lock(d);
         d->ent = NULL;
         d->idx = NULL;
         d->cap = 0;
@@ -1656,9 +1687,24 @@ static rt_val dict_method_bm(rt_dict *d, uint16_t bid, const char *name, rt_val 
         d->nent = 0;
         d->len = 0;
         d->keykind = 0;
+        if (mt) rt_obj_unlock(d);
         return none_val();
     case RT_BM_copy: {
         need_args("dict", name, nargs, 0, 0);
+        if (mt) {
+            rt_obj_lock(d);
+            int64_t n = d->nent;
+            rt_val *ks = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+            rt_val *vs = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+            int64_t m = 0;
+            for (int64_t i = 0; i < n; i++) {
+                if (!rt_val_is_dummy(d->ent[i].key)) { ks[m] = d->ent[i].key; vs[m] = d->ent[i].value; m++; }
+            }
+            rt_obj_unlock(d);
+            rt_dict *c = rt_dict_new_cap(m);
+            for (int64_t i = 0; i < m; i++) rt_dict_set(c, ks[i], vs[i]);
+            return rt_val_dict(c);
+        }
         rt_dict *c = rt_dict_new_cap(d->len);
         for (int64_t i = 0; i < d->nent; i++) if (!rt_val_is_dummy(d->ent[i].key)) rt_dict_set(c, d->ent[i].key, d->ent[i].value);
         return rt_val_dict(c);

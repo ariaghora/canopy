@@ -147,6 +147,8 @@ static void set_table_resize(rt_set *so, int64_t minused)
 
 static void set_add_entry(rt_set *so, rt_val key, int64_t hash)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(so);
     uint64_t mask = (uint64_t)so->mask, i = (uint64_t)hash & mask, perturb = (uint64_t)hash;
     rt_set_entry *freeslot = NULL, *entry;
     for (;;) {
@@ -155,7 +157,7 @@ static void set_add_entry(rt_set *so, rt_val key, int64_t hash)
         do {
             if (rt_val_is_set_null(entry->key)) goto found_unused_or_dummy;
             if (entry->hash == hash) {
-                if (rt_key_eq(entry->key, key)) return;    /* already there */
+                if (rt_key_eq(entry->key, key)) { if (mt) rt_obj_unlock(so); return; }    /* already there */
             } else if (rt_val_is_dummy(entry->key)) {
                 freeslot = entry;      /* python3 3.15 reuses the LAST dummy it passed (a simulation of both rules, 3000 random sequences: only this one agrees) */
             }
@@ -170,6 +172,7 @@ found_unused_or_dummy:
         freeslot->key = key;
         freeslot->hash = hash;
         rt_gc_wb_val(freeslot, key);
+        if (mt) rt_obj_unlock(so);
         return;
     }
     so->fill++;
@@ -177,8 +180,9 @@ found_unused_or_dummy:
     entry->key = key;
     entry->hash = hash;
     rt_gc_wb_val(entry, key);
-    if ((uint64_t)so->fill * 5 < mask * 3) return;
+    if ((uint64_t)so->fill * 5 < mask * 3) { if (mt) rt_obj_unlock(so); return; }
     set_table_resize(so, so->used > 50000 ? so->used * 2 : so->used * 4);
+    if (mt) rt_obj_unlock(so);
 }
 
 static rt_set_entry *set_lookkey(const rt_set *so, rt_val key, int64_t hash)   /* the matching entry, or the unused slot that ends the search */
@@ -204,11 +208,14 @@ static bool set_contains_entry(const rt_set *so, rt_val key, int64_t hash)
 
 static bool set_discard_entry(rt_set *so, rt_val key, int64_t hash)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(so);
     rt_set_entry *entry = set_lookkey(so, key, hash);
-    if (rt_val_is_set_null(entry->key)) return false;
+    if (rt_val_is_set_null(entry->key)) { if (mt) rt_obj_unlock(so); return false; }
     entry->key = rt_val_dummy();
     entry->hash = -1;
     so->used--;
+    if (mt) rt_obj_unlock(so);
     return true;
 }
 
@@ -236,7 +243,12 @@ void rt_set_add(rt_set *so, rt_val key) { set_add_entry(so, key, set_key_hash(ke
 rt_bool rt_set_has(rt_set *so, rt_val key)
 {
     key = set_lookup_key(key);
-    return set_contains_entry(so, key, set_key_hash(key));
+    int64_t h = set_key_hash(key);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(so);
+    rt_bool r = set_contains_entry(so, key, h);
+    if (mt) rt_obj_unlock(so);
+    return r;
 }
 
 /* ---------- bulk operations ---------- */
@@ -302,7 +314,10 @@ static rt_set *set_make(int frozen, rt_val iterable)
 static rt_set *set_copy(const rt_set *so)
 {
     rt_set *r = set_new(so->frozen);
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(so);
     set_merge(r, so);
+    if (mt) rt_obj_unlock(so);
     return r;
 }
 
@@ -315,6 +330,8 @@ static rt_set *set_frozen_copy(rt_set *so)
 
 static void set_swap_bodies(rt_set *a, rt_set *b)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(a);
     int64_t t;
     rt_set_entry *u;
     t = a->fill; a->fill = b->fill; b->fill = t;
@@ -325,9 +342,16 @@ static void set_swap_bodies(rt_set *a, rt_set *b)
     rt_gc_wb(b);
     a->hash = -1;
     b->hash = -1;
+    if (mt) rt_obj_unlock(a);
 }
 
-static void set_clear_internal(rt_set *so) { set_empty_to_minsize(so); }
+static void set_clear_internal(rt_set *so)
+{
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(so);
+    set_empty_to_minsize(so);
+    if (mt) rt_obj_unlock(so);
+}
 
 static rt_set *set_intersection(rt_set *so, rt_val other)
 {
@@ -661,6 +685,8 @@ rt_val rt_set_call_method(rt_val recv, const char *name, rt_val *args, int64_t n
     case 'p':
         if (!so->frozen && M("pop")) {
             set_argc(so, name, nargs, 0);
+            bool mt = rt_mt_is_active();
+            if (mt) rt_obj_lock(so);
             if (so->used == 0) rt_fail_key(rt_val_str(RT_STR("pop from an empty set")));
             rt_set_entry *entry = so->table + (so->finger & so->mask);
             rt_set_entry *limit = so->table + so->mask;
@@ -673,6 +699,7 @@ rt_val rt_set_call_method(rt_val recv, const char *name, rt_val *args, int64_t n
             entry->hash = -1;
             so->used--;
             so->finger = entry - so->table + 1;
+            if (mt) rt_obj_unlock(so);
             return key;
         }
         break;

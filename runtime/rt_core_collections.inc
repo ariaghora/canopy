@@ -38,32 +38,45 @@ static void dq_grow(rt_deque_obj *d, int64_t need)
 
 static void dq_push_right(rt_deque_obj *d, rt_val v)
 {
-    if (d->maxlen == 0) return;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
+    if (d->maxlen == 0) { if (mt) rt_obj_unlock(d); return; }
     if (d->maxlen > 0 && d->len == d->maxlen) {
         int64_t tail = (d->head + d->len) % d->cap;
         d->buf[d->head] = rt_val_none();
         d->buf[tail] = v;
+        rt_gc_wb_val(&d->buf[tail], v);
         d->head = (d->head + 1) % d->cap;
+        if (mt) rt_obj_unlock(d);
         return;
     }
     dq_grow(d, d->len + 1);
-    d->buf[(d->head + d->len) % d->cap] = v;
+    int64_t idx = (d->head + d->len) % d->cap;
+    d->buf[idx] = v;
+    rt_gc_wb_val(&d->buf[idx], v);
     d->len++;
+    if (mt) rt_obj_unlock(d);
 }
 
 static void dq_push_left(rt_deque_obj *d, rt_val v)
 {
-    if (d->maxlen == 0) return;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
+    if (d->maxlen == 0) { if (mt) rt_obj_unlock(d); return; }
     if (d->maxlen > 0 && d->len == d->maxlen) {
         d->buf[(d->head + d->len - 1) % d->cap] = rt_val_none();
         d->head = (d->head - 1 + d->cap) % d->cap;
         d->buf[d->head] = v;
+        rt_gc_wb_val(&d->buf[d->head], v);
+        if (mt) rt_obj_unlock(d);
         return;
     }
     dq_grow(d, d->len + 1);
     d->head = (d->head - 1 + d->cap) % d->cap;
     d->buf[d->head] = v;
+    rt_gc_wb_val(&d->buf[d->head], v);
     d->len++;
+    if (mt) rt_obj_unlock(d);
 }
 
 static rt_val dq_at(const rt_deque_obj *d, int64_t i) { return d->buf[(d->head + i) % d->cap]; }
@@ -109,11 +122,14 @@ static rt_val dq_pop(rt_val *a, int64_t n)
 {
     rt_deque_obj *d = dq_self(a, n, "pop");
     if (n != 1) rt_fail_fmt("TypeError", "pop() takes no arguments (%lld given)", (long long)(n - 1));
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     if (d->len == 0) rt_fail("IndexError", "pop from an empty deque");
     d->len--;
     int64_t idx = (d->head + d->len) % d->cap;
     rt_val v = d->buf[idx];
     d->buf[idx] = rt_val_none();
+    if (mt) rt_obj_unlock(d);
     return v;
 }
 
@@ -121,11 +137,14 @@ static rt_val dq_popleft(rt_val *a, int64_t n)
 {
     rt_deque_obj *d = dq_self(a, n, "popleft");
     if (n != 1) rt_fail_fmt("TypeError", "popleft() takes no arguments (%lld given)", (long long)(n - 1));
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     if (d->len == 0) rt_fail("IndexError", "pop from an empty deque");
     rt_val v = d->buf[d->head];
     d->buf[d->head] = rt_val_none();
     d->head = (d->head + 1) % d->cap;
     d->len--;
+    if (mt) rt_obj_unlock(d);
     return v;
 }
 
@@ -168,7 +187,9 @@ static rt_val dq_rotate(rt_val *a, int64_t n)
     rt_deque_obj *d = dq_self(a, n, "rotate");
     if (n > 2) rt_fail_fmt("TypeError", "rotate expected at most 1 argument, got %lld", (long long)(n - 1));
     int64_t steps = n == 2 ? tm_int_arg(a[1]) : 1;
-    if (d->len <= 1) return rt_val_none();
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
+    if (d->len <= 1) { if (mt) rt_obj_unlock(d); return rt_val_none(); }
     steps %= d->len;
     if (steps < 0) steps += d->len;
     if (steps <= d->len / 2) {
@@ -188,6 +209,7 @@ static rt_val dq_rotate(rt_val *a, int64_t n)
             d->head = (d->head + 1) % d->cap;
         }
     }
+    if (mt) rt_obj_unlock(d);
     return rt_val_none();
 }
 
@@ -195,8 +217,11 @@ static rt_val dq_clear(rt_val *a, int64_t n)
 {
     rt_deque_obj *d = dq_self(a, n, "clear");
     if (n != 1) rt_fail_fmt("TypeError", "clear() takes no arguments (%lld given)", (long long)(n - 1));
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(d);
     for (int64_t i = 0; i < d->len; i++) d->buf[(d->head + i) % d->cap] = rt_val_none();
     d->head = d->len = 0;
+    if (mt) rt_obj_unlock(d);
     return rt_val_none();
 }
 

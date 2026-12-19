@@ -528,8 +528,8 @@ enum {
     RT_BM_to_bytes,
     RT_BM_NAMED_COUNT
 };
-extern rt_val *sort_keys;
-extern rt_val *sort_keys_next;
+extern _Thread_local rt_val *sort_keys;
+extern _Thread_local rt_val *sort_keys_next;
 extern bool bm_tab_ready;
 void bm_tab_init(void);
 int builtin_member_nm(rt_val recv, const rt_name *nm, rt_val *out);
