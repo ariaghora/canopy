@@ -3764,7 +3764,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 			}
 		}
 		guarded_allow_c := ld_allows_c_fallback(ctx.mi)
-		if ld_guarded_depth == 0 && (ctx.guarded || ((ctx.func != 0 || .Lazy in nodes[stmt].flags) && guarded_allow_c)) {
+		if ctx.guarded || ((ctx.func != 0 || .Lazy in nodes[stmt].flags) && guarded_allow_c) {
 			loaded_idx, missing_ext := ld_load_guarded(id, found_file, cur, nodes[stmt].pos, guarded_allow_c)
 			if loaded_idx < 0 {
 				if missing_ext >= 0 {
@@ -4140,7 +4140,7 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 					fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only (in a third-party module, an import inside try/except ImportError runs the except branch instead)", intern_get(sub_id), intern_get(sub_id), sub_found.path)
 				} else if sub_found.kind != .None {
 					sub_allow_c := ld_allows_c_fallback(ctx.mi)
-					if ld_guarded_depth == 0 && (ctx.guarded || (ctx.func != 0 && sub_allow_c)) {
+					if ctx.guarded || (ctx.func != 0 && sub_allow_c) {
 						missing_ext: int
 						sub_idx, missing_ext = ld_load_guarded(sub_id, sub_found, target, nodes[stmt].pos, sub_allow_c)
 						if sub_idx < 0 {
