@@ -1,7 +1,7 @@
 /* canopy runtime: the names dir() gives for each builtin type, for a plain class, an instance of it, and for a class derived from
- * Exception, as of the CPython that generated this file (tests/gen_dirnames.py, run on python3 3.15.3). It feeds the 'Did you mean'
+ * Exception, as of the CPython that generated this file (tools/gen_dirnames.py, run on python3 3.15.3). It feeds the 'Did you mean'
  * suggestion that CPython adds to an uncaught AttributeError (rt_suggest.inc). The names of one type are sorted, as dir() sorts them.
- * Included by rt.c. Do not edit: run `python3 tests/gen_dirnames.py runtime/rt_dirnames.inc`. */
+ * Included by rt.c. Do not edit: run `python3 tools/gen_dirnames.py runtime/rt_dirnames.inc`. */
 
 static const char *const dn_int[] = {
     "__abs__", "__add__", "__and__", "__bool__", "__ceil__", "__class__", "__delattr__", "__dir__", "__divmod__", "__doc__", "__eq__",
