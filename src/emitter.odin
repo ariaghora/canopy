@@ -2455,18 +2455,19 @@ em_loop_open :: proc(it: u32) -> Em_Loop {
 		// the three arguments are copied here, so the body may assign the variables they came from
 		em_tmp += 1
 		rn := fmt.tprintf("t%d", em_tmp)
+		vqual := "volatile " if em_vol_temps else ""
 		if all_i64 {
-			em_ln("rt_int ", rn, "a = ", em_i64_val(start, TY_INT), ", ", rn, "b = ", em_i64_val(stop, TY_INT), ", ", rn, "c = ", em_i64_val(step, TY_INT), ";")
-			em_ln("uint64_t ", rn, "len = rt_range_len(", rn, "a, ", rn, "b, ", rn, "c);")
+			em_ln(vqual, "rt_int ", rn, "a = ", em_i64_val(start, TY_INT), ", ", rn, "b = ", em_i64_val(stop, TY_INT), ", ", rn, "c = ", em_i64_val(step, TY_INT), ";")
+			em_ln(vqual, "uint64_t ", rn, "len = rt_range_len(", rn, "a, ", rn, "b, ", rn, "c);")
 			em_tmp += 1
 			k := fmt.tprintf("t%d", em_tmp)
-			em_ln("for (", "volatile " if em_vol_temps else "", "uint64_t ", k, " = 0; ", k, " < ", rn, "len; ", k, "++) {")
+			em_ln("for (", vqual, "uint64_t ", k, " = 0; ", k, " < ", rn, "len; ", k, "++) {")
 			em_ind += 1
 			return Em_Loop{fmt.tprintf("rt_pi(rt_range_at(%sa, %sc, %s))", rn, rn, k), TY_INT}
 		}
-		em_ln("rt_pint ", rn, "a = ", start, ", ", rn, "b = ", stop, ", ", rn, "c = ", step, ";")
-		em_ln("uint64_t ", rn, "len = rt_rng_len(", rn, "a, ", rn, "b, ", rn, "c);")
-		em_ln("int ", rn, "big = !rt_pint_all_i64_3(", rn, "a, ", rn, "b, ", rn, "c);")
+		em_ln(vqual, "rt_pint ", rn, "a = ", start, ", ", rn, "b = ", stop, ", ", rn, "c = ", step, ";")
+		em_ln(vqual, "uint64_t ", rn, "len = rt_rng_len(", rn, "a, ", rn, "b, ", rn, "c);")
+		em_ln(vqual, "int ", rn, "big = !rt_pint_all_i64_3(", rn, "a, ", rn, "b, ", rn, "c);")
 		em_tmp += 1
 		k := fmt.tprintf("t%d", em_tmp)
 		fast := fmt.tprintf("rt_pi(rt_range_at(%sa.i, %sc.i, %s))", rn, rn, k)
@@ -2476,7 +2477,7 @@ em_loop_open :: proc(it: u32) -> Em_Loop {
 			em_range_loops[i].has_inner = true
 		}
 		append(&em_range_loops, Em_Range_Loop{len(em_out.buf), em_ind, strings.clone(cond), strings.clone(big), strings.clone(fast), strings.clone(fmt.tprintf("%sbig", rn)), false})
-		em_ln("for (", "volatile " if em_vol_temps else "", "uint64_t ", k, " = 0; ", k, " < ", rn, "len; ", k, "++) {")
+		em_ln("for (", vqual, "uint64_t ", k, " = 0; ", k, " < ", rn, "len; ", k, "++) {")
 		em_ind += 1
 		return Em_Loop{cond, TY_INT}
 	}
