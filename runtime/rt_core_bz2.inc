@@ -182,6 +182,9 @@ static rt_val bz2_comp_init(rt_val *a, int64_t n)
 
 static rt_val bz2_comp_run(bz2_comp_obj *c, const unsigned char *data, int64_t len, int action)
 {
+    if (action == BZ_RUN && len == 0) {
+        return rt_bytes_from("", 0);
+    }
     size_t remaining = (size_t)len;
     const unsigned char *in_ptr = data;
     c->bzs.next_in = len > 0 ? (char *)(uintptr_t)in_ptr : (char *)(uintptr_t)"";
@@ -222,6 +225,10 @@ static rt_val bz2_comp_run(bz2_comp_obj *c, const unsigned char *data, int64_t l
         int bzerror = BZ2_bzCompress(&c->bzs, action);
         out_len += (size_t)(avail - c->bzs.avail_out);
 
+        if (bzerror == BZ_PARAM_ERROR && action == BZ_RUN &&
+            c->bzs.avail_in == 0 && remaining == 0 && out_len > 0) {
+            break;
+        }
         if (bzerror != BZ_RUN_OK && bzerror != BZ_FLUSH_OK &&
             bzerror != BZ_FINISH_OK && bzerror != BZ_STREAM_END) {
             free(out);
