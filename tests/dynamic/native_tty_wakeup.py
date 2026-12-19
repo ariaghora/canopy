@@ -1,4 +1,5 @@
 import codecs
+import encodings
 import fcntl
 import os
 import pty

@@ -1,6 +1,7 @@
 import _thread
 import collections
-import concurrent.futures
+from concurrent.futures.thread import ThreadPoolExecutor
+from concurrent.futures._base import as_completed
 import queue
 import threading
 import time
@@ -170,11 +171,11 @@ def sq(x):
 def fail_fn(x):
     raise ValueError(f"boom {x}")
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+with ThreadPoolExecutor(max_workers=4) as ex:
     mapped = list(ex.map(sq, range(20)))
     assert mapped == [i * i for i in range(20)]
     futs = [ex.submit(sq, i) for i in range(10)]
-    got = sorted(f.result() for f in concurrent.futures.as_completed(futs))
+    got = sorted(f.result() for f in as_completed(futs))
     assert got == [i * i for i in range(10)]
     bad = ex.submit(fail_fn, 9)
     try:
