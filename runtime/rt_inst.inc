@@ -340,6 +340,9 @@ static rt_val rt_val_call_slow(rt_val f, rt_val *args, int64_t nargs)
         }
         rt_fail_fmt("TypeError", "'%s' object is not callable", tag_name(f));
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->call(f, args, nargs);
+        rt_fail("RuntimeError", "pybridge not initialized");
     default: rt_fail_fmt("TypeError", "'%s' object is not callable", tag_name(f));
     }
 }
@@ -1125,6 +1128,8 @@ static bool attr_lookup_impl(rt_val recv, const rt_name *n, rt_val *out, bool ra
         if (n->wk == RT_WK_SELF) { *out = rt_val_bound_ptr(recv)->self; return true; }
         if (n->wk == RT_WK_FUNC) { *out = rt_val_bound_ptr(recv)->fn; return true; }
         return rt_val_is_func(rt_val_bound_ptr(recv)->fn) && func_find(rt_val_func_ptr(rt_val_bound_ptr(recv)->fn), n, out);
+    case RT_T_PYOBJ:
+        return rt_pybridge_ops ? rt_pybridge_ops->getattr(recv, n, probe ? NULL : out) : false;
     default:
         if (n->wk == RT_WK_CLASS) { *out = rt_val_is_big(recv) ? rt_val_class(&rt_type_int) : rt_val_type(recv); return true; }   /* x.__class__ of a builtin value */
         return builtin_attr(recv, n, out == &tmp ? NULL : out);

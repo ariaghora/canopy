@@ -378,7 +378,7 @@ rt_val rt_iter_builtin(rt_val x, int has_sentinel, rt_val sentinel)
     iw_init();
     if (has_sentinel) {
         rt_val f;
-        if (!rt_val_is_func(x) && !rt_val_is_bound(x) && !rt_val_is_class(x) && !(rt_val_is_obj(x) && attr_lookup(x, rt_name_c("__call__"), &f))) rt_fail("TypeError", "iter(v, w): v must be callable");
+        if (!rt_val_is_func(x) && !rt_val_is_bound(x) && !rt_val_is_class(x) && !rt_val_is_pyobj(x) && !(rt_val_is_obj(x) && attr_lookup(x, rt_name_c("__call__"), &f))) rt_fail("TypeError", "iter(v, w): v must be callable");
         rt_iterwrap *w = (rt_iterwrap *)rt_obj_new(&iw_cls_call, sizeof(rt_iterwrap));
         w->callable = x;
         w->sentinel = sentinel;
@@ -442,6 +442,7 @@ rt_val rt_zip_val(void) { return rt_val_func(&rt_zip_fn); }
 /* the with statement: the parser's try/except/finally calls these three (docs/DESIGN.md "Generators", with) */
 rt_val rt_with_enter(rt_val mgr)
 {
+    if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_enter(mgr);
     static const rt_name *en, *xn;
     if (!en) { en = rt_name_c("__enter__"); xn = rt_name_c("__exit__"); }
     rt_val ef, xf;
@@ -459,6 +460,7 @@ rt_val rt_with_enter(rt_val mgr)
 
 rt_bool rt_with_exit(rt_val mgr, rt_val exc)
 {
+    if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_exit(mgr, exc);
     static const rt_name *xn;
     if (!xn) xn = rt_name_c("__exit__");
     rt_val a[3];
@@ -470,6 +472,7 @@ rt_bool rt_with_exit(rt_val mgr, rt_val exc)
 
 rt_val rt_with_exit_none(rt_val mgr)
 {
+    if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_exit_none(mgr);
     static const rt_name *xn;
     if (!xn) xn = rt_name_c("__exit__");
     rt_val a[3];
@@ -483,6 +486,7 @@ rt_val rt_with_exit_none(rt_val mgr)
 /* next(it) / next(it, default) */
 rt_val rt_next_builtin(rt_val it, int has_default, rt_val dflt)
 {
+    if (rt_val_is_pyobj(it) && rt_pybridge_ops) return rt_pybridge_ops->next_builtin(it, has_default, dflt);
     rt_val f;
     if (!rt_val_is_obj(it) || !mro_method(rt_val_obj_ptr(it)->cls, rt_wk(RT_WK_NEXT), &f)) {
         rt_fail_fmt("TypeError", "'%s' object is not an iterator", tag_name(it));

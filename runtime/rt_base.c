@@ -30,6 +30,7 @@ const rt_set_ops_t *rt_set_ops;
 const rt_cls_ops_t *rt_cls_ops;
 const rt_complex_ops_t *rt_complex_ops;
 const rt_typing_ops_t *rt_typing_ops;
+const rt_pybridge_ops_t *rt_pybridge_ops;
 bool (*rt_ctypes_get_buf)(rt_val v, unsigned char **p, int64_t *len, int *ro);
 rt_val rt_cls_ns_stack[64];
 int rt_cls_ns_top;
@@ -128,6 +129,7 @@ void rt_finish(void)
     rt_finalizing = 1;
     if (rt_io_flush_std_hook) rt_io_flush_std_hook();
     if (rt_gc_shutdown_hook) rt_gc_shutdown_hook();
+    if (rt_pybridge_ops && rt_pybridge_ops->shutdown) rt_pybridge_ops->shutdown();
     out_flush();
 }
 

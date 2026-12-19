@@ -366,6 +366,7 @@ rt_val rt_dir_default(rt_val x)
 
 rt_val rt_dir_val(rt_val x)
 {
+    if (rt_val_is_pyobj(x) && rt_pybridge_ops) return rt_pybridge_ops->dir_list(x);
     rt_val res;
     if (obj_dunder_nm(x, rt_wk(RT_WK_DIR), NULL, 0, &res)) return dir_from_iterable(res);
     if (rt_val_is_obj(x) && rt_class_is_subclass(rt_val_obj_ptr(x)->cls, &rt_native_module_class)) {

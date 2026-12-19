@@ -152,6 +152,7 @@ static inline rt_int rt_range_at(rt_int start, rt_int step, uint64_t k) /* start
 #define RT_T_MEMVIEW 18         /* memoryview of a bytes-like object: v.by shares the source's bytes */
 #define RT_T_BIG 15             /* an int outside int64 (v.bg): runtime/rt_big.inc, "big ints" below; IS_NUM and IS_INTLIKE include it */
 #define RT_T_COMPLEX 19         /* complex number: v.cx (double re, double im) */
+#define RT_T_PYOBJ 20           /* opt-in libpython bridge handle (v.py, GC-tracked): runtime/rt_pybridge.inc */
 #define RT_SET_NULL 254         /* internal: unused slot of a set table (RT_T_DUMMY marks a deleted one) */
 #define RT_T_DUMMY 255          /* internal: deleted dict entry */
 
@@ -170,6 +171,7 @@ typedef struct rt_bytes rt_bytes;
 typedef struct rt_set rt_set;
 typedef struct rt_big rt_big;
 typedef struct rt_complex rt_complex;
+typedef struct rt_pyobj rt_pyobj;
 
 /* 8-byte NaN-boxed rt_val (plain portable ISO C11, 64-bit platforms):
  *   Plane 0x0000: RT_T_INT         48-bit two's-complement signed integer in bits 47..0
@@ -183,10 +185,12 @@ typedef struct rt_complex rt_complex;
  *                                  (STR=0, LIST=1, DICT=2, TUPLE=3, OBJ=4, CLASS=5, FUNC=6, VIEW=7)
  *   Plane 0x0003: Pointers 12..19  bits 47..3 = 8-byte-aligned pointer, bits 2..0 = subtag 0..7
  *                                  (RANGE=0, BOUND=1, SET=2, BIG=3, BYTES=4, BYTEARRAY=5, MEMVIEW=6, COMPLEX=7)
- *   Planes 0x0004..0xFFFC: RT_T_FLOAT
- *                                  IEEE-754 double bits + RT_DBL_OFFSET (0x0004_0000_0000_0000ULL),
+ *   Plane 0x0004: Pointers 20..27  bits 47..3 = 8-byte-aligned pointer, bits 2..0 = subtag 0..7
+ *                                  (PYOBJ=0)
+ *   Planes 0x0005..0xFFFD: RT_T_FLOAT
+ *                                  IEEE-754 double bits + RT_DBL_OFFSET (0x0005_0000_0000_0000ULL),
  *                                  all NaNs canonicalized to +/-0x7FF8_0000_0000_0000ULL (sign preserved). */
-#define RT_DBL_OFFSET         UINT64_C(0x0004000000000000)
+#define RT_DBL_OFFSET         UINT64_C(0x0005000000000000)
 #define RT_INT48_MASK         UINT64_C(0x0000FFFFFFFFFFFF)
 #define RT_INT48_SIGN         UINT64_C(0x0000800000000000)
 #define RT_INT48_MIN          (-((int64_t)1 << 47))
@@ -217,6 +221,7 @@ typedef struct rt_complex rt_complex;
 #define RT_TAG_BYTEARRAY      RT_PTR_TAG_BITS(3, 5)
 #define RT_TAG_MEMVIEW        RT_PTR_TAG_BITS(3, 6)
 #define RT_TAG_COMPLEX        RT_PTR_TAG_BITS(3, 7)
+#define RT_TAG_PYOBJ          RT_PTR_TAG_BITS(4, 0)
 
 #define RT_VAL_INT_INIT(i)    { ((uint64_t)(int64_t)(i)) & RT_INT48_MASK }
 #define RT_VAL_BOOL_INIT(b)   { RT_VAL_FALSE_BITS | (uint64_t)((b) ? 1u : 0u) }
@@ -235,15 +240,15 @@ bool rt_big_to_i64(rt_val v, rt_int *out);
 rt_int rt_big_to_i64_unchecked(rt_val v);
 
 static inline bool rt_int_fits_i48(rt_int i) { return (((uint64_t)i + RT_INT48_SIGN) >> 48) == 0u; }
-static inline bool rt_val_is_ptr(rt_val v) { return (v.bits >> 49) == 1u; }
+static inline bool rt_val_is_ptr(rt_val v) { return ((v.bits >> 48) - 2u) <= 2u; }
 static inline void *rt_val_ptr(rt_val v) { return (void *)(uintptr_t)(v.bits & RT_PTR_MASK); }
 
 static inline uint8_t rt_val_tag(rt_val v)
 {
     uint64_t hi = v.bits >> 48;
-    if (hi >= 4u) return RT_T_FLOAT;
+    if (hi >= 5u) return RT_T_FLOAT;
     if (hi == 0u) return RT_T_INT;
-    if (hi >= 2u) return (uint8_t)(4u + ((hi & 1u) << 3) + (v.bits & 7u));
+    if (hi >= 2u) return (uint8_t)(4u + ((hi - 2u) << 3) + (v.bits & 7u));
     uint32_t sub = (uint32_t)(v.bits >> 32) & 0xFFFFu;
     if (sub == 0u) return RT_T_BOOL;
     if (sub == 1u) return RT_T_NONE;
@@ -272,6 +277,7 @@ static inline bool rt_val_is_bytes(rt_val v)     { return (v.bits & RT_PTR_TAG_M
 static inline bool rt_val_is_bytearray(rt_val v) { return (v.bits & RT_PTR_TAG_MASK) == RT_TAG_BYTEARRAY; }
 static inline bool rt_val_is_memview(rt_val v)   { return (v.bits & RT_PTR_TAG_MASK) == RT_TAG_MEMVIEW; }
 static inline bool rt_val_is_complex(rt_val v)   { return (v.bits & RT_PTR_TAG_MASK) == RT_TAG_COMPLEX; }
+static inline bool rt_val_is_pyobj(rt_val v)     { return (v.bits & RT_PTR_TAG_MASK) == RT_TAG_PYOBJ; }
 static inline bool rt_val_both_int(rt_val a, rt_val b) { return ((a.bits | b.bits) >> 48) == 0u; }
 static inline bool rt_val_all_int3(rt_val a, rt_val b, rt_val c) { return ((a.bits | b.bits | c.bits) >> 48) == 0u; }
 
@@ -307,6 +313,7 @@ static inline rt_set *rt_val_set_ptr(rt_val v)          { return (rt_set *)rt_va
 static inline rt_big *rt_val_big_ptr(rt_val v)          { return (rt_big *)rt_val_ptr(v); }
 static inline rt_bytes *rt_val_bytes_ptr(rt_val v)      { return (rt_bytes *)rt_val_ptr(v); }
 static inline rt_complex *rt_val_complex_ptr(rt_val v)  { return (rt_complex *)rt_val_ptr(v); }
+static inline rt_pyobj *rt_val_pyobj_ptr(rt_val v)      { return (rt_pyobj *)rt_val_ptr(v); }
 
 static inline rt_val rt_val_ptr_make(uint64_t tag_bits, const void *p)
 {
@@ -353,6 +360,7 @@ static inline rt_val rt_val_bytes_tagged(int tag, rt_bytes *by)
     return rt_val_ptr_make(tb, by);
 }
 static inline rt_val rt_val_complex_val(rt_complex *cx)   { return rt_val_ptr_make(RT_TAG_COMPLEX, cx); }
+static inline rt_val rt_val_pyobj_val(rt_pyobj *py)       { return rt_val_ptr_make(RT_TAG_PYOBJ, py); }
 struct rt_complex { double re, im; };
 typedef rt_val rt_num;           /* every rt_num_* function and the RT_NUM_* macros keep working unchanged */
 struct rt_bytes { int64_t len, cap; unsigned char *p; int ro; int64_t stride; int exports; struct rt_bytes *owner; char fmt; int itemsize; };   /* one struct for bytes, bytearray and memoryview (runtime/rt_bytes.inc); p[len] is always 0; stride: a memoryview only (element i is p[i * stride]; may be negative), not set for bytes and bytearray; exports/owner track exported memoryviews on a bytearray; fmt/itemsize: memoryview format (0 => 'B', 1) */
@@ -628,10 +636,11 @@ struct rt_bound { rt_val self; rt_val fn; };                           /* o.m as
 #define RT_IT_RANGE_BIG 14          /* a range with a bound or step beyond int64, or its reverse: u.bs = { start, step }, n = items (saturated), pos = items yielded */
 #define RT_IT_SET 30                /* set / frozenset: pos = next table slot, used = the size when the iterator was made */
 #define RT_IT_OBJ 31                /* an instance with __next__: u.o */
+#define RT_IT_PYOBJ 33              /* a bridged CPython iterator: u.py */
 typedef struct rt_iter {            /* by value; the fields are private to the runtime */
     int kind;
     int64_t pos, n, used;
-    union { rt_list *l; rt_tuple *t; rt_dict *d; rt_str s; rt_set *st; rt_obj *o; rt_bytes *by; rt_val *bs; } u;
+    union { rt_list *l; rt_tuple *t; rt_dict *d; rt_str s; rt_set *st; rt_obj *o; rt_bytes *by; rt_val *bs; rt_pyobj *py; } u;
     rt_int start, step;
     struct rt_iter *sub;            /* nested iterators of an enumerate / zip */
 } rt_iter;
@@ -1183,6 +1192,7 @@ rt_val rt_val_neg(rt_val a);  rt_val rt_val_pos(rt_val a);  rt_val rt_val_invert
 rt_bool rt_val_eq(rt_val a, rt_val b);  rt_bool rt_val_ne(rt_val a, rt_val b);
 rt_bool rt_val_lt(rt_val a, rt_val b);  rt_bool rt_val_le(rt_val a, rt_val b);
 rt_bool rt_val_gt(rt_val a, rt_val b);  rt_bool rt_val_ge(rt_val a, rt_val b);      /* TypeError: '<' not supported between instances of 'int' and 'str' */
+rt_val rt_val_richcmp(int op, rt_val a, rt_val b);                                  /* op: 0=EQ, 1=NE, 2=LT, 3=LE, 4=GT, 5=GE; returns ndarray or bool */
 rt_bool rt_val_truthy(rt_val a);
 static inline rt_val rt_vadd(rt_val a, rt_val b) { return rt_val_both_int(a, b) ? rt_val_int(rt_val_i48(a) + rt_val_i48(b)) : rt_val_add(a, b); }
 static inline rt_val rt_vappend(rt_val a, rt_val b) { return rt_val_both_int(a, b) ? rt_val_int(rt_val_i48(a) + rt_val_i48(b)) : rt_val_append(a, b); }
@@ -1783,6 +1793,11 @@ rt_bool rt_with_exit(rt_val mgr, rt_val exc);                          /* mgr.__
 rt_val rt_with_exit_none(rt_val mgr);                                  /* mgr.__exit__(None, None, None) */
 rt_val rt_next_builtin(rt_val it, int has_default, rt_val dflt);       /* next(it), next(it, default) */
 rt_val rt_io_open_val(void);
+
+/* Opt-in libpython bridge (--pybridge; runtime/rt_pybridge.c). Referenced only when compiled with --pybridge. */
+void rt_pybridge_configure(const char *py_exe, const char *py_home, const char *const *paths, int64_t npaths);
+rt_val rt_pybridge_import(rt_str mod_name);
+rt_val rt_pybridge_from(rt_val mod, rt_str mod_name, rt_str attr_name);
 rt_val rt_eval_fn_val(void);
 rt_val rt_exec_fn_val(void);
 rt_val rt_compile_fn_val(void);

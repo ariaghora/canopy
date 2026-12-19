@@ -418,6 +418,7 @@ rt_bool rt_exc_match(rt_val exc, rt_class *c) { return rt_val_is_obj(exc) && rt_
 rt_bool rt_exc_match_val(rt_val exc, rt_val spec)
 {
     if (!rt_exc_inited) rt_exc_init();
+    if (rt_val_is_pyobj(spec) && rt_pybridge_ops) return rt_pybridge_ops->exc_match(exc, spec);
     if (rt_val_is_class(spec)) {
         class_ready(rt_val_class_ptr(spec));
         if (!rt_val_class_ptr(spec)->is_exc) rt_fail("TypeError", "catching classes that do not inherit from BaseException is not allowed");
@@ -433,11 +434,12 @@ rt_bool rt_exc_match_val(rt_val exc, rt_val spec)
 rt_bool rt_val_isinstance_val(rt_val v, rt_val spec)
 {
     if (!rt_exc_inited) rt_exc_init();
-    if (rt_val_is_class(spec)) return rt_val_is_obj(v) && rt_class_is_subclass(rt_val_obj_ptr(v)->cls, rt_val_class_ptr(spec));
     if (rt_val_is_tuple(spec)) {
         for (int64_t i = 0; i < rt_val_tuple_ptr(spec)->len; i++) if (rt_val_isinstance_val(v, rt_val_tuple_ptr(spec)->items[i])) return true;
         return false;
     }
+    if ((rt_val_is_pyobj(v) || rt_val_is_pyobj(spec)) && rt_pybridge_ops) return rt_pybridge_ops->isinstance(v, spec);
+    if (rt_val_is_class(spec)) return rt_val_is_obj(v) && rt_class_is_subclass(rt_val_obj_ptr(v)->cls, rt_val_class_ptr(spec));
     rt_fail("TypeError", "isinstance() arg 2 must be a type, a tuple of types, or a union");
 }
 

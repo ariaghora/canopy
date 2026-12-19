@@ -202,6 +202,59 @@ typedef struct {
     rt_val (*ga_getitem)(rt_val self, rt_val key);
 } rt_typing_ops_t;
 extern const rt_typing_ops_t *rt_typing_ops;
+
+enum { RT_PYCMP_EQ = 0, RT_PYCMP_NE = 1, RT_PYCMP_LT = 2, RT_PYCMP_LE = 3, RT_PYCMP_GT = 4, RT_PYCMP_GE = 5 };
+enum { RT_PYU_NEG = 0, RT_PYU_POS = 1, RT_PYU_INVERT = 2, RT_PYU_ABS = 3 };
+enum {
+    RT_PYOP_ADD = 0, RT_PYOP_SUB, RT_PYOP_MUL, RT_PYOP_MATMUL, RT_PYOP_TRUEDIV, RT_PYOP_FLOORDIV,
+    RT_PYOP_MOD, RT_PYOP_POW, RT_PYOP_LSHIFT, RT_PYOP_RSHIFT, RT_PYOP_AND, RT_PYOP_OR, RT_PYOP_XOR,
+    RT_PYOP_IADD, RT_PYOP_ISUB, RT_PYOP_IMUL, RT_PYOP_IMATMUL, RT_PYOP_ITRUEDIV, RT_PYOP_IFLOORDIV,
+    RT_PYOP_IMOD, RT_PYOP_IPOW, RT_PYOP_ILSHIFT, RT_PYOP_IRSHIFT, RT_PYOP_IAND, RT_PYOP_IOR, RT_PYOP_IXOR
+};
+
+typedef struct {
+    const char *(*type_name)(rt_val v);
+    rt_val (*type_obj)(rt_val v);
+    rt_bool (*is_same)(rt_val a, rt_val b);
+    rt_bool (*truthy)(rt_val v);
+    rt_int (*len)(rt_val v);
+    int64_t (*hash)(rt_val v, const char **bad);
+    rt_str (*to_str)(rt_val v);
+    rt_str (*to_repr)(rt_val v);
+    rt_str (*format)(rt_val v, rt_str spec);
+    bool (*getattr)(rt_val v, const rt_name *n, rt_val *out);
+    void (*setattr)(rt_val v, const rt_name *n, rt_val val);
+    void (*delattr)(rt_val v, const rt_name *n);
+    rt_val (*call)(rt_val v, rt_val *args, int64_t nargs);
+    rt_val (*call_kw)(rt_val v, rt_val *args, int64_t nargs, const char *const *kn, rt_val *kv, int64_t nkw);
+    rt_val (*call_method)(rt_val recv, const rt_name *n, rt_val *args, int64_t nargs);
+    rt_val (*getitem)(rt_val v, rt_val key);
+    void (*setitem)(rt_val v, rt_val key, rt_val val);
+    void (*delitem)(rt_val v, rt_val key);
+    rt_val (*slice)(rt_val v, rt_val a, rt_val b, rt_val c);
+    void (*setslice)(rt_val v, rt_val a, rt_val b, rt_val c, rt_val val, bool del);
+    rt_bool (*contains)(rt_val c, rt_val item);
+    rt_iter (*iter)(rt_val v);
+    rt_bool (*iter_next)(rt_iter *it, rt_val *out);
+    rt_val (*next_builtin)(rt_val it, int has_default, rt_val dflt);
+    rt_val (*richcmp)(int op, rt_val a, rt_val b);
+    rt_bool (*cmp_bool)(int op, rt_val a, rt_val b);
+    rt_val (*unary)(int op, rt_val a);
+    rt_val (*binop)(int op, rt_val a, rt_val b);
+    rt_val (*pow3)(rt_val a, rt_val b, rt_val c);
+    rt_val (*with_enter)(rt_val mgr);
+    rt_bool (*with_exit)(rt_val mgr, rt_val exc);
+    rt_val (*with_exit_none)(rt_val mgr);
+    rt_bool (*isinstance)(rt_val v, rt_val spec);
+    rt_bool (*isinstance_kind)(rt_val v, int kind);
+    rt_bool (*issubclass)(rt_val c, rt_val spec);
+    rt_bool (*exc_match)(rt_val exc, rt_val spec);
+    rt_val (*dir_list)(rt_val v);
+    void (*drain_dead)(void);
+    void (*shutdown)(void);
+} rt_pybridge_ops_t;
+extern const rt_pybridge_ops_t *rt_pybridge_ops;
+
 extern bool (*rt_ctypes_get_buf)(rt_val v, unsigned char **p, int64_t *len, int *ro);
 void rt_cls_enable(void);
 

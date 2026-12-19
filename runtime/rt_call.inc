@@ -120,6 +120,9 @@ rt_val rt_call_kw(rt_val f, rt_val *args, int64_t nargs, const char *const *kn, 
         }
         rt_fail_fmt("TypeError", "'%s' object is not callable", tag_name(f));
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->call_kw(f, args, nargs, kn, kv, nkw);
+        rt_fail("RuntimeError", "pybridge not initialized");
     default: rt_fail_fmt("TypeError", "'%s' object is not callable", tag_name(f));
     }
 }
@@ -544,12 +547,15 @@ rt_val rt_val_type(rt_val v)
     case RT_T_BYTES: return rt_val_class(&rt_type_bytes);
     case RT_T_BYTEARRAY: return rt_val_class(&rt_type_bytearray);
     case RT_T_MEMVIEW: return rt_val_class(&rt_type_memoryview);
+    case RT_T_PYOBJ: return rt_pybridge_ops ? rt_pybridge_ops->type_obj(v) : rt_val_class(&rt_type_object);
     default: return rt_val_class(rt_val_view_ptr(v)->kind == RT_VIEW_VALUES ? &rt_type_view_values : rt_val_view_ptr(v)->kind == RT_VIEW_ITEMS ? &rt_type_view_items : &rt_type_view);
     }
 }
 
 rt_bool rt_issubclass(rt_val c, rt_val spec)
 {
+    if ((rt_val_is_pyobj(c) || rt_val_is_pyobj(spec)) && rt_pybridge_ops)
+        return rt_pybridge_ops->issubclass(c, spec);
     if (!rt_val_is_class(c)) rt_fail("TypeError", "issubclass() arg 1 must be a class");
     if (rt_val_is_class(spec)) {
         bool hooked;
@@ -583,6 +589,8 @@ rt_bool rt_issubclass(rt_val c, rt_val spec)
 rt_bool rt_val_is(rt_val a, rt_val b)
 {
     if (a.bits == b.bits) return true;
+    if (rt_val_is_pyobj(a) && rt_val_is_pyobj(b) && rt_pybridge_ops)
+        return rt_pybridge_ops->is_same(a, b);
     if (rt_val_is_str(a) && rt_val_is_str(b)) {
         const rt_str *sa = rt_val_str_ptr(a), *sb = rt_val_str_ptr(b);
         return sa->len == sb->len && (sa->len == 0 || memcmp(sa->p, sb->p, (size_t)sa->len) == 0);
@@ -893,6 +901,7 @@ static _Noreturn void no_dict_fail(rt_val recv, const rt_name *n, const rt_val *
 
 void rt_val_setattr(rt_val o, const rt_name *name, rt_val v)
 {
+    if (rt_val_is_pyobj(o) && rt_pybridge_ops) { rt_pybridge_ops->setattr(o, name, v); return; }
     if (cls_live) {
         rt_val fn;
         if (rt_val_is_obj(o) && (class_ready(rt_val_obj_ptr(o)->cls), cls_has_setattr(rt_val_obj_ptr(o)->cls)) && mro_method(rt_val_obj_ptr(o)->cls, rt_wk(RT_WK_SETATTR), &fn)) {
@@ -1046,6 +1055,7 @@ void rt_raw_setattr(rt_val o, const rt_name *name, rt_val v)
 
 void rt_val_delattr(rt_val o, const rt_name *name)
 {
+    if (rt_val_is_pyobj(o) && rt_pybridge_ops) { rt_pybridge_ops->delattr(o, name); return; }
     if (cls_live) {
         rt_val fn;
         if (rt_val_is_obj(o) && mro_method(rt_val_obj_ptr(o)->cls, rt_wk(RT_WK_DELATTR), &fn)) {
@@ -1110,6 +1120,7 @@ void rt_raw_delattr(rt_val o, const rt_name *name)
 
 rt_val rt_obj_call_method(rt_val recv, const rt_name *n, rt_val *args, int64_t nargs)
 {
+    if (rt_val_is_pyobj(recv) && rt_pybridge_ops) return rt_pybridge_ops->call_method(recv, n, args, nargs);
     if (rt_val_is_obj(recv) && rt_val_obj_ptr(recv)->cls != &rt_super_cls && !(class_ready(rt_val_obj_ptr(recv)->cls), cls_has_getattribute(rt_val_obj_ptr(recv)->cls))) {
         rt_val f;
         bool bind;

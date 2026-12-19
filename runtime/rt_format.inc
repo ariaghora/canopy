@@ -772,6 +772,9 @@ rt_str rt_val_format(rt_val v, rt_str spec)
         return fs_format_complex(rt_val_complex_ptr(v), spec);
     case RT_T_STR:
         return rt_fmt_str(*rt_val_str_ptr(v), spec);
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->format(v, spec);
+        break;
     case RT_T_OBJ: {
         rt_val arg = rt_val_str(spec);
         rt_val r;

@@ -118,6 +118,8 @@ rt_val rt_f3_pow(rt_val *a, int64_t n)
 {
     if (n == 2 || rt_val_is_none(a[2])) return rt_val_pow(a[0], a[1]);
     rt_val x = a[0], y = a[1], z = a[2];
+    if ((rt_val_is_pyobj(x) || rt_val_is_pyobj(y) || rt_val_is_pyobj(z)) && rt_pybridge_ops)
+        return rt_pybridge_ops->pow3(x, y, z);
     if (rt_val_is_obj(x)) {
         rt_val args[2], out;
         args[0] = y;

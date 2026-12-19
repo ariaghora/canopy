@@ -496,6 +496,7 @@ int64_t val_hash(rt_val v, const char **bad)          /* *bad = type name of an 
         return mix64((uint64_t)ph);
     }
     case RT_T_OBJ: return rt_obj_hash(v, bad);
+    case RT_T_PYOBJ: return rt_pybridge_ops ? mix64((uint64_t)rt_pybridge_ops->hash(v, bad)) : 0;
     case RT_T_BYTES: return mix64((uint64_t)rt_bytes_ops->hash(v));
     case RT_T_MEMVIEW:
         if (!rt_val_bytes_ptr(v)->ro) { *bad = "memoryview"; return 0; }
@@ -868,6 +869,9 @@ rt_iter rt_val_iter(rt_val x)
         it.start = rt_val_range_ptr(x)->start; it.step = rt_val_range_ptr(x)->step; it.n = (int64_t)rt_val_range_ptr(x)->len;
         return it;
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->iter(x);
+        rt_fail("RuntimeError", "pybridge not initialized");
     default:
         if (rt_val_is_obj(x) || rt_val_is_class(x)) return rt_obj_iter(x);
         if (rt_unpack_mode) rt_fail_fmt("TypeError", "cannot unpack non-iterable %s object", tag_name(x));
@@ -930,6 +934,8 @@ rt_bool rt_iter_next(rt_iter *it, rt_val *out)
         return false;
     case RT_IT_SET:
         return rt_set_ops->iter_next(it, out);
+    case RT_IT_PYOBJ:
+        return rt_pybridge_ops ? rt_pybridge_ops->iter_next(it, out) : false;
     default:
         return rt_iter_next_ext(it, out);
     }

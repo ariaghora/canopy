@@ -332,6 +332,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     gc_collecting = 0;
 
     /* Phase 5: run queued finalizers outside the collecting lock */
+    if (rt_pybridge_ops && rt_pybridge_ops->drain_dead) rt_pybridge_ops->drain_dead();
     if (run_finalizers) gc_drain_finalizers();
 }
 

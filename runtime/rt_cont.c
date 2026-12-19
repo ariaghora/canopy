@@ -169,6 +169,7 @@ int64_t py_hash(rt_val v, const char **bad)
         if (rt_cls_ops && rt_cls_ops->pl_obj_py_hash(v, bad, &ph)) return ph;
         return rt_obj_hash(v, bad);
     }
+    case RT_T_PYOBJ: return rt_pybridge_ops ? rt_pybridge_ops->hash(v, bad) : 0;
     default: return val_hash(v, bad);
     }
 }

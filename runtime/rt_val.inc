@@ -122,6 +122,7 @@ const char *tag_name(rt_val v)
     case RT_T_BYTEARRAY: return "bytearray";
     case RT_T_MEMVIEW: return "memoryview";
     case RT_T_COMPLEX: return "complex";
+    case RT_T_PYOBJ: return rt_pybridge_ops ? rt_pybridge_ops->type_name(v) : "object";
     default: return "object";
     }
 }
@@ -138,6 +139,7 @@ rt_str rt_val_type_name(rt_val a)
 
 rt_bool rt_val_isinstance_kind(rt_val v, int kind)
 {
+    if (rt_val_is_pyobj(v) && rt_pybridge_ops) return rt_pybridge_ops->isinstance_kind(v, kind);
     if (kind == RT_T_INT) return rt_val_is_int(v) || rt_val_is_bool(v) || rt_val_is_big(v) || (rt_val_is_obj(v) && rt_cls_ops && rt_cls_ops->pl_obj_is_kind(v, kind));
     return rt_val_tag(v) == kind || (rt_val_is_obj(v) && rt_cls_ops && rt_cls_ops->pl_obj_is_kind(v, kind));
 }
@@ -298,6 +300,7 @@ static rt_val obj_iadd_val(rt_val a, rt_val b)
 rt_bool rt_val_eq(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_cmp(a, b) == 0;
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->cmp_bool(RT_PYCMP_EQ, a, b);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->eq(a, b);
     if (rt_val_tag(a) != rt_val_tag(b) || ((RT_EQ_RARE >> rt_val_tag(a)) & 1u)) {      /* the rare cases: different tags, instances (their __eq__), views */
@@ -374,6 +377,7 @@ rt_bool rt_val_eq(rt_val a, rt_val b)
 
 rt_bool rt_val_ne(rt_val a, rt_val b)
 {
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->cmp_bool(RT_PYCMP_NE, a, b);
     if (rt_val_is_obj(a) || rt_val_is_obj(b)) {
         rt_val r = obj_cmp_val(rt_wk(RT_WK_NE), rt_wk(RT_WK_NE), a, b);
         if (!rt_val_is_dummy(r)) return rt_val_truthy(r);
@@ -466,6 +470,10 @@ static bool val_order(rt_val a, rt_val b, int op)
         int r = view_order(a, b, op);
         if (r >= 0) return r;
     }
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) {
+        static const int py_ops[] = { RT_PYCMP_LT, RT_PYCMP_LE, RT_PYCMP_GT, RT_PYCMP_GE };
+        return rt_pybridge_ops->cmp_bool(py_ops[op], a, b);
+    }
     if (rt_val_is_obj(a) || rt_val_is_obj(b)) {
         static const int names[] = { RT_WK_LT, RT_WK_LE, RT_WK_GT, RT_WK_GE };
         static const int reflected[] = { RT_WK_GT, RT_WK_GE, RT_WK_LT, RT_WK_LE };
@@ -479,6 +487,19 @@ rt_bool rt_val_lt(rt_val a, rt_val b) { return val_order(a, b, ORD_LT); }
 rt_bool rt_val_le(rt_val a, rt_val b) { return val_order(a, b, ORD_LE); }
 rt_bool rt_val_gt(rt_val a, rt_val b) { return val_order(a, b, ORD_GT); }
 rt_bool rt_val_ge(rt_val a, rt_val b) { return val_order(a, b, ORD_GE); }
+
+rt_val rt_val_richcmp(int op, rt_val a, rt_val b)
+{
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->richcmp(op, a, b);
+    switch (op) {
+    case RT_PYCMP_EQ: return rt_val_bool(rt_val_eq(a, b));
+    case RT_PYCMP_NE: return rt_val_bool(rt_val_ne(a, b));
+    case RT_PYCMP_LT: return rt_val_bool(rt_val_lt(a, b));
+    case RT_PYCMP_LE: return rt_val_bool(rt_val_le(a, b));
+    case RT_PYCMP_GT: return rt_val_bool(rt_val_gt(a, b));
+    default: return rt_val_bool(rt_val_ge(a, b));
+    }
+}
 
 rt_bool rt_val_truthy(rt_val a)
 {
@@ -497,6 +518,7 @@ rt_bool rt_val_truthy(rt_val a)
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: return rt_val_bytes_ptr(a)->len != 0;
     case RT_T_OBJ: return rt_obj_truthy(a);
     case RT_T_CLASS: return rt_obj_truthy(a);
+    case RT_T_PYOBJ: return rt_pybridge_ops ? rt_pybridge_ops->truthy(a) : true;
     default: return true;
     }
 }
@@ -534,6 +556,7 @@ static _Noreturn void unsupported_op(const char *op, rt_val a, rt_val b)
 
 #define OBJ_BINOP(m, rm) do { if (rt_val_is_obj(a) || rt_val_is_obj(b) || (cls_live && (rt_val_is_class(a) || rt_val_is_class(b)))) { rt_val r_ = obj_binop_val(rt_wk(m), rt_wk(rm), a, b); if (!rt_val_is_dummy(r_)) return r_; } } while (0)
 #define OBJ_UNARY(m) do { if (rt_val_is_obj(a)) { rt_val r_ = obj_unary_val(a, rt_wk(m)); if (!rt_val_is_dummy(r_)) return r_; } } while (0)
+#define PY_BINOP(op_, iop_) do { if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) { int pop_ = (rt_val_is_pyobj(a) && rt_aug_on && aug_same(a, rt_aug_a) && aug_same(b, rt_aug_b)) ? (iop_) : (op_); return rt_pybridge_ops->binop(pop_, a, b); } } while (0)
 
 /* | & - ^ with a keys() / items() view on either side (dictviews_or, _PyDictView_Intersect, dictviews_sub, dictviews_xor): the result is a set and
  * the other operand is any iterable; a values() view has no such operators. */
@@ -579,6 +602,7 @@ static _Noreturn void concat_error(const char *what, rt_val b)
 rt_val rt_val_add(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_add(a, b);
+    PY_BINOP(RT_PYOP_ADD, RT_PYOP_IADD);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->add(a, b);
     OBJ_BINOP(RT_WK_ADD, RT_WK_RADD);
@@ -593,6 +617,7 @@ rt_val rt_val_add(rt_val a, rt_val b)
 rt_val rt_val_append(rt_val a, rt_val b)
 {
     if (rt_val_is_str(a) && rt_val_is_str(b)) return rt_val_str(rt_str_append(*rt_val_str_ptr(a), *rt_val_str_ptr(b)));
+    if (rt_val_is_pyobj(a) && rt_pybridge_ops) return rt_pybridge_ops->binop(RT_PYOP_IADD, a, b);
     if (rt_val_is_obj(a)) {
         rt_val r = obj_iadd_val(a, b);
         if (!rt_val_is_dummy(r)) return r;
@@ -603,6 +628,7 @@ rt_val rt_val_append(rt_val a, rt_val b)
 rt_val rt_val_sub(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_sub(a, b);
+    PY_BINOP(RT_PYOP_SUB, RT_PYOP_ISUB);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->sub(a, b);
     if (rt_val_is_set(a) && rt_val_is_set(b)) return rt_set_ops->binop('-', a, b);
@@ -621,6 +647,7 @@ static rt_val repeat_seq(rt_val seq, rt_int n)
 rt_val rt_val_mul(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_mul(a, b);
+    PY_BINOP(RT_PYOP_MUL, RT_PYOP_IMUL);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->mul(a, b);
     OBJ_BINOP(RT_WK_MUL, RT_WK_RMUL);
@@ -642,6 +669,7 @@ rt_val rt_val_mul(rt_val a, rt_val b)
 rt_val rt_val_truediv(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_val_float(rt_num_truediv(a, b));
+    PY_BINOP(RT_PYOP_TRUEDIV, RT_PYOP_ITRUEDIV);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->truediv(a, b);
     OBJ_BINOP(RT_WK_TRUEDIV, RT_WK_RTRUEDIV);
@@ -651,6 +679,7 @@ rt_val rt_val_truediv(rt_val a, rt_val b)
 rt_val rt_val_floordiv(rt_val a, rt_val b)
 {
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_floordiv(a, b);
+    PY_BINOP(RT_PYOP_FLOORDIV, RT_PYOP_IFLOORDIV);
     OBJ_BINOP(RT_WK_FLOORDIV, RT_WK_RFLOORDIV);
     unsupported_op("//", a, b);
 }
@@ -660,12 +689,14 @@ rt_val rt_val_mod(rt_val a, rt_val b)
     if (IS_NUM(a) && IS_NUM(b)) return rt_num_mod(a, b);
     if (rt_val_is_str(a)) return rt_val_str(rt_str_format(*rt_val_str_ptr(a), b));
     if (RT_BYTES_P(a)) return rt_bytes_ops->format(a, b);
+    PY_BINOP(RT_PYOP_MOD, RT_PYOP_IMOD);
     OBJ_BINOP(RT_WK_MOD, RT_WK_RMOD);
     unsupported_op("%", a, b);
 }
 
 rt_val rt_val_pow(rt_val a, rt_val b)
 {
+    PY_BINOP(RT_PYOP_POW, RT_PYOP_IPOW);
     if (IS_NUM(a) && IS_NUM(b)) {
         bool intpath = !(rt_val_is_float(a) || rt_val_is_float(b)) && (rt_val_is_big(b) ? !rt_val_big_ptr(b)->neg : rt_val_i48(b) >= 0);
         if (!intpath) {
@@ -687,6 +718,7 @@ rt_val rt_val_pow(rt_val a, rt_val b)
 rt_val rt_val_shl(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_shl(a, b);
+    PY_BINOP(RT_PYOP_LSHIFT, RT_PYOP_ILSHIFT);
     OBJ_BINOP(RT_WK_LSHIFT, RT_WK_RLSHIFT);
     unsupported_op("<<", a, b);
 }
@@ -694,6 +726,7 @@ rt_val rt_val_shl(rt_val a, rt_val b)
 rt_val rt_val_shr(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_shr(a, b);
+    PY_BINOP(RT_PYOP_RSHIFT, RT_PYOP_IRSHIFT);
     OBJ_BINOP(RT_WK_RSHIFT, RT_WK_RRSHIFT);
     unsupported_op(">>", a, b);
 }
@@ -701,6 +734,7 @@ rt_val rt_val_shr(rt_val a, rt_val b)
 rt_val rt_val_and(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_and(a, b);
+    PY_BINOP(RT_PYOP_AND, RT_PYOP_IAND);
     if (rt_val_is_set(a) && rt_val_is_set(b)) return rt_set_ops->binop('&', a, b);
     OBJ_BINOP(RT_WK_AND, RT_WK_RAND);
     VIEW_BINOP('&', true);
@@ -709,6 +743,7 @@ rt_val rt_val_and(rt_val a, rt_val b)
 /* a @ b: only instances answer (__matmul__, then the right operand's __rmatmul__); every other operand type is a TypeError, as in CPython. */
 rt_val rt_val_matmul(rt_val a, rt_val b)
 {
+    PY_BINOP(RT_PYOP_MATMUL, RT_PYOP_IMATMUL);
     OBJ_BINOP(RT_WK_MATMUL, RT_WK_RMATMUL);
     unsupported_op("@", a, b);
 }
@@ -716,6 +751,7 @@ rt_val rt_val_matmul(rt_val a, rt_val b)
 /* a @= b: the instance's __imatmul__ first (PyNumber_InPlaceMatrixMultiply), then the plain operator; the error text says @= */
 rt_val rt_val_imatmul(rt_val a, rt_val b)
 {
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->binop(RT_PYOP_IMATMUL, a, b);
     if (rt_val_is_obj(a)) {
         rt_val r;
         if (rt_obj_special_nm(a, rt_wk(RT_WK_IMATMUL), &b, 1, &r) && !rt_is_not_impl_obj(r)) return r;
@@ -727,6 +763,7 @@ rt_val rt_val_imatmul(rt_val a, rt_val b)
 rt_val rt_val_xor(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_xor(a, b);
+    PY_BINOP(RT_PYOP_XOR, RT_PYOP_IXOR);
     if (rt_val_is_set(a) && rt_val_is_set(b)) return rt_set_ops->binop('^', a, b);
     OBJ_BINOP(RT_WK_XOR, RT_WK_RXOR);
     VIEW_BINOP('^', true);
@@ -736,6 +773,7 @@ rt_val rt_val_xor(rt_val a, rt_val b)
 rt_val rt_val_or(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_or(a, b);
+    PY_BINOP(RT_PYOP_OR, RT_PYOP_IOR);
     if (rt_val_is_set(a) && rt_val_is_set(b)) return rt_set_ops->binop('|', a, b);
     if (rt_val_is_dict(a) && rt_val_is_dict(b)) {                 /* dict | dict */
         rt_dict *r = rt_dict_new_cap(rt_val_dict_ptr(a)->len + rt_val_dict_ptr(b)->len);
@@ -772,13 +810,14 @@ static _Noreturn void bad_unary(const char *op, rt_val a)
     rt_fail_fmt("TypeError", "bad operand type for unary %s: '%s'", op, tag_name(a));
 }
 
-rt_val rt_val_neg(rt_val a) { if (IS_NUM(a)) return rt_num_neg(a); if (rt_val_is_complex(a)) return rt_complex_ops->neg(rt_val_complex_ptr(a)); OBJ_UNARY(RT_WK_NEG); bad_unary("-", a); }
-rt_val rt_val_pos(rt_val a) { if (rt_val_is_bool(a)) return rt_val_int(rt_val_i48(a)); if (IS_NUM(a)) return a; if (rt_val_is_complex(a)) return rt_complex_ops->pos(rt_val_complex_ptr(a)); OBJ_UNARY(RT_WK_POS); bad_unary("+", a); }
-rt_val rt_val_invert(rt_val a) { if (IS_INTLIKE(a)) return rt_val_is_big(a) ? rt_big_invert(a) : rt_val_int(~rt_val_i48(a)); OBJ_UNARY(RT_WK_INVERT); bad_unary("~", a); }
+rt_val rt_val_neg(rt_val a) { if (IS_NUM(a)) return rt_num_neg(a); if (rt_val_is_pyobj(a) && rt_pybridge_ops) return rt_pybridge_ops->unary(RT_PYU_NEG, a); if (rt_val_is_complex(a)) return rt_complex_ops->neg(rt_val_complex_ptr(a)); OBJ_UNARY(RT_WK_NEG); bad_unary("-", a); }
+rt_val rt_val_pos(rt_val a) { if (rt_val_is_bool(a)) return rt_val_int(rt_val_i48(a)); if (IS_NUM(a)) return a; if (rt_val_is_pyobj(a) && rt_pybridge_ops) return rt_pybridge_ops->unary(RT_PYU_POS, a); if (rt_val_is_complex(a)) return rt_complex_ops->pos(rt_val_complex_ptr(a)); OBJ_UNARY(RT_WK_POS); bad_unary("+", a); }
+rt_val rt_val_invert(rt_val a) { if (IS_INTLIKE(a)) return rt_val_is_big(a) ? rt_big_invert(a) : rt_val_int(~rt_val_i48(a)); if (rt_val_is_pyobj(a) && rt_pybridge_ops) return rt_pybridge_ops->unary(RT_PYU_INVERT, a); OBJ_UNARY(RT_WK_INVERT); bad_unary("~", a); }
 
 rt_val rt_val_abs(rt_val a)
 {
     if (IS_NUM(a)) return rt_num_abs(a);
+    if (rt_val_is_pyobj(a) && rt_pybridge_ops) return rt_pybridge_ops->unary(RT_PYU_ABS, a);
     if (rt_val_is_complex(a)) return rt_complex_ops->abs_val(rt_val_complex_ptr(a));
     OBJ_UNARY(RT_WK_ABS);
     rt_fail_fmt("TypeError", "bad operand type for abs(): '%s'", tag_name(a));
@@ -801,6 +840,8 @@ rt_int rt_val_len(rt_val a)
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: return rt_val_bytes_ptr(a)->len;
     case RT_T_OBJ: return rt_obj_len(a);
     case RT_T_CLASS: return rt_obj_len(a);
+    case RT_T_PYOBJ: if (rt_pybridge_ops) return rt_pybridge_ops->len(a);
+        /* fall through */
     default: rt_fail_fmt("TypeError", "object of type '%s' has no len()", tag_name(a));
     }
 }
@@ -858,6 +899,8 @@ rt_val rt_val_getitem(rt_val x, rt_val i)
         return rt_class_getitem(x, i);
     }
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: return rt_bytes_ops->getitem(x, i);
+    case RT_T_PYOBJ: if (rt_pybridge_ops) return rt_pybridge_ops->getitem(x, i);
+        /* fall through */
     default: rt_fail_fmt("TypeError", "'%s' object is not subscriptable", tag_name(x));
     }
 }
@@ -874,6 +917,8 @@ void rt_val_setitem(rt_val x, rt_val i, rt_val v)
     case RT_T_DICT: rt_dict_set(rt_val_dict_ptr(x), i, v); return;
     case RT_T_OBJ: rt_obj_setitem(x, i, v); return;
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: rt_bytes_ops->setitem(x, i, v); return;
+    case RT_T_PYOBJ: if (rt_pybridge_ops) { rt_pybridge_ops->setitem(x, i, v); return; }
+        /* fall through */
     default: rt_fail_fmt("TypeError", "'%s' object does not support item assignment", tag_name(x));
     }
 }
@@ -890,6 +935,8 @@ void rt_val_delitem(rt_val x, rt_val i)
     case RT_T_DICT: rt_dict_delete(rt_val_dict_ptr(x), i); return;
     case RT_T_OBJ: rt_obj_delitem(x, i); return;
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: rt_bytes_ops->delitem(x, i); return;
+    case RT_T_PYOBJ: if (rt_pybridge_ops) { rt_pybridge_ops->delitem(x, i); return; }
+        /* fall through */
     case RT_T_STR: case RT_T_TUPLE: case RT_T_SET: case RT_T_RANGE:   /* CPython words it by whether the key is an index */
         if (IS_INTLIKE(i)) rt_fail_fmt("TypeError", "'%s' object doesn't support item deletion", tag_name(x));
         rt_fail_fmt("TypeError", "'%s' object does not support item deletion", tag_name(x));
@@ -907,6 +954,7 @@ void slice_bound(rt_val v, bool *has, int64_t *out, bool is_range)
 
 rt_val rt_val_slice(rt_val x, rt_val a, rt_val b, rt_val c)
 {
+    if (rt_val_is_pyobj(x) && rt_pybridge_ops) return rt_pybridge_ops->slice(x, a, b, c);
     if (rt_val_is_dict(x)) {
         rt_str ra = rt_val_repr(a), rb = rt_val_repr(b), rc = rt_val_repr(c);
         size_t mark = g_sb.len;
@@ -992,6 +1040,7 @@ static rt_list *slice_source(rt_val v)
 
 void rt_val_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v)
 {
+    if (rt_val_is_pyobj(x) && rt_pybridge_ops) { rt_pybridge_ops->setslice(x, a, b, c, v, false); return; }
     if (rt_val_is_obj(x)) {
         rt_val args[2] = { rt_slice_new(a, b, c), v }, r;
         if (obj_dunder_nm(x, rt_wk(RT_WK_SETITEM), args, 2, &r)) return;
@@ -1014,6 +1063,7 @@ void rt_val_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v)
 
 void rt_val_delslice(rt_val x, rt_val a, rt_val b, rt_val c)
 {
+    if (rt_val_is_pyobj(x) && rt_pybridge_ops) { rt_pybridge_ops->setslice(x, a, b, c, rt_val_none(), true); return; }
     if (rt_val_is_obj(x)) {
         rt_val sl = rt_slice_new(a, b, c), r;
         if (obj_dunder_nm(x, rt_wk(RT_WK_DELITEM), &sl, 1, &r)) return;
@@ -1068,6 +1118,8 @@ rt_bool rt_val_contains(rt_val c, rt_val item)
     case RT_T_BYTES: case RT_T_BYTEARRAY: case RT_T_MEMVIEW: return rt_bytes_ops->contains(c, item);
     case RT_T_SET: return rt_set_ops->has(rt_val_set_ptr(c), item);
     case RT_T_RANGE: return range_contains(rt_val_range_ptr(c), item);
+    case RT_T_PYOBJ: if (rt_pybridge_ops) return rt_pybridge_ops->contains(c, item);
+        rt_fail("RuntimeError", "pybridge not initialized");
     case RT_T_STR:
         if (!rt_val_is_str(item)) rt_fail_fmt("TypeError", "'in <string>' requires string as left operand, not %s", tag_name(item));
         return rt_str_in(*rt_val_str_ptr(item), *rt_val_str_ptr(c));
@@ -1300,6 +1352,14 @@ static void repr_val(rt_val v)
         repr_val(rt_val_bound_ptr(v)->self);
         sb_putc('>');
         return;
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) {
+            rt_str s = rt_pybridge_ops->to_repr(v);
+            sb_put(s.p, (size_t)s.len);
+        } else {
+            sb_puts("<pyobj>");
+        }
+        return;
     }
 }
 
@@ -1328,6 +1388,9 @@ rt_str rt_val_to_str(rt_val a)
         }
         return rt_val_repr(a);
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->to_str(a);
+        return RT_STR("<pyobj>");
     case RT_T_DICT:
         if (rt_val_dict_ptr(a)->proxy) {
             rt_val_dict_ptr(a)->proxy = false; /* str() of a mappingproxy is the repr of the mapping, without the wrapper */
@@ -1349,7 +1412,7 @@ void rt_write_val(rt_val a)
     case RT_T_FLOAT: rt_write_float(rt_val_flt(a)); return;
     case RT_T_BOOL: rt_write_bool(rt_val_i48(a) != 0); return;
     case RT_T_NONE: rt_write(RT_STR("None")); return;
-    case RT_T_OBJ: case RT_T_CLASS: rt_write(rt_val_to_str(a)); return;
+    case RT_T_OBJ: case RT_T_CLASS: case RT_T_PYOBJ: rt_write(rt_val_to_str(a)); return;
     case RT_T_DICT:
         if (rt_val_dict_ptr(a)->proxy) { rt_write(rt_val_to_str(a)); return; }
         /* fall through */
@@ -1620,6 +1683,8 @@ rt_val rt_val_call_method(rt_val recv, const char *name, rt_val *args, int64_t n
 
 rt_val rt_val_call_method_nm(rt_val recv, const rt_name *nm, rt_val *args, int64_t nargs)
 {
+    if (rt_val_is_pyobj(recv) && rt_pybridge_ops)
+        return rt_pybridge_ops->call_method(recv, nm, args, nargs);
     if (rt_val_is_obj(recv) || rt_val_is_class(recv) || rt_val_is_func(recv) || rt_val_is_bound(recv))
         return rt_obj_call_method(recv, nm, args, nargs);
     if (!bm_tab_ready) bm_tab_init();

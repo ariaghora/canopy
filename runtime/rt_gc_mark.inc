@@ -102,7 +102,7 @@ static void gc_mark_large(uintptr_t addr)
 
 static void gc_mark_ptr(uintptr_t addr)
 {
-    if ((addr >> 49) == 1u) addr &= (uintptr_t)RT_PTR_MASK;
+    if (((addr >> 48) - 2u) <= 2u) addr &= (uintptr_t)RT_PTR_MASK;
     if (addr < gc_mark_min || addr >= gc_mark_max) return;
     if (gc_flat_complete && gc_mark_fbits) {
         uintptr_t foff = addr - gc_flat_base;
@@ -209,7 +209,7 @@ static void gc_scan_range(const void *base, size_t size)
         for (size_t i = 0; i < n; i++) {
             uintptr_t w;
             memcpy(&w, p + i * sizeof(uintptr_t), sizeof w);
-            if ((w >> 49) == 1u) w &= (uintptr_t)RT_PTR_MASK;
+            if (((w >> 48) - 2u) <= 2u) w &= (uintptr_t)RT_PTR_MASK;
             if (w - lo >= span) continue;
             uintptr_t foff = w - fbase;
             if (foff < fspan) {
@@ -232,7 +232,7 @@ static void gc_scan_range(const void *base, size_t size)
     for (size_t i = 0; i < n; i++) {
         uintptr_t w;
         memcpy(&w, p + i * sizeof(uintptr_t), sizeof w);
-        if ((w >> 49) == 1u) w &= (uintptr_t)RT_PTR_MASK;
+        if (((w >> 48) - 2u) <= 2u) w &= (uintptr_t)RT_PTR_MASK;
         if (w - lo < span) gc_mark_ptr(w);
     }
 }

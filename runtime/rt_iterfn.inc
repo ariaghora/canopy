@@ -124,6 +124,7 @@ static rt_bool iter_next_ext(rt_iter *it, rt_val *out, rt_val *fill)
     switch (it->kind) {
     case RT_IT_OBJ: return rt_obj_iter_next(it, out);
     case RT_IT_BYTES: return rt_bytes_iter_next(it, out);
+    case RT_IT_PYOBJ: return rt_pybridge_ops ? rt_pybridge_ops->iter_next(it, out) : false;
     case RT_IT_RANGE_BIG:
         if (it->pos < it->n) { *out = rt_pint_to_val(rt_rng_big_at(rt_val_to_pint(it->u.bs[0]), rt_val_to_pint(it->u.bs[1]), (uint64_t)it->pos)); it->pos++; return true; }
         it->kind = RT_IT_DONE;
