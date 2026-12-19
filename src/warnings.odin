@@ -77,7 +77,6 @@ W_Func :: struct {
 	name:      u32,
 	label:     string, // "f", "C.m", "C.__init__"
 	is_method: bool,
-	class_id:  int, // -1 for a module function
 	params:    []W_Param,
 	ret:       ^WType, // nil when unannotated
 	ret_pos:   u32,
@@ -126,10 +125,6 @@ W_Scope :: struct {
 	owner: u32,
 }
 
-W_Method_Node :: struct {
-	node: u32,
-	cid:  int,
-}
 
 W_Diag_Kind :: enum u8 {
 	Annotation,
@@ -183,7 +178,6 @@ w_func_return_value: map[u32]bool // Func_Def position -> every call's checker r
 w_func_ret_loose:  map[u32]bool // Func_Def position -> the function can return a contradicting/unknown value
 w_analysis_changed: bool
 w_module_nodes:   [dynamic]u32
-w_method_nodes:   [dynamic]W_Method_Node
 w_cur_state:      ^W_Func_State
 w_init_id:        u32
 
@@ -1609,7 +1603,6 @@ w_build_func :: proc(node: u32, cid: int, label: string) -> ^W_Func {
 	f.name = nodes[node].a
 	f.label = label
 	f.is_method = cid >= 0
-	f.class_id = cid
 	f.params = ps
 	if nodes[node].d != 0 {
 		f.ret = w_annotation(nodes[node].d)
@@ -1650,7 +1643,6 @@ w_build_classes_and_funcs :: proc() {
 					mf := w_build_func(member, cid, label)
 					w_methods[w_field_key(cid, mname)] = mf
 					w_method_of_node[member] = mf
-					append(&w_method_nodes, W_Method_Node{node = member, cid = cid})
 				}
 			}
 		} else if nd.kind == .Import {
@@ -2115,6 +2107,32 @@ w_node_arbitrary :: proc(n: u32) -> bool {
 	return true
 }
 
+w_mark_method_return_value :: proc(fn: ^W_Func) {
+	if fn.is_method {
+		pos := nodes[fn.node].pos
+		if !w_func_return_value[pos] {
+			w_func_return_value[pos] = true
+			w_analysis_changed = true
+		}
+	}
+}
+
+w_loosen_call_args :: proc(nd: Node) {
+	for arg in list_get(nd.b) {
+		shape := w_value_alias_shape(w_expr(arg))
+		if shape != nil {
+			w_mark_loose(shape)
+		}
+	}
+	kws := list_get(nd.c)
+	for i := 1; i < len(kws); i += 2 {
+		shape := w_value_alias_shape(w_expr(kws[i]))
+		if shape != nil {
+			w_mark_loose(shape)
+		}
+	}
+}
+
 w_check_one_param :: proc(fn: ^W_Func, pi: int, arg: u32, vt: ^WType) -> bool {
 	p := fn.params[pi]
 	if p.ann == nil {
@@ -2134,13 +2152,7 @@ w_check_one_param :: proc(fn: ^W_Func, pi: int, arg: u32, vt: ^WType) -> bool {
 				w_mark_loose(p.ann)
 			}
 			w_note_plan(&w_plan_arg_width, nodes[arg].pos)
-			if fn.is_method {
-				pos := nodes[fn.node].pos
-				if !w_func_return_value[pos] {
-					w_func_return_value[pos] = true
-					w_analysis_changed = true
-				}
-			}
+			w_mark_method_return_value(fn)
 			return true
 		}
 		if w_is_container_kind(p.ann.kind) && vt != nil && w_is_container_kind(vt.kind) {
@@ -2153,13 +2165,7 @@ w_check_one_param :: proc(fn: ^W_Func, pi: int, arg: u32, vt: ^WType) -> bool {
 			if w_is_container_kind(p.ann.kind) {
 				w_mark_loose(p.ann)
 			}
-			if fn.is_method {
-				pos := nodes[fn.node].pos
-				if !w_func_return_value[pos] {
-					w_func_return_value[pos] = true
-					w_analysis_changed = true
-				}
-			}
+			w_mark_method_return_value(fn)
 			return w_node_arbitrary(arg)
 		}
 		return false
@@ -2173,13 +2179,7 @@ w_check_one_param :: proc(fn: ^W_Func, pi: int, arg: u32, vt: ^WType) -> bool {
 	if shape != nil {
 		w_mark_loose(shape)
 	}
-	if fn.is_method {
-		pos := nodes[fn.node].pos
-		if !w_func_return_value[pos] {
-			w_func_return_value[pos] = true
-			w_analysis_changed = true
-		}
-	}
+	w_mark_method_return_value(fn)
 	return true
 }
 
@@ -2754,19 +2754,7 @@ w_check_call :: proc(n: u32) -> ^WType {
 			w_check_container_method(rshape, intern_get(name), nd)
 		} else {
 			// A method resolved by name at run time may mutate a container passed to it.
-			for arg in list_get(nd.b) {
-				shape := w_value_alias_shape(w_expr(arg))
-				if shape != nil {
-					w_mark_loose(shape)
-				}
-			}
-			kws := list_get(nd.c)
-			for i := 1; i < len(kws); i += 2 {
-				shape := w_value_alias_shape(w_expr(kws[i]))
-				if shape != nil {
-					w_mark_loose(shape)
-				}
-			}
+			w_loosen_call_args(nd)
 		}
 		return w_builtin_method_result(recv, name)
 	}
@@ -2801,19 +2789,7 @@ w_check_call :: proc(n: u32) -> ^WType {
 			return w_instance_type(cid)
 		}
 		if _, is_var := w_lookup_var_opt(cn.a); is_var {
-			for arg in list_get(nd.b) {
-				shape := w_value_alias_shape(w_expr(arg))
-				if shape != nil {
-					w_mark_loose(shape)
-				}
-			}
-			kws := list_get(nd.c)
-			for i := 1; i < len(kws); i += 2 {
-				shape := w_value_alias_shape(w_expr(kws[i]))
-				if shape != nil {
-					w_mark_loose(shape)
-				}
-			}
+			w_loosen_call_args(nd)
 			return wn_unknown
 		}
 		switch name_text {
@@ -2846,19 +2822,7 @@ w_check_call :: proc(n: u32) -> ^WType {
 		return wn_unknown
 	}
 	_ = w_expr(callee)
-	for arg in list_get(nd.b) {
-		shape := w_value_alias_shape(w_expr(arg))
-		if shape != nil {
-			w_mark_loose(shape)
-		}
-	}
-	kws := list_get(nd.c)
-	for i := 1; i < len(kws); i += 2 {
-		shape := w_value_alias_shape(w_expr(kws[i]))
-		if shape != nil {
-			w_mark_loose(shape)
-		}
-	}
+	w_loosen_call_args(nd)
 	return wn_unknown
 }
 
@@ -3364,7 +3328,6 @@ w_run_pass :: proc() {
 	w_diags = make([dynamic]W_Diag, 0, 8, context.allocator)
 	w_diag_keys = make(map[u64]bool, 16)
 	w_module_nodes = make([dynamic]u32, 0, 32, context.allocator)
-	w_method_nodes = make([dynamic]W_Method_Node, 0, 16, context.allocator)
 	w_math_aliases = make(map[u32]bool, 4)
 	w_math_consts = make(map[u32]bool, 8)
 	w_math_fns = make(map[u32]Math_Fn, 8)
