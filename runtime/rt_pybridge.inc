@@ -695,7 +695,8 @@ static PyObject *pyb_rt_to_py(rt_val v, int depth)
         rt_set *s = rt_val_set_ptr(v);
         PyObject *ps = s->frozen ? PyFrozenSet_New(NULL) : PySet_New(NULL);
         if (!ps) return NULL;
-        for (int64_t i = 0; i < s->cap; i++) {
+        int64_t cap = s->table ? (s->mask + 1) : 0;
+        for (int64_t i = 0; i < cap; i++) {
             rt_val k = s->table[i].key;
             if (rt_val_is_set_null(k) || rt_val_is_dummy(k)) continue;
             PyObject *pk = pyb_rt_to_py(k, depth + 1);
