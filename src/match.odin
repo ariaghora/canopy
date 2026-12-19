@@ -397,14 +397,6 @@ pm_mapping :: proc(pos: u32, subj: u32, names: ^[dynamic]u32) -> Pm_Pat {
 	return Pm_Pat{test = test}
 }
 
-// The sub-pattern at the current token, matched against the attribute `attr` of the subject.
-pm_attr_pat :: proc(pos: u32, subj: u32, attr: u32, names: ^[dynamic]u32) -> u32 {
-	h := p_hidden_id()
-	pat := pm_pattern(h, names)
-	has := pm_call(pos, "hasattr", pm_name(pos, subj), p_mk(.Str_Lit, pos, attr))
-	value := p_mk(.Attribute, pos, pm_name(pos, subj), attr)
-	return pm_and(pos, has, pm_sub(pos, pat, h, value))
-}
 
 // `C(` was seen: the class pattern with the current token on the `(`.
 pm_class :: proc(pos: u32, subj: u32, cls: u32, names: ^[dynamic]u32) -> Pm_Pat {

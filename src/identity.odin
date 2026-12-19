@@ -14,9 +14,9 @@ element of a list of instances, an instance field that only holds instances, ...
 same object as an int, and two objects are compared by identity.
 
 The analysis is whole-program, flow-insensitive and sound by construction: every location starts at "holds nothing caching-sensitive"
-and grows by what is stored into it; anything it does not understand is "may hold one" (ID_PRIM). An abstract value has three bits:
-ID_S: the value itself may be an int, float, str or tuple; ID_E1: an element of it (a list, dict, set item) may be one; ID_E2: something
-deeper may be one. Locations: every variable symbol (assignments, for / comprehension targets, parameters), every parameter (the
+and grows by what is stored into it; anything it does not understand is "may hold one" (ID_PRIM). An abstract value has five bits:
+ID_S: the value itself may be an int, float, str or tuple; ID_E1..ID_E4: nested elements (list, dict, set items) up to depth 4 may be
+one (saturating at ID_E4). Locations: every variable symbol (assignments, for / comprehension targets, parameters), every parameter (the
 arguments of every call that can reach it, the defaults), every return (per function), every attribute name (all stores to
 `o.name`, class bodies, setattr with a constant name), and one global value for everything stored into a container by a
 mutation (`xs.append(v)`, `d[k] = v`, any method call argument, `setattr` with a computed name). A function that is used as a

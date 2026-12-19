@@ -379,14 +379,6 @@ tu_cache_key_finish :: proc(base_ctx: sha2.Context_256, text: string) -> string 
 	return rt_hex(digest[:16])
 }
 
-// Cache key for one generated Python module translation unit (`tu-...`). Generated C includes only rt.h.
-tu_cache_key :: proc(fp, rt_dir: string, embedded: bool, flags: []string, text: string) -> (key: string, ok: bool) {
-	base_ctx, init_ok := tu_cache_key_init(fp, rt_dir, embedded, flags)
-	if !init_ok {
-		return "", false
-	}
-	return tu_cache_key_finish(base_ctx, text), true
-}
 
 // Cache key for one standalone runtime translation unit (`rt-...`) using pre-loaded rt.h and rt_internal.h bytes.
 rt_unit_cache_key_with_headers :: proc(
@@ -422,15 +414,6 @@ rt_unit_cache_key_with_headers :: proc(
 	return rt_hex(digest[:16]), true
 }
 
-// Cache key for one standalone runtime translation unit (`rt-...`). Hashes rt.h, rt_internal.h, and the unit's deps.
-rt_unit_cache_key :: proc(fp, rt_dir: string, embedded: bool, flags: []string, unit: Rt_Unit) -> (key: string, ok: bool) {
-	rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded)
-	rt_ih, ih_ok := rt_file_bytes("rt_internal.h", rt_dir, embedded)
-	if !h_ok || !ih_ok {
-		return "", false
-	}
-	return rt_unit_cache_key_with_headers(fp, rt_dir, embedded, flags, unit, rt_h, rt_ih)
-}
 
 // O(1) lookup index over the files in the cache folder, keyed by `<kind>-<key>`.
 Cache_Index :: map[string][dynamic]string
@@ -461,18 +444,6 @@ cache_index_build :: proc(dir: string) -> Cache_Index {
 	return idx
 }
 
-// The names of the files in the cache folder (none when it cannot be read).
-cache_names :: proc(dir: string) -> []string {
-	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
-	if err != nil {
-		return nil
-	}
-	names := make([]string, len(infos))
-	for fi, i in infos {
-		names[i] = fi.name
-	}
-	return names
-}
 
 // Remove all but the newest `keep` of `entries`.
 cache_trim :: proc(dir: string, entries: []os.File_Info, keep: int) {
@@ -537,26 +508,6 @@ cache_lookup_indexed :: proc(
 	return nil, false
 }
 
-// The bytes of the entry `<kind>-<key>-<hash>.o` among `names` (the file names of `dir`), checked against the hash in
-// its name. A damaged entry is deleted. A hit makes the entry the newest, so that pruning keeps what builds use.
-cache_lookup :: proc(dir: string, names: []string, kind, key: string) -> (object: []byte, ok: bool) {
-	prefix := strings.concatenate({kind, "-", key, "-"})
-	for name in names {
-		if !strings.has_prefix(name, prefix) || !strings.has_suffix(name, ".o") {
-			continue
-		}
-		want := name[len(prefix):len(name) - 2]
-		path := strings.concatenate({dir, "/", name})
-		data, read_err := os.read_entire_file(path, context.allocator)
-		if read_err == nil && len(data) > 0 && len(want) == 64 && rt_sha256_hex(data) == want {
-			now := time.now()
-			_ = os.change_times(path, now, now)
-			return data, true
-		}
-		_ = os.remove(path)
-	}
-	return nil, false
-}
 
 // Keep the newest RT_CACHE_KEEP runtime entries and the newest TU_CACHE_KEEP module entries; remove temporary files
 // that a crashed run left more than a day ago.

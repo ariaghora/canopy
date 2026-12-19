@@ -10,8 +10,6 @@ import "core:fmt"
 Module_Kind :: enum u8 {
 	None,
 	Math,
-	Sys,
-	Typing,
 	Native, // a native core (src/native.odin): `Ck_Mod_Alias.native` is its interned name
 }
 
