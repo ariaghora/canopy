@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -25,12 +26,40 @@ import portable_cc as pc  # noqa: E402
 
 FLAGS = ["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O2"]
 
+EXT_UNITS = {
+    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"]),
+    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"]),
+}
+
+
+def resolve_pkg(pkg_name: str, fallback_libs: list[str]) -> tuple[list[str], list[str]]:
+    cflags: list[str] = []
+    libs: list[str] = []
+    try:
+        r = subprocess.run(["pkg-config", "--cflags", pkg_name], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            cflags = r.stdout.split()
+        r = subprocess.run(["pkg-config", "--libs", pkg_name], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            libs = r.stdout.split()
+    except OSError:
+        pass
+    return cflags, (libs if libs else list(fallback_libs))
+
+
+EXT_FLAGS = {stem: resolve_pkg(pkg, fb) for stem, (_, _, pkg, fb) in EXT_UNITS.items()}
+
 
 def build_and_run(cc: str, rt_obj: Path, it: pc.Item) -> str:
     """"" for a program that compiled and matched python3, else a one-line reason."""
     assert it.dir is not None
     exe = it.dir / "bin"
-    c = pc.run([cc, *FLAGS, f"-I{ROOT / 'runtime'}", str(it.dir / "prog.c"), str(rt_obj), "-lm", "-o", str(exe)], 300)
+    prog_src = (it.dir / "prog.c").read_text("utf-8", "replace")
+    extra_libs: list[str] = []
+    for stem, (marker, _, _, _) in EXT_UNITS.items():
+        if marker in prog_src:
+            extra_libs.extend(EXT_FLAGS[stem][1])
+    c = pc.run([cc, *FLAGS, f"-I{ROOT / 'runtime'}", str(it.dir / "prog.c"), str(rt_obj), "-lm", *extra_libs, "-o", str(exe)], 300)
     if c.rc != 0:
         return f"COMPILE {it.ident}: " + c.err.decode("utf-8", "replace").strip()[:400]
     r = pc.run([str(exe), *it.args], 60, cwd=it.dir)
@@ -64,11 +93,18 @@ def main() -> int:
     if r.rc != 0:
         print("runtime/rt.c did not compile:\n" + r.err.decode("utf-8", "replace")[:1500])
         return 1
+    ext_defines = [f"-D{macro}" for (_, macro, _, _) in EXT_UNITS.values()]
+    ext_cflags = [flag for (cf, _) in EXT_FLAGS.values() for flag in cf]
+    r_ext = pc.run([args.cc, *FLAGS, *ext_defines, *ext_cflags, f"-I{ROOT / 'runtime'}", "-fsyntax-only", str(ROOT / "runtime" / "rt.c")], 300)
+    if r_ext.rc != 0:
+        print("runtime/rt.c (with ext units) did not compile:\n" + r_ext.err.decode("utf-8", "replace")[:1500])
+        return 1
     rt_srcs = sorted((ROOT / "runtime").glob("rt_*.c"))
     rt_objs: list[Path] = []
     def compile_rt(src: Path) -> tuple[Path, pc.Run]:
         obj = work / (src.stem + ".o")
-        return obj, pc.run([args.cc, *FLAGS, f"-I{ROOT / 'runtime'}", "-c", str(src), "-o", str(obj)], 300)
+        cflags = EXT_FLAGS[src.stem][0] if src.stem in EXT_FLAGS else []
+        return obj, pc.run([args.cc, *FLAGS, *cflags, f"-I{ROOT / 'runtime'}", "-c", str(src), "-o", str(obj)], 300)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
         for obj, res in ex.map(compile_rt, rt_srcs):
             if res.rc != 0:

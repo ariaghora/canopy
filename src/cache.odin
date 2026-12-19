@@ -119,6 +119,70 @@ RT_UNITS := [?]Rt_Unit {
 	{"rt_core_binascii", "rt_core_binascii.c", {"rt_core_binascii.c", "rt_core_binascii.inc"}},
 }
 
+// One optional runtime translation unit backed by an external system/Homebrew library.
+// Compiled and linked ONLY when `native_mod` is referenced in `em_native_mods`.
+Ext_Rt_Unit :: struct {
+	unit:          Rt_Unit,
+	native_mod:    string,
+	define:        string,
+	pkg_name:      string,
+	fallback_libs: []string,
+}
+
+EXT_RT_UNITS := [?]Ext_Rt_Unit {
+	{
+		unit          = {"rt_core_sqlite3", "rt_core_sqlite3.c", {"rt_core_sqlite3.c", "rt_core_sqlite3.inc"}},
+		native_mod    = "_sqlite3",
+		define        = "CANOPY_WITH_SQLITE3",
+		pkg_name      = "sqlite3",
+		fallback_libs = {"-lsqlite3"},
+	},
+	{
+		unit          = {"rt_core_pyexpat", "rt_core_pyexpat.c", {"rt_core_pyexpat.c", "rt_core_pyexpat.inc"}},
+		native_mod    = "pyexpat",
+		define        = "CANOPY_WITH_PYEXPAT",
+		pkg_name      = "expat",
+		fallback_libs = {"-lexpat"},
+	},
+}
+
+Ext_Lib_Flags :: struct {
+	cflags: []string,
+	libs:   []string,
+}
+
+// Resolve compile and link flags for `pkg_name` via `pkg-config`, falling back to `fallback_libs`.
+ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string) -> Ext_Lib_Flags {
+	res := Ext_Lib_Flags{}
+	if state, out, _, err := os.process_exec(os.Process_Desc{command = {"pkg-config", "--cflags", pkg_name}}, context.allocator); err == nil && state.exit_code == 0 {
+		text := strings.trim_space(string(out))
+		if text != "" {
+			res.cflags = strings.fields(text)
+		}
+	}
+	if state, out, _, err := os.process_exec(os.Process_Desc{command = {"pkg-config", "--libs", pkg_name}}, context.allocator); err == nil && state.exit_code == 0 {
+		text := strings.trim_space(string(out))
+		if text != "" {
+			res.libs = strings.fields(text)
+		}
+	}
+	if len(res.libs) == 0 {
+		res.libs = fallback_libs
+	}
+	return res
+}
+
+// External-library runtime units actually imported by the current program.
+ext_active_units :: proc() -> [dynamic]Ext_Rt_Unit {
+	active := make([dynamic]Ext_Rt_Unit)
+	for ext in EXT_RT_UNITS {
+		if em_native_mods[ext.native_mod] {
+			append(&active, ext)
+		}
+	}
+	return active
+}
+
 // $CANOPY_CACHE_DIR, else the user's cache folder of the platform plus `canopy`:
 //   macOS ~/Library/Caches/canopy, Linux $XDG_CACHE_HOME/canopy or ~/.cache/canopy, Windows %LocalAppData%\canopy.
 rt_cache_dir :: proc() -> (dir: string, ok: bool) {

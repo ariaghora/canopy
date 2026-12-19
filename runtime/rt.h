@@ -1712,6 +1712,8 @@ void rt_reg_mod__socket(void);
 void rt_reg_mod_termios(void);
 void rt_reg_mod_fcntl(void);
 void rt_reg_mod_binascii(void);
+void rt_reg_mod__sqlite3(void);
+void rt_reg_mod_pyexpat(void);
 void rt_reg_mod_zlib(void);
 void rt_reg_mod__bz2(void);
 void rt_reg_mod__lzma(void);

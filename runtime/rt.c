@@ -63,3 +63,9 @@
 #include "rt_core_fcntl.c"
 #include "rt_core_socket.c"
 #include "rt_core_binascii.c"
+#ifdef CANOPY_WITH_SQLITE3
+#include "rt_core_sqlite3.c"
+#endif
+#ifdef CANOPY_WITH_PYEXPAT
+#include "rt_core_pyexpat.c"
+#endif

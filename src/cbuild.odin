@@ -356,12 +356,19 @@ queue_runtime_jobs :: proc(
 	index: ^Cache_Index,
 	jobs: ^[dynamic]Cc_Job,
 	allow_parallel := true,
-) -> (rt_objects: [dynamic]string, rt_cached: int, rt_total: int) {
+) -> (rt_objects: [dynamic]string, ext_libs: [dynamic]string, rt_cached: int, rt_total: int) {
+	active_ext := ext_active_units()
 	if !rt_dir_is_split(rt_dir, embedded) {
 		obj := strings.concatenate({tmp, "/rt.o"})
 		append(&rt_objects, obj)
 		args := make([dynamic]string)
 		append(&args, ..RT_CC_FLAGS[:])
+		for ext in active_ext {
+			ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs)
+			append(&args, strings.concatenate({"-D", ext.define}))
+			append(&args, ..ef.cflags)
+			append(&ext_libs, ..ef.libs)
+		}
 		append(&args, strings.concatenate({rt_dir, "/rt.c"}), "-I", rt_dir, "-o", obj)
 		append(jobs, Cc_Job {
 			module = -1,
@@ -371,7 +378,7 @@ queue_runtime_jobs :: proc(
 			key    = "",
 			log    = strings.concatenate({tmp, "/rt.log"}),
 		})
-		return rt_objects, 0, 1
+		return rt_objects, ext_libs, 0, 1
 	}
 	rt_total = len(RT_UNITS)
 	rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded)
@@ -413,7 +420,44 @@ queue_runtime_jobs :: proc(
 			size   = res.size,
 		})
 	}
-	return rt_objects, rt_cached, rt_total
+	for ext in active_ext {
+		u := ext.unit
+		ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs)
+		append(&ext_libs, ..ef.libs)
+		cc_flags := make([dynamic]string)
+		append(&cc_flags, ..RT_CC_FLAGS[:])
+		append(&cc_flags, ..ef.cflags)
+		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
+		append(&rt_objects, obj)
+		rt_total += 1
+		key := ""
+		if use_cache && h_ok && ih_ok {
+			if k, k_ok := rt_unit_cache_key_with_headers(fp, rt_dir, embedded, cc_flags[:], u, rt_h, rt_ih); k_ok {
+				key = k
+				if bytes, hit := cache_lookup_indexed(cache_dir, index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
+					rt_cached += 1
+					continue
+				}
+			}
+		}
+		size := 0
+		if src_bytes, s_ok := rt_file_bytes(u.src, rt_dir, embedded); s_ok {
+			size = len(src_bytes)
+		}
+		args := make([dynamic]string)
+		append(&args, ..cc_flags[:])
+		append(&args, strings.concatenate({rt_dir, "/", u.src}), "-I", rt_dir, "-o", obj)
+		append(jobs, Cc_Job {
+			module = -1,
+			label  = u.src,
+			args   = args[:],
+			object = obj,
+			key    = key,
+			log    = fmt.aprintf("%s/%s.log", tmp, u.name),
+			size   = size,
+		})
+	}
+	return rt_objects, ext_libs, rt_cached, rt_total
 }
 
 // Run all queued compile jobs across up to `os.get_processor_core_count()` concurrent C compiler processes.
@@ -566,7 +610,7 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	jobs := make([dynamic]Cc_Job)
 	objects := make([dynamic]string, 0, len(units))
 
-	rt_objects, rt_cached, rt_total := queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
+	rt_objects, ext_libs, rt_cached, rt_total := queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
 	rt_missing := rt_total - rt_cached
 
 	total := len(units)
@@ -649,6 +693,7 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	append(&link_args, ..objects[:])
 	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objects[:])
 	append(&link_args, "-lm")
+	append(&link_args, ..ext_libs[:])
 	link := Cc_Job{module = -2, label = "the link", args = link_args[:], log = strings.concatenate({tmp, "/link.log"})}
 	if start_msg := cc_job_start(opts, &link); start_msg != "" {
 		return start_msg, !strict

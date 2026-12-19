@@ -331,7 +331,7 @@ run_cc :: proc(opts: Options, args: []string) -> string {
 }
 
 // Compile any uncached runtime translation units in parallel and return all runtime object paths.
-runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (rt_objects: [dynamic]string, msg: string) {
+runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (rt_objects: [dynamic]string, ext_libs: [dynamic]string, msg: string) {
 	cache_dir, fp := "", ""
 	use_cache := false
 	cache_index: Cache_Index
@@ -343,10 +343,10 @@ runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (
 	}
 	jobs := make([dynamic]Cc_Job)
 	rt_cached, rt_total: int
-	rt_objects, rt_cached, rt_total = queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
+	rt_objects, ext_libs, rt_cached, rt_total = queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
 	if len(jobs) == 0 {
 		progress_keep("reusing the cached runtime")
-		return rt_objects, ""
+		return rt_objects, ext_libs, ""
 	}
 	if rt_cached == 0 {
 		progress_keep("compiling the runtime (%d units; cached for the next builds)", len(jobs))
@@ -361,9 +361,9 @@ runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (
 		cache_store_batch(cache_dir, jobs[:], "rt")
 	}
 	if failed {
-		return nil, start_error if start_error != "" else "the C compiler failed"
+		return nil, nil, start_error if start_error != "" else "the C compiler failed"
 	}
-	return rt_objects, ""
+	return rt_objects, ext_libs, ""
 }
 
 run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
@@ -392,7 +392,7 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 		}
 		rt_dir = tmp
 	}
-	rt_objs, rt_msg := runtime_objects(opts, rt_dir, tmp, embedded)
+	rt_objs, ext_libs, rt_msg := runtime_objects(opts, rt_dir, tmp, embedded)
 	if rt_msg != "" {
 		return rt_msg
 	}
@@ -411,6 +411,7 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 	append(&link_args, "-o", opts.output, program_object)
 	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objs[:])
 	append(&link_args, "-lm")
+	append(&link_args, ..ext_libs[:])
 	if msg := run_cc(opts, link_args[:]); msg != "" {
 		return msg
 	}
