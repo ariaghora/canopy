@@ -1589,6 +1589,236 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "fail" if report else "pass", report)
 
 
+def _write_ext_probe_cc_wrapper(
+    wd: Path,
+    cc: str,
+    name: str,
+    log_file: Path,
+    *,
+    reject_tokens: tuple[str, ...] = (),
+    fail_on_build_tokens: tuple[str, ...] = (),
+) -> Path:
+    wrapper = wd / name
+    rej = " ".join(shlex.quote(t) for t in reject_tokens)
+    bld = " ".join(shlex.quote(t) for t in fail_on_build_tokens)
+    cc_q = shlex.quote(cc)
+    log_q = shlex.quote(str(log_file))
+    script = f"""#!/bin/sh
+echo "CC_CALL: $*" >> {log_q}
+IS_PROBE=0
+for a in "$@"; do
+    case "$a" in
+        *canopy-probe-*/probe.c) IS_PROBE=1 ;;
+    esac
+done
+for tok in {rej}; do
+    for a in "$@"; do
+        case "$a" in
+            *"$tok"*)
+                echo "ld: library not found for $tok" >&2
+                exit 1
+                ;;
+        esac
+    done
+    if [ "$IS_PROBE" = "1" ]; then
+        for a in "$@"; do
+            if [ -f "$a" ] && grep -q "$tok" "$a" 2>/dev/null; then
+                echo "probe.c:1:10: fatal error: '$tok' file not found" >&2
+                exit 1
+            fi
+        done
+    fi
+done
+if [ "$IS_PROBE" = "0" ]; then
+    for tok in {bld}; do
+        for a in "$@"; do
+            case "$a" in
+                *"$tok"*)
+                    echo "ld: library not found for $tok" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+    done
+fi
+exec {cc_q} "$@"
+"""
+    wrapper.write_text(script, encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_ext_lib_probe_missing_unguarded(ctx: Ctx) -> Result:
+    """Unguarded import of an EXT_RT_UNITS core fails fast with an actionable Canopy error when its C library is absent."""
+    name = "smoke/ext-lib-probe-missing-unguarded"
+    wd = workdir(ctx, "smoke", "ext-probe-unguarded")
+    cache = wd / "cache"
+    cache.mkdir(exist_ok=True)
+    cc_log = wd / "cc.log"
+    wrapper = _write_ext_probe_cc_wrapper(
+        wd, ctx.cc, "cc_reject", cc_log,
+        reject_tokens=("sqlite3.h", "-lsqlite3", "lzma.h", "-llzma"),
+    )
+    # Case 1: unguarded `import sqlite3` via --emit-c fails before C emission
+    sq_py = wd / "unguarded_sqlite.py"
+    sq_py.write_text("import sqlite3\nprint(sqlite3.paramstyle)\n", encoding="utf-8")
+    out_c = wd / "out.c"
+    p1 = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(sq_py), "--emit-c", str(out_c), "--cc", str(wrapper)], 60, cwd=wd)
+    err1 = text(p1.err + p1.out).strip()
+    if p1.rc != 1 or out_c.exists():
+        return Result("smoke", name, "fail", f"unguarded sqlite3: expected exit 1 and no C output, got {describe_rc(p1)}:\n{err1}")
+    for sub in ("_sqlite3", "sqlite3.h", "-lsqlite3", "PKG_CONFIG_PATH"):
+        if sub not in err1:
+            return Result("smoke", name, "fail", f"unguarded sqlite3: expected {sub!r} in error:\n{err1}")
+    # Case 2: unguarded `import _lzma` via full build fails fast without split retries
+    lz_py = wd / "unguarded_lzma.py"
+    lz_py.write_text("import _lzma\nprint(_lzma.CHECK_CRC64)\n", encoding="utf-8")
+    lz_bin = wd / "lz.bin"
+    p2 = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(lz_py), "-o", str(lz_bin), "--cc", str(wrapper), "--progress"], 60, cwd=wd)
+    err2 = text(p2.err + p2.out).strip()
+    if p2.rc != 1 or lz_bin.exists():
+        return Result("smoke", name, "fail", f"unguarded _lzma: expected exit 1 and no binary, got {describe_rc(p2)}:\n{err2}")
+    for sub in ("_lzma", "liblzma", "lzma.h", "-llzma", "xz", "PKG_CONFIG_PATH"):
+        if sub not in err2:
+            return Result("smoke", name, "fail", f"unguarded _lzma: expected {sub!r} in error:\n{err2}")
+    for bad in ("compiling the program as one C file", "compiling the modules again"):
+        if bad in err2:
+            return Result("smoke", name, "fail", f"unguarded _lzma unexpectedly retried C build ({bad!r}):\n{err2}")
+    return Result("smoke", name, "pass")
+
+
+def test_ext_lib_probe_missing_guarded(ctx: Ctx) -> Result:
+    """Guarded try/except ImportError takes the fallback and emits a canopy: note: when an external C library is absent."""
+    name = "smoke/ext-lib-probe-missing-guarded"
+    wd = workdir(ctx, "smoke", "ext-probe-guarded")
+    cache = wd / "cache"
+    cache.mkdir(exist_ok=True)
+    cc_log = wd / "cc.log"
+    wrapper = _write_ext_probe_cc_wrapper(
+        wd, ctx.cc, "cc_reject", cc_log,
+        reject_tokens=("sqlite3.h", "-lsqlite3", "lzma.h", "-llzma"),
+    )
+    cases = [
+        (
+            "user_sqlite3",
+            "try:\n    import sqlite3\n    c = sqlite3.connect(':memory:')\n    mode = 'present'\nexcept ImportError as e:\n    mode = 'missing:' + type(e).__name__\nprint(mode)\n",
+            "_sqlite3",
+            "sqlite3.h",
+            "missing:ModuleNotFoundError\n",
+        ),
+        (
+            "user_lzma_direct",
+            "try:\n    import _lzma\n    mode = 'present'\nexcept ImportError as e:\n    mode = 'missing:' + type(e).__name__\nprint(mode)\n",
+            "_lzma",
+            "lzma.h",
+            "missing:ModuleNotFoundError\n",
+        ),
+        (
+            "lib_shutil_lzma",
+            "import shutil\nfmts = [n for n, _ in shutil.get_archive_formats()]\nprint('zip' in fmts, 'xztar' in fmts)\n",
+            "_lzma",
+            "lzma.h",
+            "True False\n",
+        ),
+    ]
+    for tag, src, mod_sub, hdr_sub, expected_out in cases:
+        py = wd / f"{tag}.py"
+        py.write_text(src, encoding="utf-8")
+        exe = wd / f"{tag}.bin"
+        p = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(py), "-o", str(exe), "--cc", str(wrapper)], 180, cwd=wd)
+        err = text(p.err + p.out).strip()
+        if p.rc != 0 or not exe.is_file():
+            return Result("smoke", name, "fail", f"case {tag}: build failed ({describe_rc(p)}):\n{err}")
+        if "canopy: note:" not in err or mod_sub not in err or hdr_sub not in err:
+            return Result("smoke", name, "fail", f"case {tag}: expected canopy: note naming {mod_sub!r} and {hdr_sub!r}:\n{err}")
+        got = sh([str(exe)], ctx.timeout, cwd=wd)
+        if got.rc != 0 or text(got.out) != expected_out:
+            return Result("smoke", name, "fail", f"case {tag}: expected stdout {expected_out!r}, got {describe_rc(got)} stdout={text(got.out)!r} stderr={text(got.err)!r}")
+    return Result("smoke", name, "pass")
+
+
+def test_ext_lib_probe_cache_and_zero_cost(ctx: Ctx) -> Result:
+    """print(1) triggers zero probes; present external cores probe once on cold build, cache on disk, skip probing on warm build, and match python3."""
+    name = "smoke/ext-lib-probe-cache-and-zero-cost"
+    wd = workdir(ctx, "smoke", "ext-probe-cache")
+    cache = wd / "cache"
+    cache.mkdir(exist_ok=True)
+    cc_log = wd / "cc.log"
+    wrapper = _write_ext_probe_cc_wrapper(wd, ctx.cc, "cc_log", cc_log)
+    # 1. Zero cost for print(1): no probe calls and no ext-*.probe files
+    p1_py = wd / "p1.py"
+    p1_py.write_text("print(1)\n", encoding="utf-8")
+    p1_bin = wd / "p1.bin"
+    r0 = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(p1_py), "-o", str(p1_bin), "--cc", str(wrapper)], 180, cwd=wd)
+    if r0.rc != 0 or not p1_bin.is_file():
+        return Result("smoke", name, "fail", f"print(1) build failed ({describe_rc(r0)}):\n{text(r0.err + r0.out).strip()}")
+    p1_probes = [ln for ln in cc_log.read_text(encoding="utf-8").splitlines() if "canopy-probe-" in ln]
+    if p1_probes or list(cache.glob("ext-*.probe")):
+        return Result("smoke", name, "fail", f"print(1) unexpectedly probed external libraries: calls={p1_probes} files={list(cache.glob('ext-*.probe'))}")
+    rep0 = compare_runs(run_cpython(ctx, p1_py, wd), sh([str(p1_bin)], ctx.timeout, cwd=wd))
+    if rep0:
+        return Result("smoke", name, "fail", f"print(1) run differed:\n{rep0}")
+    # 2. Cold build of _sqlite3 probes once and stores ext-*.probe; warm build skips probe completely
+    sq_py = wd / "use_sqlite.py"
+    sq_py.write_text("import _sqlite3\nc = _sqlite3.connect(':memory:')\nprint(c.execute('select 6*7').fetchone())\n", encoding="utf-8")
+    sq_bin = wd / "sq.bin"
+    exp = run_cpython(ctx, sq_py, wd)
+    cc_log.write_text("", encoding="utf-8")
+    r1 = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(sq_py), "-o", str(sq_bin), "--cc", str(wrapper)], 180, cwd=wd)
+    if r1.rc != 0 or not sq_bin.is_file():
+        return Result("smoke", name, "fail", f"cold _sqlite3 build failed ({describe_rc(r1)}):\n{text(r1.err + r1.out).strip()}")
+    cold_probes = [ln for ln in cc_log.read_text(encoding="utf-8").splitlines() if "canopy-probe-" in ln]
+    if len(cold_probes) != 1:
+        return Result("smoke", name, "fail", f"expected 1 cold probe call for _sqlite3, got {len(cold_probes)}: {cold_probes}")
+    if len(list(cache.glob("ext-*.probe"))) != 1:
+        return Result("smoke", name, "fail", f"expected 1 cached ext-*.probe file, got {list(cache.glob('ext-*.probe'))}")
+    rep1 = compare_runs(exp, sh([str(sq_bin)], ctx.timeout, cwd=wd))
+    if rep1:
+        return Result("smoke", name, "fail", f"cold _sqlite3 run differed:\n{rep1}")
+    cc_log.write_text("", encoding="utf-8")
+    r2 = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(sq_py), "-o", str(sq_bin), "--cc", str(wrapper)], 180, cwd=wd)
+    if r2.rc != 0 or not sq_bin.is_file():
+        return Result("smoke", name, "fail", f"warm _sqlite3 build failed ({describe_rc(r2)}):\n{text(r2.err + r2.out).strip()}")
+    warm_probes = [ln for ln in cc_log.read_text(encoding="utf-8").splitlines() if "canopy-probe-" in ln]
+    if len(warm_probes) != 0:
+        return Result("smoke", name, "fail", f"warm build should skip probe (expected 0 calls, got {len(warm_probes)}): {warm_probes}")
+    rep2 = compare_runs(exp, sh([str(sq_bin)], ctx.timeout, cwd=wd))
+    return Result("smoke", name, "fail" if rep2 else "pass", rep2)
+
+
+def test_ext_lib_probe_non_retryable_build_err(ctx: Ctx) -> Result:
+    """Post-probe external C compile/link failures are non-retryable (no split retry or monolithic fallback) and invalidate stale probe cache."""
+    name = "smoke/ext-lib-probe-non-retryable-build-err"
+    wd = workdir(ctx, "smoke", "ext-probe-non-retry")
+    sq_py = wd / "use_sqlite.py"
+    sq_py.write_text("import _sqlite3\nc = _sqlite3.connect(':memory:')\nprint(c.execute('select 1').fetchone())\n", encoding="utf-8")
+    for tag, fail_tok, phase in (
+        ("link_fail", "-lsqlite3", "link"),
+        ("compile_fail", "rt_core_sqlite3.c", "compile"),
+    ):
+        cache = wd / f"cache_{tag}"
+        cache.mkdir(exist_ok=True)
+        cc_log = wd / f"cc_{tag}.log"
+        wrapper = _write_ext_probe_cc_wrapper(
+            wd, ctx.cc, f"cc_{tag}", cc_log,
+            fail_on_build_tokens=(fail_tok,),
+        )
+        exe = wd / f"{tag}.bin"
+        p = sh(["env", f"CANOPY_CACHE_DIR={cache}", str(ctx.canopy), str(sq_py), "-o", str(exe), "--cc", str(wrapper), "--progress"], 180, cwd=wd)
+        err = text(p.err + p.out).strip()
+        if p.rc != 1 or exe.is_file():
+            return Result("smoke", name, "fail", f"case {tag}: expected exit 1 and no binary, got {describe_rc(p)}:\n{err}")
+        for sub in ("external C library 'sqlite3'", f"failed to {phase}", "PKG_CONFIG_PATH"):
+            if sub not in err:
+                return Result("smoke", name, "fail", f"case {tag}: expected {sub!r} in error:\n{err}")
+        for bad in ("compiling the program as one C file", "compiling the modules again"):
+            if bad in err:
+                return Result("smoke", name, "fail", f"case {tag}: unexpectedly retried C build ({bad!r}):\n{err}")
+        if list(cache.glob("ext-*.probe")):
+            return Result("smoke", name, "fail", f"case {tag}: stale ext-*.probe file was not invalidated: {list(cache.glob('ext-*.probe'))}")
+    return Result("smoke", name, "pass")
+
+
 # -------------------------------------------------------------------- reject
 
 def read_header(path: Path) -> str:
@@ -1912,6 +2142,14 @@ def main() -> int:
                      (lambda f=smoke[0]: test_strip_and_no_strip(ctx, f))))
         jobs.append(("smoke", f"smoke/split-runtime-cache {smoke[0].name}",
                      (lambda f=smoke[0]: test_split_runtime_cache(ctx, f))))
+        jobs.append(("smoke", "smoke/ext-lib-probe-missing-unguarded",
+                     (lambda: test_ext_lib_probe_missing_unguarded(ctx))))
+        jobs.append(("smoke", "smoke/ext-lib-probe-missing-guarded",
+                     (lambda: test_ext_lib_probe_missing_guarded(ctx))))
+        jobs.append(("smoke", "smoke/ext-lib-probe-cache-and-zero-cost",
+                     (lambda: test_ext_lib_probe_cache_and_zero_cost(ctx))))
+        jobs.append(("smoke", "smoke/ext-lib-probe-non-retryable-build-err",
+                     (lambda: test_ext_lib_probe_non_retryable_build_err(ctx))))
     if "lexer" in wanted:
         for case in lexer_test.collect_cases(ROOT):
             def lex(case: lexer_test.Case = case) -> Result:
