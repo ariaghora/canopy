@@ -5233,6 +5233,25 @@ rw_module_attr :: proc(n: u32, target: int) {
 		nodes[n] = Node{kind = .Name, pos = nd.pos, a = exp.mangled}
 		return
 	}
+	if nd.b == intern("__doc__") {
+		root := ld_modules[target].root
+		if root != 0 {
+			stmts := list_get(nodes[root].a)
+			if len(stmts) > 0 && nodes[stmts[0]].kind == .Expr_Stmt {
+				e := nodes[stmts[0]].a
+				if nodes[e].kind == .Str_Lit {
+					if clean, ok := ck_clean_doc(intern_get(nodes[e].a)); ok {
+						nodes[n] = Node{kind = .Str_Lit, pos = nd.pos, a = intern(clean)}
+						return
+					}
+					nodes[n] = Node{kind = .Str_Lit, pos = nd.pos, a = nodes[e].a}
+					return
+				}
+			}
+		}
+		nodes[n] = Node{kind = .None_Lit, pos = nd.pos}
+		return
+	}
 	if sub, is_sub := ld_child_module(target, nd.b); is_sub {
 		rw_module_value(n, sub)
 		return
