@@ -25,7 +25,6 @@ import "core:strings"
 // ===========================================================================================================
 
 Prune_Rt_Method :: struct {
-	cbody_idx:   int,
 	stmt_idx:    int,
 	dict_pair:   int, // key index in the return Dict_Display items (0, 2, 4, ...)
 	key_name:    u32, // interned method name
@@ -516,7 +515,6 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 		}
 
 		append(&rc.methods, Prune_Rt_Method {
-			cbody_idx   = rc_idx,
 			stmt_idx    = assign_idx,
 			dict_pair   = pair,
 			key_name    = kname,

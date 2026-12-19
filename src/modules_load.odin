@@ -109,12 +109,10 @@ Loaded_Module :: struct {
 	ns_dirs:      [dynamic]string, // PEP 420 namespace package portions across search paths
 	is_third_party: bool, // loaded from --path, PYTHONPATH, or site-packages (not script dir or CPython Lib/)
 	ns_third_party: [dynamic]bool, // parallel to ns_dirs
-	loading:      bool,
 	computed:     bool,
 	computing:    bool,
 	expanded:     bool,
 	expanding:    bool,
-	cond_first:   bool, // the body was expanded at an import inside an if, loop or except block
 	hoist:        bool,
 	dyn:          bool, // the body is the function dyn_name, called by every import of the module (modules_dyn.odin)
 	dyn_pending:  bool, // reserved by a function-level import; body expansion deferred until enclosing module finishes
@@ -972,7 +970,6 @@ ld_new_module :: proc(name_id: u32, f: Ld_Found, parent: int) -> Loaded_Module {
 		dir = f.dir,
 		pkg = pkg,
 		node_start = u32(len(nodes)),
-		loading = true,
 		is_package = is_pkg,
 		is_namespace = is_ns,
 		ns_dirs = ns_dirs,
@@ -1991,7 +1988,6 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 	if f.kind == .Namespace {
 		rec.root = node_add(Node{kind = .Module})
 		rec.node_end = u32(len(nodes))
-		rec.loading = false
 		append(&ld_modules, rec)
 		ld_by_name[name_id] = idx
 		return idx
@@ -2047,7 +2043,6 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 	}
 	ld_modules[idx].root = module_root
 	ld_modules[idx].node_end = u32(len(nodes))
-	ld_modules[idx].loading = false
 	ld_static_names(idx, nodes[module_root].a)
 	if ld_in_lib(f.path) {
 		ld_declare_lib_dead_names(idx)
@@ -6548,7 +6543,6 @@ ld_run_module :: proc(mi: int, out: ^[dynamic]u32, depth: int) {
 		return
 	}
 	ld_modules[mi].expanded = true
-	ld_modules[mi].cond_first = rw_cond > 0
 	ld_modules[mi].expanding = true
 	saved_mi := rw_mi
 	saved_func := rw_in_func
@@ -6728,7 +6722,6 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	main_rec.node_start = 0
 	main_rec.node_end = u32(len(nodes))
 	main_rec.is_main = true
-	main_rec.loading = false
 	append(&ld_modules, main_rec)
 	ld_by_name[u32(Name_Id.Dunder_Main)] = 0
 	ld_static_names(0, nodes[module_root].a)

@@ -361,9 +361,7 @@ IR_Env :: struct {
 }
 
 IR_Loop_Acc :: struct {
-	has_break:    bool,
 	break_env:    IR_Env,
-	has_continue: bool,
 	cont_env:     IR_Env,
 }
 
@@ -1090,6 +1088,13 @@ ir_default_thresholds :: proc(out: ^[dynamic]i64) {
 	}
 }
 
+ir_widen_step :: proc(iter: int, header, joined: IR_Env, thresholds: []i64) -> IR_Env {
+	if iter < 2 {
+		return joined
+	}
+	return ir_env_widen(header, joined, thresholds, iter >= 5)
+}
+
 ir_analyze_while :: proc(st: ^IR_State, env: ^IR_Env, n: Node) {
 	body := list_get(n.b)
 	thresholds := make([dynamic]i64, 0, 24, context.temp_allocator)
@@ -1118,13 +1123,7 @@ ir_analyze_while :: proc(st: ^IR_State, env: ^IR_Env, n: Node) {
 			header = joined
 			break
 		}
-		if iter < 2 {
-			header = joined
-		} else if iter < 5 {
-			header = ir_env_widen(header, joined, thresholds[:], false)
-		} else {
-			header = ir_env_widen(header, joined, thresholds[:], true)
-		}
+		header = ir_widen_step(iter, header, joined, thresholds[:])
 	}
 	st.record = saved_rec
 
@@ -1185,13 +1184,7 @@ ir_analyze_for :: proc(st: ^IR_State, env: ^IR_Env, n: Node) {
 			header = joined
 			break
 		}
-		if iter < 2 {
-			header = joined
-		} else if iter < 5 {
-			header = ir_env_widen(header, joined, thresholds[:], false)
-		} else {
-			header = ir_env_widen(header, joined, thresholds[:], true)
-		}
+		header = ir_widen_step(iter, header, joined, thresholds[:])
 		if target_sym != 0 {
 			ir_env_set(&header, target_sym, item_range)
 		}
@@ -1278,14 +1271,12 @@ ir_analyze_stmt :: proc(st: ^IR_State, env: ^IR_Env, id: u32) {
 		if len(st.loops) > 0 {
 			top := &st.loops[len(st.loops) - 1]
 			top.break_env = ir_env_join(top.break_env, env^)
-			top.has_break = true
 		}
 		env.reachable = false
 	case .Continue:
 		if len(st.loops) > 0 {
 			top := &st.loops[len(st.loops) - 1]
 			top.cont_env = ir_env_join(top.cont_env, env^)
-			top.has_continue = true
 		}
 		env.reachable = false
 	case .Return:
