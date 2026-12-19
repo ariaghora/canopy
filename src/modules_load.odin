@@ -54,6 +54,7 @@ Ld_Bind :: struct {
 	native: u32, // Native: interned name of the module
 	alias:  u32, // Native: the `as` name as written (0 when absent)
 	star:   bool, // Native: `from sys import *`
+	from_star: bool, // Native: expanded from `from <native> import *` inside an imported module (skip OS-absent constants)
 }
 
 Ld_Site :: struct {
@@ -4049,7 +4050,7 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 				// the names of the core become names of this module (mangled), as `from math import *` does
 				for nm in NATIVE_MODULES[native_find(text)].exports {
 					id := intern(nm)
-					append(&site.binds, Ld_Bind{kind = .Native, name = id, attr = id, native = native})
+					append(&site.binds, Ld_Bind{kind = .Native, name = id, attr = id, native = native, from_star = true})
 				}
 			} else {
 				append(&site.binds, Ld_Bind{kind = .Native, native = native, star = true})
@@ -5679,7 +5680,7 @@ ld_emit_native :: proc(site: ^Ld_Site, stmt: u32, b: Ld_Bind, out: ^[dynamic]u32
 		}
 		node = node_add(Node{kind = .Import_From, pos = pos, a = b.native, d = 1})
 	} else if b.attr != 0 {
-		node = node_add(Node{kind = .Import_From, pos = pos, a = b.native, c = list_add([]u32{b.attr, word})})
+		node = node_add(Node{kind = .Import_From, pos = pos, a = b.native, c = list_add([]u32{b.attr, word}), d = 2 if b.from_star else 0})
 	} else {
 		node = node_add(Node{kind = .Import, pos = pos, a = list_add([]u32{b.native, word})})
 	}
@@ -5687,7 +5688,7 @@ ld_emit_native :: proc(site: ^Ld_Site, stmt: u32, b: Ld_Bind, out: ^[dynamic]u32
 		append(out, node)
 		return
 	}
-	key := fmt.tprintf("%s|%d|%d|%v", text, b.attr, word, b.star)
+	key := fmt.tprintf("%s|%d|%d|%v|%v", text, b.attr, word, b.star, b.from_star)
 	if !ld_native_done[key] {
 		ld_native_done[strings.clone(key)] = true
 		append(&ld_native_pre, node)

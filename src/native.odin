@@ -938,9 +938,10 @@ native_desugar_block :: proc(block: u32) -> (u32, bool) {
 					continue
 				}
 				names := list_get(nd.c)
+				from_star := nd.d == 2
 				for i := 0; i + 1 < len(names); i += 2 {
 					bound := names[i + 1] if names[i + 1] != 0 else names[i]
-					append(&out, native_make_assign(nd.pos, bound, hid, names[i]))
+					append(&out, native_make_assign(nd.pos, bound, hid, names[i], from_star))
 				}
 				continue
 			}
