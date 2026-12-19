@@ -3002,6 +3002,9 @@ em_binop :: proc(op: Op, l: string, lt: Type_Id, r: string, rt: Type_Id, res: Ty
 			return em_temp(TY_BOOL, fmt.tprintf("(rt_bool)(%s %s %s)", em_as_i64(l, lt), sym, em_as_i64(r, rt)))
 		}
 		if ir_is_i64(lr) && ir_is_i64(rr) {
+			if op == .Bit_Xor {
+				return em_temp(TY_INT, fmt.tprintf("rt_pi((rt_int)%s ^ (rt_int)%s)", em_i64_val(l, lt), em_i64_val(r, rt)))
+			}
 			return em_temp(TY_INT, fmt.tprintf("rt_pi(%s %s %s)", em_i64_val(l, lt), sym, em_i64_val(r, rt)))
 		}
 		fn := em_ifn("rt_iand" if op == .Bit_And else ("rt_ior" if op == .Bit_Or else "rt_ixor"))
