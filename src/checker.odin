@@ -2941,19 +2941,46 @@ Ck_Walrus_Scan_Ctx :: struct {
 	has_w:    []bool,
 }
 
+ck_stmts_have_walrus :: proc(ref: u32, tmp: ^[dynamic]u32) -> bool {
+	for s in list_get(ref) {
+		clear(tmp)
+		walrus_stmt(s, tmp)
+		if len(tmp^) > 0 {
+			return true
+		}
+		nd := nodes[s]
+		#partial switch nd.kind {
+		case .If:
+			if ck_stmts_have_walrus(nd.b, tmp) || ck_stmts_have_walrus(nd.c, tmp) {
+				return true
+			}
+		case .While:
+			if ck_stmts_have_walrus(nd.b, tmp) {
+				return true
+			}
+		case .For:
+			if ck_stmts_have_walrus(nd.c, tmp) {
+				return true
+			}
+		case .Try:
+			for blk in ck_try_blocks(nd) {
+				if ck_stmts_have_walrus(blk, tmp) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 ck_walrus_scan_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
 	_ = worker_id
 	ctx := (^Ck_Walrus_Scan_Ctx)(user_data)
 	tmp := make([dynamic]u32, 0, 4, context.temp_allocator)
 	for i in start ..< end {
-		clear(&tmp)
 		fn := ctx.fn_nodes[i]
-		for s in list_get(nodes[fn].c) {
-			walrus_stmt(s, &tmp)
-			if len(tmp) > 0 {
-				ctx.has_w[i] = true
-				break
-			}
+		if ck_stmts_have_walrus(nodes[fn].c, &tmp) {
+			ctx.has_w[i] = true
 		}
 	}
 }
