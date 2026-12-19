@@ -2050,6 +2050,20 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 		if intern_get(name_id) == "importlib" {
 			ld_expand_importlib_init(module_root)
 		}
+		if intern_get(name_id) == "sqlite3" {
+			// Connection.iterdump() in runtime/rt_core_sqlite3.inc dynamically imports `sqlite3.dump._iterdump`.
+			// Preload it statically so standalone binaries work on any host without CPython's Lib/ on disk.
+			stmts := list_get(nodes[module_root].a)
+			out := make([dynamic]u32, 0, len(stmts) + 2, context.temp_allocator)
+			for s in stmts {
+				append(&out, s)
+			}
+			dump_alias := intern("__canopy_sqlite3_dump")
+			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("sqlite3.dump"), dump_alias})}))
+			iterdump_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = dump_alias}), b = intern("_iterdump")})
+			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_ref}))
+			nodes[module_root].a = list_add(out[:])
+		}
 	}
 	ld_modules[idx].root = module_root
 	ld_modules[idx].node_end = u32(len(nodes))

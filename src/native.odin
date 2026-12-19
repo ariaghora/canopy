@@ -882,10 +882,10 @@ native_install_hidden :: proc() {
 	}
 }
 
-native_make_assign :: proc(pos: u32, bound: u32, hid: u32, attr: u32) -> u32 {
+native_make_assign :: proc(pos: u32, bound: u32, hid: u32, attr: u32, is_star := false) -> u32 {
 	target := node_add(Node{kind = .Name, pos = pos, a = bound})
 	obj := node_add(Node{kind = .Name, pos = pos, a = hid})
-	value := node_add(Node{kind = .Attribute, pos = pos, a = obj, b = attr})
+	value := node_add(Node{kind = .Attribute, pos = pos, a = obj, b = attr, e = 2 if is_star else 0})
 	return node_add(Node{kind = .Assign, pos = pos, a = target, b = value})
 }
 
@@ -933,7 +933,7 @@ native_desugar_block :: proc(block: u32) -> (u32, bool) {
 				if nd.d == 1 {
 					for text in NATIVE_MODULES[idx].exports {
 						id := intern(text)
-						append(&out, native_make_assign(nd.pos, id, hid, id))
+						append(&out, native_make_assign(nd.pos, id, hid, id, true))
 					}
 					continue
 				}

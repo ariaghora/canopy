@@ -2354,7 +2354,7 @@ em_attribute :: proc(n: Node) -> string {
 		if mod_name == "builtins" && (attr_name == "eval" || attr_name == "exec" || attr_name == "compile") {
 			em_use_native_mod("_eval")
 		}
-		getter := "rt_native_import_name" if n.e == 1 else "rt_native_attr"
+		getter := "rt_native_import_star_name" if n.e == 2 else ("rt_native_import_name" if n.e == 1 else "rt_native_attr")
 		return em_temp(TY_VALUE, fmt.tprintf("%s(%s, %s)", getter, emf_c_lit(mod_name), emf_c_lit(attr_name)))
 	}
 	if n.d != ATTR_NONE {
@@ -3813,14 +3813,22 @@ em_call :: proc(n: Node) -> string {
 			vn2 := vn
 			vn2.flags -= {.Maybe_Unbound}
 			vv := em_lower_name_plain(vn2)
-			em_ln("rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", em_box(vv, vn.type), ");")
+			vb := em_box(vv, vn.type)
+			if !em_is_temp(vb) {
+				vb = em_temp(TY_VALUE, vb)
+			}
+			em_ln("if (!rt_val_is_dummy(", vb, ")) rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", vb, ");")
 			em_ind -= 1
 			em_ln("}")
 		} else if vn.kind == .Name && vn.d == ATTR_MOD_GLOBAL && vn.b == 0 {
 			// Not a compiled module global (e.g. deleted/local walrus name inside a dynamic module init): skip safely.
 		} else {
 			vv := em_lower(args[2])
-			em_ln("rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", em_box(vv, vn.type), ");")
+			vb := em_box(vv, vn.type)
+			if !em_is_temp(vb) {
+				vb = em_temp(TY_VALUE, vb)
+			}
+			em_ln("if (!rt_val_is_dummy(", vb, ")) rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", vb, ");")
 		}
 		return "0"
 	case .Aiter:

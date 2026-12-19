@@ -5025,7 +5025,9 @@ ck_attribute :: proc(n: u32) -> Type_Id {
 			nodes[nd.a].type = TY_INVALID
 			nodes[n].d = ATTR_NATIVE
 			nodes[n].c = alias.native
-			nodes[n].e = 1 if nodes[nd.a].a in native_hidden else 0 // 1: the `from m import a` form (ImportError when m has no a)
+			if nodes[n].e != 2 {
+				nodes[n].e = 1 if nodes[nd.a].a in native_hidden else 0 // 1: `from m import a` (ImportError if absent); 2: `from m import *` (skip OS-absent constants)
+			}
 			return TY_VALUE
 		}
 		if alias.kind == .Math {

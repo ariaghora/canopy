@@ -1793,6 +1793,7 @@ bool rt_mod_run_lazy(rt_str name, rt_val *out);
 rt_val rt_native_module(const char *name);
 rt_val rt_native_attr(const char *module, const char *attr);
 rt_val rt_native_import_name(const char *module, const char *attr);    /* `from m import attr` of a native core: ImportError when m has no attr */
+rt_val rt_native_import_star_name(const char *module, const char *attr); /* `from m import *`: returns dummy when a platform-specific constant is absent on this OS */
 rt_bool rt_native_module_exists(const char *name);
 rt_val rt_builtin_import_val(void);
 rt_val rt_mod_global_get(const char *mod_name, const char *var_name);

@@ -175,6 +175,14 @@ rt_val rt_native_import_name(const char *module, const char *attr)
     return out;
 }
 
+rt_val rt_native_import_star_name(const char *module, const char *attr)
+{
+    rt_val mod = rt_native_module(module);
+    rt_val out;
+    if (!rt_obj_extra_get(rt_val_obj_ptr(mod), rt_name_c(attr), &out)) return rt_val_dummy();
+    return out;
+}
+
 rt_val rt_native_attr(const char *module, const char *attr)
 {
     rt_val mod = rt_native_module(module);
