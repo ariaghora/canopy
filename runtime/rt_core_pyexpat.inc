@@ -55,6 +55,7 @@ typedef struct {
     int64_t buffer_size;
     int64_t buffer_used;
     int has_exc;
+    int in_callback;
     int ordered_attributes;
     int specified_attributes;
     int namespace_prefixes;
@@ -348,13 +349,16 @@ static int XMLCALL px_cb_unknown_encoding(void *data, const XML_Char *name, XML_
 #define PX_CB_BEGIN(self_ptr) \
     do { \
         if ((self_ptr)->has_exc) return; \
+        (self_ptr)->in_callback++; \
         rt_try _px_try; \
         rt_try_push(&_px_try); \
         if (RT_SETJMP(_px_try.jb) == 0) {
 
 #define PX_CB_END(self_ptr) \
             rt_try_top = _px_try.prev; \
+            (self_ptr)->in_callback--; \
         } else { \
+            (self_ptr)->in_callback--; \
             (self_ptr)->saved_exc = rt_try_caught(&_px_try); \
             (self_ptr)->has_exc = 1; \
             if ((self_ptr)->itself) XML_StopParser((self_ptr)->itself, XML_FALSE); \
@@ -590,6 +594,7 @@ static int XMLCALL px_cb_not_standalone(void *userData)
     px_parser_obj *self = (px_parser_obj *)userData;
     if (self->has_exc) return XML_STATUS_ERROR;
     volatile int rc = XML_STATUS_OK;
+    self->in_callback++;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
@@ -600,7 +605,9 @@ static int XMLCALL px_cb_not_standalone(void *userData)
             rc = (int)px_int_arg(res);
         }
         rt_try_top = t.prev;
+        self->in_callback--;
     } else {
+        self->in_callback--;
         self->saved_exc = rt_try_caught(&t);
         self->has_exc = 1;
         if (self->itself) XML_StopParser(self->itself, XML_FALSE);
@@ -616,6 +623,7 @@ static int XMLCALL px_cb_external_entity_ref(XML_Parser parser, const XML_Char *
     px_parser_obj *self = (px_parser_obj *)XML_GetUserData(parser);
     if (!self || self->has_exc) return XML_STATUS_ERROR;
     volatile int rc = XML_STATUS_ERROR;
+    self->in_callback++;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
@@ -632,7 +640,9 @@ static int XMLCALL px_cb_external_entity_ref(XML_Parser parser, const XML_Char *
             rc = rt_val_truthy(res) ? XML_STATUS_OK : XML_STATUS_ERROR;
         }
         rt_try_top = t.prev;
+        self->in_callback--;
     } else {
+        self->in_callback--;
         self->saved_exc = rt_try_caught(&t);
         self->has_exc = 1;
         if (self->itself) XML_StopParser(self->itself, XML_FALSE);
@@ -745,6 +755,7 @@ static void XMLCALL px_cb_element_decl(void *userData, const XML_Char *name, XML
         return;
     }
     XML_Content *volatile vmodel = model;
+    self->in_callback++;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
@@ -763,7 +774,9 @@ static void XMLCALL px_cb_element_decl(void *userData, const XML_Char *name, XML
             vmodel = NULL;
         }
         rt_try_top = t.prev;
+        self->in_callback--;
     } else {
+        self->in_callback--;
         if (self->itself && vmodel) XML_FreeContentModel(self->itself, vmodel);
         self->saved_exc = rt_try_caught(&t);
         self->has_exc = 1;
@@ -898,6 +911,7 @@ static px_parser_obj *px_alloc_parser(XML_Parser xp, rt_val intern_dict)
     self->buffer_size = PX_DEFAULT_BUFFER_SIZE;
     self->buffer_used = 0;
     self->has_exc = 0;
+    self->in_callback = 0;
     self->ordered_attributes = 0;
     self->specified_attributes = 0;
     self->namespace_prefixes = 0;
@@ -1091,6 +1105,7 @@ static rt_val px_m_get_input_context(rt_val *a, int64_t n)
 {
     px_parser_obj *self = px_self(a, n, "GetInputContext");
     if (n != 1) rt_fail_fmt("TypeError", "GetInputContext() takes no arguments (%lld given)", (long long)(n - 1));
+    if (self->in_callback <= 0) return rt_val_none();
     int offset = 0;
     int size = 0;
     const char *buf = XML_GetInputContext(self->itself, &offset, &size);
