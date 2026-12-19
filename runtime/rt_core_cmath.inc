@@ -391,7 +391,7 @@ static rt_complex cm_c_exp(rt_complex z)
         r.re = l * cos(z.im);
         r.im = l * sin(z.im);
     }
-    if (isinf(r.re) || isinf(r.im)) errno = ERANGE;
+    errno = (isinf(r.re) || isinf(r.im)) ? ERANGE : 0;
     return r;
 }
 
@@ -415,7 +415,7 @@ static rt_complex cm_c_cosh(rt_complex z)
         r.re = cos(z.im) * cosh(z.re);
         r.im = sin(z.im) * sinh(z.re);
     }
-    if (isinf(r.re) || isinf(r.im)) errno = ERANGE;
+    errno = (isinf(r.re) || isinf(r.im)) ? ERANGE : 0;
     return r;
 }
 
@@ -439,7 +439,7 @@ static rt_complex cm_c_sinh(rt_complex z)
         r.re = cos(z.im) * sinh(z.re);
         r.im = sin(z.im) * cosh(z.re);
     }
-    if (isinf(r.re) || isinf(r.im)) errno = ERANGE;
+    errno = (isinf(r.re) || isinf(r.im)) ? ERANGE : 0;
     return r;
 }
 
@@ -466,6 +466,7 @@ static rt_complex cm_c_tanh(rt_complex z)
         r.re = tx * (1.0 + ty * ty) / denom;
         r.im = ((ty / denom) * cx) * cx;
     }
+    errno = 0;
     return r;
 }
 
@@ -551,6 +552,7 @@ static rt_complex cm_c_atanh(rt_complex z)
         r.re = log1p(4.0 * z.re / ((1.0 - z.re) * (1.0 - z.re) + ay * ay)) / 4.0;
         r.im = -atan2(-2.0 * z.im, (1.0 - z.re) * (1.0 + z.re) - ay * ay) / 2.0;
     }
+    if (!(z.re == 1.0 && ay == 0.0)) errno = 0;
     return r;
 }
 
