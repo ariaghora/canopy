@@ -2941,7 +2941,7 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 }
 
 ld_func_reachable :: proc(f: Ld_Func) -> bool {
-	if ld_all_reachable || ld_globals_mods[f.mi] {
+	if ld_all_reachable || ld_globals_mods[f.mi] || (f.cls != 0 && ld_modules[f.mi].name_text == "codecs") {
 		return true
 	}
 	if f.cls == 0 {
@@ -5175,7 +5175,7 @@ ld_emit_mod_objs :: proc(out: ^[dynamic]u32) {
 			if !found || exp.mangled == 0 {
 				continue
 			}
-			if ld_in_lib(rec.path) && !ld_mod_ref(target, nm, 0) && !ld_attr_refs[nm] {
+			if ld_in_lib(rec.path) && !ld_globals_mods[target] && rec.name_text != "codecs" && !ld_mod_ref(target, nm, 0) && !ld_attr_refs[nm] {
 				continue
 			}
 			if ld_allows_c_fallback(target) && exp.kind == .Func {
