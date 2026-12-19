@@ -441,7 +441,8 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 	owner_map := make(map[int][dynamic]int)
 	owner_map[0] = make([dynamic]int)
 	for it, idx in items {
-		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, it.owner == 0 && it.kind != .Type && strings.has_prefix(it.name, "py_"))
+		droppable := it.owner == 0 && it.kind != .Type && strings.has_prefix(it.name, "py_") && !strings.has_prefix(it.name, "py___canopy_")
+		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, droppable)
 		if it.kind == .Func || it.kind == .Var {
 			if it.owner not_in owner_map {
 				owner_map[it.owner] = make([dynamic]int)
