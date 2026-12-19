@@ -170,9 +170,15 @@ rt_val tm_sleep(rt_val *a, int64_t n)
     if (nsec >= 1000000000L) { whole += 1; nsec -= 1000000000L; }
     req.tv_sec = whole;
     req.tv_nsec = nsec;
-    while (nanosleep(&req, &rem) < 0) {
-        if (errno == EINTR) { req = rem; continue; }
-        pfs_error(errno, rt_val_none(), rt_val_none());
+    for (;;) {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
+        int rc = nanosleep(&req, &rem);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        if (rc == 0) break;
+        if (err == EINTR) { req = rem; continue; }
+        pfs_error(err, rt_val_none(), rt_val_none());
     }
     return rt_val_none();
 }

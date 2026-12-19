@@ -256,14 +256,18 @@ static int sock_poll_deadline(int fd, int writing, double deadline)
         pfd.fd = fd;
         pfd.events = writing ? POLLOUT : POLLIN;
         pfd.revents = 0;
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         int rc = poll(&pfd, 1, ms);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (rc > 0) return 1;
         if (rc == 0) {
             if (sock_now_monotonic() >= deadline) return 0;
             continue;
         }
-        if (errno == EINTR) continue;
-        sock_raise_oserror(errno);
+        if (err == EINTR) continue;
+        sock_raise_oserror(err);
     }
 }
 
@@ -303,7 +307,10 @@ static void sock_parse_addr(int family, rt_val addr, struct sockaddr_storage *ou
             struct addrinfo *res = NULL;
             memset(&hints, 0, sizeof hints);
             hints.ai_family = AF_INET;
+            rt_gc_detach_guard dg;
+            rt_gc_detach_enter(&dg);
             int rc = getaddrinfo(host, NULL, &hints, &res);
+            rt_gc_detach_leave(&dg);
             if (rc != 0) sock_raise_gaierror(rc);
             if (!res || res->ai_addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
                 if (res) freeaddrinfo(res);
@@ -613,11 +620,15 @@ static rt_val sock_accept_raw(rt_val *a, int64_t n)
         }
         slen = (socklen_t)sizeof ss;
         memset(&ss, 0, sizeof ss);
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         newfd = accept(fd, (struct sockaddr *)&ss, &slen);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (newfd >= 0) break;
-        if (errno == EINTR) continue;
-        if (s->has_timeout && s->timeout_sec > 0.0 && sock_is_wouldblock(errno)) continue;
-        sock_raise_oserror(errno);
+        if (err == EINTR) continue;
+        if (s->has_timeout && s->timeout_sec > 0.0 && sock_is_wouldblock(err)) continue;
+        sock_raise_oserror(err);
     }
     sock_set_cloexec(newfd);
     rt_val pair[2] = { rt_val_int((int64_t)newfd), sock_format_addr((struct sockaddr *)&ss, slen) };
@@ -634,7 +645,12 @@ static int sock_connect_internal(rt_socket_obj *s, rt_val addr, int raise_on_err
     double deadline = (s->has_timeout && s->timeout_sec > 0.0) ? (sock_now_monotonic() + s->timeout_sec) : 0.0;
     int rc;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         rc = connect(fd, (struct sockaddr *)&ss, slen);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (rc < 0 && errno == EINTR);
 
     if (rc == 0) return 0;
@@ -680,11 +696,15 @@ static ssize_t sock_send_once(rt_socket_obj *s, int fd, const unsigned char *buf
         if (has_deadline) {
             if (!sock_poll_deadline(fd, 1, deadline)) sock_raise_timeout();
         }
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         ssize_t sent = send(fd, buf, len, flags);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (sent >= 0) return sent;
-        if (errno == EINTR) continue;
-        if (has_deadline && sock_is_wouldblock(errno)) continue;
-        sock_raise_oserror(errno);
+        if (err == EINTR) continue;
+        if (has_deadline && sock_is_wouldblock(err)) continue;
+        sock_raise_oserror(err);
     }
 }
 
@@ -748,11 +768,15 @@ static rt_val sock_sendto(rt_val *a, int64_t n)
         if (has_dl) {
             if (!sock_poll_deadline(fd, 1, dl)) sock_raise_timeout();
         }
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         ssize_t sent = sendto(fd, buf, (size_t)len, flags, (struct sockaddr *)&ss, slen);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (sent >= 0) return rt_val_int((int64_t)sent);
-        if (errno == EINTR) continue;
-        if (has_dl && sock_is_wouldblock(errno)) continue;
-        sock_raise_oserror(errno);
+        if (err == EINTR) continue;
+        if (has_dl && sock_is_wouldblock(err)) continue;
+        sock_raise_oserror(err);
     }
 }
 
@@ -768,9 +792,19 @@ static ssize_t sock_recv_once(rt_socket_obj *s, int fd, unsigned char *buf, size
         if (from && fromlen) {
             *fromlen = (socklen_t)sizeof(*from);
             memset(from, 0, sizeof(*from));
+            rt_gc_detach_guard dg;
+            rt_gc_detach_enter(&dg);
             got = recvfrom(fd, buf, len, flags, (struct sockaddr *)from, fromlen);
+            int err = errno;
+            rt_gc_detach_leave(&dg);
+            errno = err;
         } else {
+            rt_gc_detach_guard dg;
+            rt_gc_detach_enter(&dg);
             got = recv(fd, buf, len, flags);
+            int err = errno;
+            rt_gc_detach_leave(&dg);
+            errno = err;
         }
         if (got >= 0) return got;
         if (errno == EINTR) continue;

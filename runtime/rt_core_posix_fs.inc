@@ -503,7 +503,12 @@ static rt_val posix_waitpid(rt_val *a, int64_t n)
     int options = pfs_int_arg(a[1]), status = 0;
     pid_t res;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         res = waitpid(pid, &status, options);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (res < 0 && errno == EINTR);
     if (res < 0) pfs_error(errno, rt_val_none(), rt_val_none());
     rt_tuple *t = rt_tuple_new(2);
@@ -590,7 +595,12 @@ static rt_val posix_read(rt_val *a, int64_t n)
     char *buf = rt_alloc(len ? len : 1);
     ssize_t got;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         got = read(fd, buf, len);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (got < 0 && errno == EINTR);
     if (got < 0) pfs_error(errno, rt_val_none(), rt_val_none());
     return rt_bytes_from(buf, (int64_t)got);
@@ -609,7 +619,12 @@ static rt_val posix_write(rt_val *a, int64_t n)
     }
     ssize_t put;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         put = write(fd, ptr, (size_t)blen);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (put < 0 && errno == EINTR);
     if (put < 0) pfs_error(errno, rt_val_none(), rt_val_none());
     return rt_val_int((rt_int)put);

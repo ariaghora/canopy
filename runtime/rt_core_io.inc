@@ -518,7 +518,12 @@ static int64_t fio_read_raw(rt_fileio_obj *f, unsigned char *dst, int64_t count)
     if (count == 0) return 0;
     ssize_t got;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         got = read(f->fd, dst, (size_t)count);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (got < 0 && errno == EINTR);
     if (got < 0) pfs_error(errno, f->name, rt_val_none());
     return (int64_t)got;
@@ -532,7 +537,12 @@ static int64_t fio_write_raw(rt_fileio_obj *f, const unsigned char *src, int64_t
     if (count == 0) return 0;
     ssize_t put;
     do {
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         put = write(f->fd, src, (size_t)count);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
+        errno = err;
     } while (put < 0 && errno == EINTR);
     if (put < 0) pfs_error(errno, f->name, rt_val_none());
     return (int64_t)put;

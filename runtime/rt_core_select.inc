@@ -155,14 +155,18 @@ static rt_val sel_select(rt_val *a, int64_t n)
             tvp = &tv;
         }
 
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         rc = select(maxfd + 1,
                     rl.len > 0 ? &rfds : NULL,
                     wl.len > 0 ? &wfds : NULL,
                     xl.len > 0 ? &xfds : NULL,
                     tvp);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (rc < 0) {
-            if (errno == EINTR) continue;
-            sel_raise_oserror(errno);
+            if (err == EINTR) continue;
+            sel_raise_oserror(err);
         }
         break;
     }
@@ -305,10 +309,14 @@ static rt_val sel_poll_poll(rt_val *a, int64_t n)
                 ms = (int)ceil(rem_ms);
             }
         }
+        rt_gc_detach_guard dg;
+        rt_gc_detach_enter(&dg);
         rc = poll(pfds, nfds, ms);
+        int err = errno;
+        rt_gc_detach_leave(&dg);
         if (rc < 0) {
-            if (errno == EINTR) continue;
-            sel_raise_oserror(errno);
+            if (err == EINTR) continue;
+            sel_raise_oserror(err);
         }
         break;
     }

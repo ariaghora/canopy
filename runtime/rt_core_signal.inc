@@ -289,7 +289,10 @@ static rt_val sig_pause(rt_val *a, int64_t n)
     (void)a;
     if (n != 0) rt_fail_fmt("TypeError", "pause() takes no arguments (%lld given)", (long long)n);
 #if defined(__unix__) || defined(__APPLE__)
+    rt_gc_detach_guard dg;
+    rt_gc_detach_enter(&dg);
     (void)pause();
+    rt_gc_detach_leave(&dg);
 #endif
     return rt_val_none();
 }
@@ -321,8 +324,8 @@ static rt_val sig_pthread_sigmask(rt_val *a, int64_t n)
     int how = (int)sig_to_int(a[0]);
     sigset_t mask, oldmask;
     sig_iter_to_sigset(a[1], &mask);
-    int err = sigprocmask(how, &mask, &oldmask);
-    if (err != 0) sig_raise_oserror(errno);
+    int err = pthread_sigmask(how, &mask, &oldmask);
+    if (err != 0) sig_raise_oserror(err);
     return sig_sigset_to_set(&oldmask);
 }
 
@@ -342,7 +345,10 @@ static rt_val sig_sigwait(rt_val *a, int64_t n)
     sigset_t mask;
     sig_iter_to_sigset(a[0], &mask);
     int signum = 0;
+    rt_gc_detach_guard dg;
+    rt_gc_detach_enter(&dg);
     int err = sigwait(&mask, &signum);
+    rt_gc_detach_leave(&dg);
     if (err != 0) sig_raise_oserror(err);
     return rt_val_int(signum);
 }
