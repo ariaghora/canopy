@@ -67,6 +67,7 @@
 #include "rt_core_fcntl.c"
 #include "rt_core_socket.c"
 #include "rt_core_binascii.c"
+#include "rt_core_scproxy.c"
 #ifdef CANOPY_WITH_PYBRIDGE
 #include "rt_pybridge.c"
 #endif

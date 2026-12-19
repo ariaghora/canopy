@@ -743,6 +743,11 @@ NATIVE_MODULES := [?]Native_Module {
 		methods = []string{"update", "digest", "hexdigest", "copy", "name", "digest_size", "block_size"},
 		hidden = []string{"_GIL_MINSIZE", "__doc__"},
 	},
+	{
+		name = "_scproxy",
+		exports = []string{},
+		hidden = []string{"_get_proxy_settings", "_get_proxies", "__doc__"},
+	},
 }
 
 // A native class a program class may derive from: the C descriptor and the C struct whose bytes follow rt_obj in an instance.

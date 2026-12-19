@@ -1854,6 +1854,7 @@ void rt_reg_mod__bz2(void);
 void rt_reg_mod__lzma(void);
 void rt_reg_mod__ssl(void);
 void rt_reg_mod__hashlib(void);
+void rt_reg_mod__scproxy(void);
 
 /* ======================= generators (runtime/rt_gen.inc; docs/DESIGN.md "Generators") =======================
  * A generator function compiles to a factory and a resume function. The frame is `struct gf_N { rt_gen g; <the locals>; }` allocated with

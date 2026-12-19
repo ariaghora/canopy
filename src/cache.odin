@@ -117,6 +117,7 @@ RT_UNITS := [?]Rt_Unit {
 	{"rt_core_fcntl", "rt_core_fcntl.c", {"rt_core_fcntl.c", "rt_core_fcntl.inc"}},
 	{"rt_core_socket", "rt_core_socket.c", {"rt_core_socket.c", "rt_core_socket.inc"}},
 	{"rt_core_binascii", "rt_core_binascii.c", {"rt_core_binascii.c", "rt_core_binascii.inc"}},
+	{"rt_core_scproxy", "rt_core_scproxy.c", {"rt_core_scproxy.c", "rt_core_scproxy.inc"}},
 }
 
 // One optional runtime translation unit backed by an external system/Homebrew library.
