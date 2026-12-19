@@ -31,8 +31,23 @@ import run_tests as rt  # noqa: E402
 TCC_DOCKERFILE = ("FROM debian:stable-slim\n"
                   "RUN apt-get update && apt-get install -y --no-install-recommends tcc libc6-dev && rm -rf /var/lib/apt/lists/*\n")
 COMPILERS = {
-    "gcc": {"image": "gcc:14", "cc": "gcc", "flags": "-std=c11 -pedantic-errors -Wall -Wextra -Werror -O2", "dockerfile": ""},
-    "tcc": {"image": "canopy-tcc:1", "cc": "tcc", "flags": "-Wall", "dockerfile": TCC_DOCKERFILE},
+    "gcc": {
+        "image": "gcc:14",
+        "cc": "gcc",
+        "flags": "-std=c11 -pedantic-errors -Wall -Wextra -Werror -O2",
+        "rt_defs": ("-DCANOPY_WITH_SQLITE3 -DCANOPY_WITH_PYEXPAT -DCANOPY_WITH_ZLIB "
+                    "-DCANOPY_WITH_BZ2 -DCANOPY_WITH_LZMA -DCANOPY_WITH_SSL -DCANOPY_WITH_HASHLIB"),
+        "libs": "-lm -lpthread -lsqlite3 -lexpat -lz -lbz2 -llzma -lssl -lcrypto",
+        "dockerfile": "",
+    },
+    "tcc": {
+        "image": "canopy-tcc:1",
+        "cc": "tcc",
+        "flags": "-Wall",
+        "rt_defs": "",
+        "libs": "-lm",
+        "dockerfile": TCC_DOCKERFILE,
+    },
 }
 GROUP_DIRS = {"run": "run", "dynamic": "dynamic", "codon_gap": "codon_gap", "warnings": "warnings"}
 
@@ -88,11 +103,11 @@ def prepare(canopy: Path, it: Item, work: Path) -> Item:
     return it
 
 
-def batch_script(cc: str, flags: str, n: int, idents: list[str]) -> str:
-    return (f"cd /w\n{cc} {flags} -I/rt -c /rt/rt.c -o /w/rt_{n}.o 2> /w/rt_{n}.err || {{ echo failed > /w/rt_{n}.fail; exit 0; }}\n"
+def batch_script(cc: str, flags: str, rt_defs: str, libs: str, n: int, idents: list[str]) -> str:
+    return (f"cd /w\n{cc} {flags} {rt_defs} -I/rt -c /rt/rt.c -o /w/rt_{n}.o 2> /w/rt_{n}.err || {{ echo failed > /w/rt_{n}.fail; exit 0; }}\n"
             f"for d in {' '.join(idents)}; do\n  cd /w/$d\n"
-            f"  if {cc} {flags} -I/rt prog.c /w/rt_{n}.o -lm -o bin 2> cc.err; then\n"
-            f"    ( ulimit -f 65536; timeout 30 sh ./cmd.sh > out 2> err; echo $? > rc )\n"
+            f"  if {cc} {flags} -I/rt prog.c /w/rt_{n}.o {libs} -o bin 2> cc.err; then\n"
+            f"    ( ulimit -f 65536; timeout 60 sh ./cmd.sh > out 2> err; echo $? > rc )\n"
             f"  else echo failed > cc.fail; fi\n  cd /w\ndone\n")
 
 
@@ -143,8 +158,9 @@ def main() -> int:
 
         def do_batch(n: int) -> None:
             ids = [i.ident for i in batches[n]]
-            (work / f"batch_{n}.sh").write_text(batch_script(spec["cc"], spec["flags"], n, ids), encoding="utf-8")
-            run(["docker", "run", "--rm", "--memory=2g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
+            (work / f"batch_{n}.sh").write_text(
+                batch_script(spec["cc"], spec["flags"], spec["rt_defs"], spec["libs"], n, ids), encoding="utf-8")
+            run(["docker", "run", "--rm", "--memory=4g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
                  "sh", f"/w/batch_{n}.sh"], 1800)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:

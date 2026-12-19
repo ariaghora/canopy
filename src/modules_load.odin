@@ -2065,6 +2065,20 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_ref}))
 			nodes[module_root].a = list_add(out[:])
 		}
+		if intern_get(name_id) == "encodings" {
+			// encodings.search_function("utf-8") dynamically imports `encodings.utf_8`.
+			// Preload it statically so standalone binaries resolve UTF-8 codecs without CPython's Lib/ on disk.
+			stmts := list_get(nodes[module_root].a)
+			out := make([dynamic]u32, 0, len(stmts) + 2, context.temp_allocator)
+			for s in stmts {
+				append(&out, s)
+			}
+			u8_alias := intern("__canopy_enc_utf_8")
+			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("encodings.utf_8"), u8_alias})}))
+			getreg_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = u8_alias}), b = intern("getregentry")})
+			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = getreg_ref}))
+			nodes[module_root].a = list_add(out[:])
+		}
 	}
 	ld_modules[idx].root = module_root
 	ld_modules[idx].node_end = u32(len(nodes))
@@ -5626,6 +5640,11 @@ ld_emit_native :: proc(site: ^Ld_Site, stmt: u32, b: Ld_Bind, out: ^[dynamic]u32
 			}
 		} else {
 			dest = ld_native_name(site.mi, b.name, false)
+		}
+		if b.from_star {
+			attr_load := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = alias_nm}), b = b.attr, e = 2})
+			append(out, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = dest}), b = attr_load}))
+			return
 		}
 		attr_load := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = alias_nm}), b = b.attr})
 		assign := node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = dest}), b = attr_load})
