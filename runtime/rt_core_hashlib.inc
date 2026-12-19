@@ -455,7 +455,7 @@ static rt_val hl_fn_new(rt_val *a, int64_t n)
     if (n < 1 || !rt_val_is_str(a[0])) {
         rt_fail("TypeError", "new() argument 1 must be str");
     }
-    rt_str ns = rt_val_str_v(a[0]);
+    rt_str ns = *rt_val_str_ptr(a[0]);
     char nbuf[128];
     if (ns.len <= 0 || (size_t)ns.len >= sizeof nbuf) {
         rt_fail("ValueError", "unsupported hash algorithm");
@@ -485,7 +485,7 @@ static rt_val hl_fn_pbkdf2_hmac(rt_val *a, int64_t n)
 {
     /* (hash_name, password, salt, iterations, dklen=None) */
     if (n < 4 || !rt_val_is_str(a[0])) rt_fail("TypeError", "pbkdf2_hmac() invalid arguments");
-    rt_str ns = rt_val_str_v(a[0]);
+    rt_str ns = *rt_val_str_ptr(a[0]);
     char nbuf[128];
     if (ns.len <= 0 || (size_t)ns.len >= sizeof nbuf) rt_fail("ValueError", "unsupported hash type");
     memcpy(nbuf, ns.p, (size_t)ns.len);
@@ -578,7 +578,7 @@ static rt_val hl_fn_hmac_new(rt_val *a, int64_t n)
     const unsigned char *msg = NULL;
     if (!rt_val_is_none(a[1])) msg = hl_need_bytes(a[1], &msg_len);
 
-    rt_str ds = rt_val_str_v(a[2]);
+    rt_str ds = *rt_val_str_ptr(a[2]);
     char dbuf[128];
     if (ds.len <= 0 || (size_t)ds.len >= sizeof dbuf) {
         rt_val arg = sys_cstr("unsupported digestmod");
@@ -644,7 +644,7 @@ static rt_val hl_fn_hmac_digest(rt_val *a, int64_t n)
     int64_t key_len = 0, msg_len = 0;
     const unsigned char *key = hl_need_bytes(a[0], &key_len);
     const unsigned char *msg = hl_need_bytes(a[1], &msg_len);
-    rt_str ds = rt_val_str_v(a[2]);
+    rt_str ds = *rt_val_str_ptr(a[2]);
     char dbuf[128];
     if (ds.len <= 0 || (size_t)ds.len >= sizeof dbuf) {
         rt_val arg = sys_cstr("unsupported digestmod");
@@ -673,8 +673,8 @@ static rt_val hl_fn_compare_digest(rt_val *a, int64_t n)
 {
     if (n != 2) rt_fail("TypeError", "compare_digest() takes exactly 2 arguments");
     if (rt_val_is_str(a[0]) && rt_val_is_str(a[1])) {
-        rt_str sa = rt_val_str_v(a[0]);
-        rt_str sb = rt_val_str_v(a[1]);
+        rt_str sa = *rt_val_str_ptr(a[0]);
+        rt_str sb = *rt_val_str_ptr(a[1]);
         for (int64_t i = 0; i < sa.len; i++) {
             if ((unsigned char)sa.p[i] >= 0x80) rt_fail("TypeError", "comparing strings with non-ASCII characters is not supported");
         }
@@ -877,7 +877,7 @@ static void nm_build__hashlib(rt_obj *m)
         "shake_128", "shake_256",
         "blake2b", "blake2s", "sm3", "ripemd160", "md5-sha1",
     };
-    rt_list *lst = rt_list_new(16);
+    rt_list *lst = rt_list_new_cap(16);
     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
         char lower[64];
         int xof = 0;
