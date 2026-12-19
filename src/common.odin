@@ -56,7 +56,6 @@ arenas_init :: proc() {
 // Milestone 4: one entry per source file (the main file and every imported user module).
 Source_Unit :: struct {
 	path:        string,
-	module_name: u32, // interned module name (__main__ for the main file)
 	base:        u32, // start offset in `source` when source_is_combined
 	length:      u32,
 	root:        u32, // Module node
@@ -863,8 +862,6 @@ Class_Method :: struct {
 	sym:       u32, // Sym_Kind.Method symbol; types[sym.type] is the Func type whose parameter 0 is the receiver
 	slot:      bool, // `C.name = v` assigns it somewhere: never a direct call, calls go through the class slot at run time
 	is_init:   bool, // `__init__`
-	nparams:   u32, // parameters WITHOUT the receiver
-	nrequired: u32, // parameters without a default (without the receiver)
 	live:      bool, // reachable: emit C prototype and body
 	needs_slot: bool, // dynamically reachable: emit RT_SLOT, __thunk, __fn, __pn, __dflt, __sig, rt_class_define, GC roots
 }

@@ -431,12 +431,10 @@ Func_Template :: struct {
 	escapes:     bool, // used as a value (this round): rt_func record and thunk needed
 	dyn_inst:    int, // index in ck_insts of the instance the thunk calls, -1 when none
 	sym:         u32, // the symbol ck_globals gives the name (template symbol, or the only instance symbol), this round
-	inst0:       int, // non-generic: its only instance, -1 before it is created
 	inst_count:  int, // number of instances created for this template
 	top_pos:     u32, // position of the module-level statement that holds the def / lambda (execution-order rule)
 	top_order:   int, // precomputed ck_order_pos(top_pos)
 	def_index:   int, // index of the def among the defs of the same name; lambda index for a lambda
-	enclosing:   u32, // lambda: the Func_Def node of the function that contains it, 0 at module level
 	esc:         [dynamic]Ck_Esc, // where the function is made a value (a read of its name, a lambda, a def of a slot name) (this round)
 }
 
@@ -487,21 +485,7 @@ ck_cur_stmt:        u32 // the statement being checked
 ck_pending:         Ck_Rt_Error // an ill-typed operation of a specialised copy that is not attached to a node yet
 ck_has_pending:     bool
 
-// The index in ck_insts of an instance symbol of the final round, -1 for anything else.
-ck_inst_of_sym :: proc(sym: u32) -> int {
-	if idx, found := ck_inst_of_sym_map[sym]; found {
-		return idx
-	}
-	return -1
-}
 
-// The index in ck_tmpls of a Func_Def node (a module-level def, an instance copy, a lambda's node), -1 for anything else.
-ck_tmpl_of_def :: proc(node: u32) -> int {
-	if idx, found := ck_tmpl_of_node[node]; found {
-		return idx
-	}
-	return -1
-}
 
 // A new template for a def, or for the Func_Def node made for a Lambda.
 ck_new_tmpl :: proc(node: u32, lambda_node: u32) -> int {
@@ -532,7 +516,6 @@ ck_new_tmpl :: proc(node: u32, lambda_node: u32) -> int {
 		top_order = ck_order_pos(nd.pos),
 		def_index = index,
 		dyn_inst = -1,
-		inst0 = -1,
 	})
 	ck_tmpl_of_node[node] = ti
 	if lambda_node != 0 {
@@ -1113,8 +1096,6 @@ check :: proc() {
 	ck_init()
 	ck_prescan_walrus_funcs()
 	warnings_prepare()
-	ck_meta_flow = false
-	clear(&ck_value_calls3)
 	ck_strict = false
 	ck_top_order = make(map[u32]int)
 	for stmt, i in list_get(nodes[module_root].a) {
@@ -2099,7 +2080,6 @@ ck_lambda :: proc(n: u32) -> Type_Id {
 	}
 	ck_closure_walk(nd.b, &bound)
 	ck_check_params(ck_tmpls[ti].node)
-	ck_tmpls[ti].enclosing = ck_cur_func
 	ck_tmpls[ti].top_pos = ck_top_pos
 	ck_tmpls[ti].top_order = ck_order_pos(ck_top_pos)
 	idx := ck_tmpl_dyn_inst(ti)
@@ -2136,9 +2116,6 @@ ck_dynamic_call :: proc(n: u32) -> Type_Id {
 			return TY_VALUE
 		}
 		return ck_terr(nd.pos, "'%s' object is not callable", ck_pyname(ct))
-	}
-	if ct == TY_VALUE && len(list_get(nd.b)) == 3 && nd.c == 0 {
-		append(&ck_value_calls3, n)
 	}
 	if ck_cur_func != 0 {
 		ck_funcs[ck_cur_fi].dyn_calls = true
@@ -3180,17 +3157,6 @@ ck_check_func :: proc(fi: int) {
 	ck_spec = false
 }
 
-// The position that decides whether a function exists yet (a lambda: the module-level statement that holds it).
-ck_fn_pos :: proc(fn: Ck_Func) -> u32 {
-	if fn.method != 0 {
-		return nodes[classes[cmethods[fn.method].cls].node].pos
-	}
-	t := ck_tmpls[ck_insts[fn.inst].tmpl]
-	if t.lambda_node != 0 {
-		return t.top_pos
-	}
-	return nodes[fn.node].pos
-}
 
 ck_order_pos :: proc(pos: u32) -> int {
 	if i, ok := ck_top_order[pos]; ok {
@@ -5331,23 +5297,6 @@ ck_identity_never :: proc(a, b: Type_Id) -> bool {
 	}
 	return false
 }
-// The metaclass `type` can reach a Value (canopy has no run-time class creation, so a three-argument call of it, type(name, bases, dict), is not
-// supported): ck_meta_flow is set when `type` is used as a value, or when `type(x)`, `x.__class__` or getattr(x, <computed>) may give the class of a class
-// object. ck_value_calls3 holds the calls of a Value with three arguments; ck_meta_check refuses them when the flag is set.
-ck_meta_flow: bool
-ck_value_calls3: [dynamic]u32
-ck_meta_may_be_class :: proc(t: Type_Id) -> bool {
-	if t == TY_INVALID {
-		return true
-	}
-	#partial switch types[t].kind {
-	case .Value:
-		return t == TY_VALUE
-	case .Class_Obj, .Type_Obj:
-		return true
-	}
-	return false
-}
 ck_identity_object_name :: proc(n: u32) -> bool {
 	nd := nodes[n]
 	#partial switch nd.kind {
@@ -5971,8 +5920,8 @@ They describe the FINAL round of `check()` and are rebuilt (not appended to) in 
    * `classes[cid].cattrs[i]`: class attributes that are not methods (`Config.debug = True`); `.name` interned. Each has a present
      flag (runtime rt_cattr.present), so `hasattr` and reads before the first store behave like CPython.
    * `classes[cid].methods` = indexes into `cmethods` of the methods defined by `def`, in source order (each method name once).
-     Class_Method: name, cls, node (the Func_Def node), sym (Sym_Kind.Method symbol), is_init, nparams / nrequired (parameters
-     WITHOUT the receiver; nrequired = those without a default), slot (see 6). `classes[cid].init` = cmethods index of __init__
+     Class_Method: name, cls, node (the Func_Def node), sym (Sym_Kind.Method symbol), is_init, slot (see 6).
+     `classes[cid].init` = cmethods index of __init__
      (0 = the class has none).
    * `classes[cid].by_name`: a computed-name setattr / delattr (or an attribute store / delete whose receiver has an unknown class)
      can reach the class: its instances may need the runtime's per-instance name table (hdr.extra); the emitter needs no static
@@ -6297,7 +6246,6 @@ ck_collect_method :: proc(cid: int, stmt: u32) {
 	ck_check_params(stmt)
 	ptypes := make([dynamic]Type_Id, 0, count, context.temp_allocator)
 	pallowed := make([dynamic]u32, 0, count)
-	nrequired := 0
 	forced_param := false
 	for i in 0 ..< count {
 		pname := params[3 * i]
@@ -6312,9 +6260,6 @@ ck_collect_method :: proc(cid: int, stmt: u32) {
 			append(&ptypes, cls.inst_type)
 			append(&pallowed, 0)
 			continue
-		}
-		if default_value == 0 {
-			nrequired += 1
 		}
 		if annotation != 0 {
 			declared := ck_annotation(annotation)
@@ -6364,8 +6309,6 @@ ck_collect_method :: proc(cid: int, stmt: u32) {
 		sym       = sym,
 		slot      = ck_cls_slot[ck_ckey(cid, nd.a)],
 		is_init   = is_init,
-		nparams   = u32(count - 1),
-		nrequired = u32(nrequired),
 		live      = true,
 		needs_slot = true,
 	})
@@ -7181,9 +7124,6 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 	nodes[n].e = 0
 	cid, csym := ck_name_class(nd.a)
 	if cid >= 0 {
-		if text == "__class__" && mode == .Load {
-			ck_meta_flow = true
-		}
 		return ck_class_attr(n, cid, csym, mode)
 	}
 	if nodes[nd.a].kind == .Name {
@@ -7203,9 +7143,6 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 		}
 	}
 	ot := ck_expr(nd.a, false)
-	if text == "__class__" && mode == .Load && (ot == TY_INVALID || types[ot].kind != .Instance) {
-		ck_meta_flow = true
-	}
 	if ot == TY_INVALID {
 		return TY_INVALID
 	}
@@ -7350,9 +7287,6 @@ ck_attr_builtin :: proc(n: u32, b: Builtin, fname: string) -> Type_Id {
 	args := ck_args(nd, fname, lo, hi)
 	ot := ck_expr(args[0], false)
 	nt := ck_expr(args[1], false)
-	if b == .Getattr && (nodes[args[1]].kind != .Str_Lit || intern_get(nodes[args[1]].a) == "__class__") && !(ot != TY_INVALID && types[ot].kind == .Instance) {
-		ck_meta_flow = true
-	}
 	for extra_arg in args[2:] {
 		ck_expr(extra_arg, false)
 	}
@@ -8446,9 +8380,7 @@ ck_builtin_call :: proc(n: u32, b: Builtin, name: string) -> Type_Id {
 			}
 			return TY_VALUE
 		}
-		if ck_meta_may_be_class(ck_expr_view(targs[0], true)) {
-			ck_meta_flow = true
-		}
+		_ = ck_expr_view(targs[0], true)
 		return TY_VALUE
 	case .Issubclass:
 		sargs := ck_args(nd, name, 2, 2)

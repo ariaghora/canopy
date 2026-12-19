@@ -6525,7 +6525,6 @@ ld_finalize_sources :: proc() {
 		append(&all_source, ..rec.data)
 		append(&source_units, Source_Unit {
 			path = rec.path,
-			module_name = rec.name,
 			base = base,
 			length = u32(len(rec.data)),
 			root = rec.root,
