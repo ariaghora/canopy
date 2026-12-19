@@ -443,6 +443,7 @@ rt_val rt_zip_val(void) { return rt_val_func(&rt_zip_fn); }
 rt_val rt_with_enter(rt_val mgr)
 {
     if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_enter(mgr);
+    if (rt_val_is_memview(mgr)) return mgr;
     static const rt_name *en, *xn;
     if (!en) { en = rt_name_c("__enter__"); xn = rt_name_c("__exit__"); }
     rt_val ef, xf;
@@ -461,6 +462,11 @@ rt_val rt_with_enter(rt_val mgr)
 rt_bool rt_with_exit(rt_val mgr, rt_val exc)
 {
     if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_exit(mgr, exc);
+    if (rt_val_is_memview(mgr)) {
+        rt_bytes *mv = rt_val_bytes_ptr(mgr);
+        if (mv->owner) { mv->owner->exports--; mv->owner = NULL; }
+        return 0;
+    }
     static const rt_name *xn;
     if (!xn) xn = rt_name_c("__exit__");
     rt_val a[3];
@@ -473,6 +479,11 @@ rt_bool rt_with_exit(rt_val mgr, rt_val exc)
 rt_val rt_with_exit_none(rt_val mgr)
 {
     if (rt_val_is_pyobj(mgr) && rt_pybridge_ops) return rt_pybridge_ops->with_exit_none(mgr);
+    if (rt_val_is_memview(mgr)) {
+        rt_bytes *mv = rt_val_bytes_ptr(mgr);
+        if (mv->owner) { mv->owner->exports--; mv->owner = NULL; }
+        return rt_val_none();
+    }
     static const rt_name *xn;
     if (!xn) xn = rt_name_c("__exit__");
     rt_val a[3];

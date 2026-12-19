@@ -1665,6 +1665,18 @@ rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, int64_t
             }
             return rt_val_none();
         }
+        if (BYM("__enter__")) {
+            by_argc(name, nargs, 0, 0);
+            return recv;
+        }
+        if (BYM("__exit__")) {
+            by_argc(name, nargs, 3, 3);
+            if (rt_val_bytes_ptr(recv)->owner) {
+                rt_val_bytes_ptr(recv)->owner->exports--;
+                rt_val_bytes_ptr(recv)->owner = NULL;
+            }
+            return rt_val_none();
+        }
         if (BYM("tolist")) {
             by_argc(name, nargs, 0, 0);
             rt_list *l = rt_list_new_cap(b->len);
