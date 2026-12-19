@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 
 // Compile-time warnings (docs/DESIGN.md "Warnings"). The warning analysis is a read-only pass over the
@@ -161,7 +162,7 @@ w_method_of_node: map[u32]^W_Func
 w_fields:         map[u64]^W_Field
 w_scopes:         [dynamic]^W_Scope
 w_module_scope:   ^W_Scope
-w_cache:          map[u32]^WType
+w_cache:          []^WType
 w_diags:          [dynamic]W_Diag
 w_diag_keys:      map[u64]bool
 w_math_aliases:   map[u32]bool    // module name or alias bound to `math`
@@ -173,7 +174,7 @@ w_plan_ret_width: map[u32]bool // Return statement position: return needs a Valu
 w_uf:              map[^WType]^WType // union-find parent of aliased container shapes
 w_loose_roots:     map[^WType]bool // canonical container shape: element type is no longer trustworthy
 w_persistent_shapes: map[^WType]bool // container shapes owned by cached annotations
-w_anno_cache:      map[u32]^WType // annotation node -> shape (persists over fixpoint rounds)
+w_anno_cache:      []^WType // annotation node -> shape (persists over fixpoint rounds)
 w_var_widened:     map[u64]bool // (scope owner, name) -> declared variable widened to Value
 w_var_tainted:     map[u64]bool // (scope owner, name) -> untyped variable received a loose value
 w_field_widened:   map[u64]bool // field key -> declared field widened to Value
@@ -204,6 +205,10 @@ w_attr_name_pos :: proc(node: u32) -> u32 {
 	if nd.kind != .Attribute {
 		return nd.pos
 	}
+	n_toks := len(tokens)
+	if source_is_combined || n_toks == 0 {
+		return nd.pos
+	}
 	obj := nd.a
 	start := nd.pos
 	if obj != 0 {
@@ -212,15 +217,21 @@ w_attr_name_pos :: proc(node: u32) -> u32 {
 			start = w_attr_name_pos(obj) + u32(len(intern_get(nodes[obj].b)))
 		}
 	}
+	if start > tokens.start[n_toks - 1] {
+		return nd.pos
+	}
 	name := intern_get(nd.b)
-	idx := 0
-	for i in 0 ..< len(tokens) {
-		if tokens.start[i] >= start {
-			idx = i
-			break
+	// Binary search for first token with tokens.start[i] >= start.
+	lo, hi := 0, n_toks - 1
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if tokens.start[mid] < start {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	for i := idx; i + 1 < len(tokens); i += 1 {
+	for i := lo; i + 1 < n_toks; i += 1 {
 		if tokens.kind[i] == .Op && token_text(i) == "." && tokens.kind[i + 1] == .Name && token_text(i + 1) == name {
 			return tokens.start[i + 1]
 		}
@@ -1148,11 +1159,15 @@ w_annotation :: proc(n: u32) -> ^WType {
 	if n == 0 {
 		return wn_unknown
 	}
-	if cached, ok := w_anno_cache[n]; ok {
-		return cached
+	if int(n) < len(w_anno_cache) {
+		if cached := w_anno_cache[n]; cached != nil {
+			return cached
+		}
 	}
 	t := w_annotation_build(n)
-	w_anno_cache[n] = t
+	if int(n) < len(w_anno_cache) {
+		w_anno_cache[n] = t
+	}
 	w_mark_persistent(t)
 	return t
 }
@@ -2360,11 +2375,15 @@ w_expr :: proc(n: u32) -> ^WType {
 	if n == 0 {
 		return wn_unknown
 	}
-	if cached, ok := w_cache[n]; ok {
-		return cached
+	if int(n) < len(w_cache) {
+		if cached := w_cache[n]; cached != nil {
+			return cached
+		}
 	}
 	res := w_expr_uncached(n)
-	w_cache[n] = res
+	if int(n) < len(w_cache) {
+		w_cache[n] = res
+	}
 	return res
 }
 
@@ -3337,7 +3356,11 @@ w_run_pass :: proc() {
 	w_method_of_node = make(map[u32]^W_Func, 16)
 	w_fields = make(map[u64]^W_Field, 32)
 	w_scopes = make([dynamic]^W_Scope, 0, 4, context.allocator)
-	w_cache = make(map[u32]^WType, 64)
+	if len(w_cache) < len(nodes) {
+		w_cache = make([]^WType, len(nodes))
+	} else {
+		mem.zero_slice(w_cache)
+	}
 	w_diags = make([dynamic]W_Diag, 0, 8, context.allocator)
 	w_diag_keys = make(map[u64]bool, 16)
 	w_module_nodes = make([dynamic]u32, 0, 32, context.allocator)
@@ -3395,7 +3418,8 @@ warnings_prepare :: proc() {
 	w_uf = make(map[^WType]^WType)
 	w_loose_roots = make(map[^WType]bool)
 	w_persistent_shapes = make(map[^WType]bool)
-	w_anno_cache = make(map[u32]^WType)
+	w_anno_cache = make([]^WType, len(nodes))
+	w_cache = nil
 	w_var_widened = make(map[u64]bool)
 	w_var_tainted = make(map[u64]bool)
 	w_field_widened = make(map[u64]bool)

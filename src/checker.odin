@@ -1026,7 +1026,18 @@ ck_finalize :: proc() {
 			taken[fmt.tprintf("py_%s_set", intern_get(s.name))] = true
 		}
 	}
+	// Bucket used instances by template index in one O(N) pass instead of O(tmpls * insts).
+	insts_by_tmpl := make([][dynamic]int, len(ck_tmpls), context.temp_allocator)
+	for inst, i in ck_insts {
+		if inst.used && inst.tmpl >= 0 && inst.tmpl < len(ck_tmpls) {
+			append(&insts_by_tmpl[inst.tmpl], i)
+		}
+	}
 	for ti in 0 ..< len(ck_tmpls) {
+		bucket := insts_by_tmpl[ti]
+		if len(bucket) == 0 {
+			continue
+		}
 		t := ck_tmpls[ti]
 		base: string
 		if t.lambda_node != 0 {
@@ -1044,10 +1055,7 @@ ck_finalize :: proc() {
 			base = intern_get(t.name)
 		}
 		number := 0
-		for i in 0 ..< len(ck_insts) {
-			if ck_insts[i].tmpl != ti || !ck_insts[i].used {
-				continue
-			}
+		for i in bucket {
 			name: string
 			if number == 0 {
 				name = fmt.aprintf("py_%s", base)
@@ -1103,6 +1111,7 @@ ck_round_label :: proc(round: int) -> string {
 check :: proc() {
 	native_desugar_imports()
 	ck_init()
+	ck_prescan_walrus_funcs()
 	warnings_prepare()
 	ck_meta_flow = false
 	clear(&ck_value_calls3)
@@ -2925,10 +2934,76 @@ ck_scan_locals :: proc(ref: u32) {
 	}
 }
 
+ck_fn_has_walrus: map[u32]bool // original Func_Def node -> whether its body contains any `.Walrus` node
+
+Ck_Walrus_Scan_Ctx :: struct {
+	fn_nodes: []u32,
+	has_w:    []bool,
+}
+
+ck_walrus_scan_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
+	_ = worker_id
+	ctx := (^Ck_Walrus_Scan_Ctx)(user_data)
+	tmp := make([dynamic]u32, 0, 4, context.temp_allocator)
+	for i in start ..< end {
+		clear(&tmp)
+		fn := ctx.fn_nodes[i]
+		for s in list_get(nodes[fn].c) {
+			walrus_stmt(s, &tmp)
+			if len(tmp) > 0 {
+				ctx.has_w[i] = true
+				break
+			}
+		}
+	}
+}
+
+// Precompute in parallel which top-level functions and class methods actually contain a `:=` walrus
+// expression so `ck_check_func` skips walrus scanning and flow cloning on functions without any.
+ck_prescan_walrus_funcs :: proc() {
+	clear(&ck_fn_has_walrus)
+	if !have_walrus {
+		return
+	}
+	fn_nodes := make([dynamic]u32, 0, 128, context.temp_allocator)
+	for stmt in list_get(nodes[module_root].a) {
+		nd := nodes[stmt]
+		if nd.kind == .Func_Def {
+			append(&fn_nodes, stmt)
+		} else if nd.kind == .Class_Def {
+			for m in list_get(nd.b) {
+				if nodes[m].kind == .Func_Def {
+					append(&fn_nodes, m)
+				}
+			}
+		}
+	}
+	if len(fn_nodes) == 0 {
+		return
+	}
+	has_w := make([]bool, len(fn_nodes), context.temp_allocator)
+	ctx := Ck_Walrus_Scan_Ctx{fn_nodes = fn_nodes[:], has_w = has_w}
+	par_for(len(fn_nodes), 64, 32, .Stage, &ctx, ck_walrus_scan_worker)
+	par_reset_stage()
+	for fn, i in fn_nodes {
+		if has_w[i] {
+			ck_fn_has_walrus[fn] = true
+		}
+	}
+}
+
 ck_check_func :: proc(fi: int) {
 	fn := ck_funcs[fi]
 	node := nodes[fn.node]
 	ftype := types[symbols[fn.sym].type]
+	saved_have_walrus := have_walrus
+	if have_walrus {
+		orig_fn := cmethods[fn.method].node if fn.method != 0 else ck_tmpls[ck_insts[fn.inst].tmpl].node
+		if !ck_fn_has_walrus[orig_fn] && ck_tmpls[ck_insts[fn.inst].tmpl].lambda_node == 0 {
+			have_walrus = false
+		}
+	}
+	defer have_walrus = saved_have_walrus
 	ck_cur_func = fn.node
 	ck_cur_fi = fi
 	ck_flow_base = u32(len(symbols))
@@ -3154,13 +3229,47 @@ ck_visit :: proc(fi: int, c: []u64, visited: []bool, cond: [][]u64, stack: ^[dyn
 }
 
 ck_check_calls :: proc() {
-	// the instances a dynamic call may reach: every function that escapes
-	escapees := make([dynamic]int, 0, 8, context.temp_allocator)
-	for fn, i in ck_funcs {
-		if fn.method == 0 && ck_insts[fn.inst].dyn {
-			append(&escapees, i)
+	// Index escaping functions by how they escape:
+	//   * mod_escapees: escaped by module-level code (e.by < 0), sorted by earliest active top_order
+	//   * fn_escapees_by[by_fi]: escaped by function `by_fi` (e.by >= 0)
+	Mod_Escapee :: struct {
+		ei:      int,
+		min_top: int,
+	}
+	n_funcs := len(ck_funcs)
+	mod_escapees := make([dynamic]Mod_Escapee, 0, 16, context.temp_allocator)
+	fn_escapees_by := make([][dynamic]int, n_funcs, context.temp_allocator)
+	for fn, ei in ck_funcs {
+		if fn.method != 0 || !ck_insts[fn.inst].dyn {
+			continue
+		}
+		t := ck_tmpls[ck_insts[fn.inst].tmpl]
+		has_mod := false
+		min_mod_top := max(int)
+		for e in t.esc {
+			if e.by < 0 {
+				has_mod = true
+				if e.top_order < min_mod_top {
+					min_mod_top = e.top_order
+				}
+			} else if e.by < n_funcs {
+				list := &fn_escapees_by[e.by]
+				if len(list^) == 0 || list[len(list^) - 1] != ei {
+					append(list, ei)
+				}
+			}
+		}
+		if has_mod {
+			append(&mod_escapees, Mod_Escapee{ei = ei, min_top = max(t.top_order, min_mod_top)})
 		}
 	}
+	slice.sort_by(mod_escapees[:], proc(a, b: Mod_Escapee) -> bool {
+		if a.min_top != b.min_top {
+			return a.min_top < b.min_top
+		}
+		return a.ei < b.ei
+	})
+
 	// the sites in execution order: a function that an earlier site ran has run when a later site is reached
 	order := make([]int, len(ck_sites), context.temp_allocator)
 	for si in 0 ..< len(ck_sites) {
@@ -3174,26 +3283,42 @@ ck_check_calls :: proc() {
 		}
 		return a < b
 	})
-	ran := make([]bool, len(ck_funcs), context.temp_allocator)
-	visited := make([]bool, len(ck_funcs), context.temp_allocator)
-	cond := make([][]u64, len(ck_funcs), context.temp_allocator)
+
+	ran := make([]bool, n_funcs, context.temp_allocator)
+	in_ran_escapees := make([]bool, n_funcs, context.temp_allocator)
+	ran_escapees := make([dynamic]int, 0, 16, context.temp_allocator)
+	visited := make([]bool, n_funcs, context.temp_allocator)
+	cond := make([][]u64, n_funcs, context.temp_allocator)
 	ck_site_cond = cond
 	stack := make([dynamic]int, 0, 64, context.temp_allocator)
 	touched := make([dynamic]int, 0, 64, context.temp_allocator)
+	popped_for_esc := make([dynamic]int, 0, 64, context.temp_allocator)
+
 	for si in order {
 		site := ck_sites[si]
 		clear(&stack)
 		clear(&touched)
+		clear(&popped_for_esc)
 		root := -1
 		root_name := "a call through a function value"
 		dyn_seen := false
+		base_esc_checked := false
 		if site.callee != 0 {
 			root = ck_func_of[site.callee]
 			ck_visit(root, nil, visited, cond, &stack, &touched)
 			root_name = intern_get(symbols[site.callee].name)
 		} else {
 			dyn_seen = true
-			for ei in escapees {
+			base_esc_checked = true
+			for me in mod_escapees {
+				if me.min_top > site.top_order {
+					break
+				}
+				if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
+					ck_visit(me.ei, c, visited, cond, &stack, &touched)
+				}
+			}
+			for ei in ran_escapees {
 				if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
 					ck_visit(ei, c, visited, cond, &stack, &touched)
 				}
@@ -3202,6 +3327,9 @@ ck_check_calls :: proc() {
 		for {
 			for len(stack) > 0 {
 				fi := pop(&stack)
+				if len(fn_escapees_by[fi]) > 0 {
+					append(&popped_for_esc, fi)
+				}
 				fn := ck_funcs[fi]
 				fn_name := intern_get(symbols[fn.sym].name)
 				if fn.top_order > site.top_order {
@@ -3254,12 +3382,37 @@ ck_check_calls :: proc() {
 			// a function made a value by code that this call runs can be called by a dynamic call it runs, whatever the order
 			progressed := false
 			if dyn_seen {
-				for ei in escapees {
-					if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
-						if ck_visit(ei, c, visited, cond, &stack, &touched) {
-							progressed = true
+				if !base_esc_checked {
+					base_esc_checked = true
+					for me in mod_escapees {
+						if me.min_top > site.top_order {
+							break
+						}
+						if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
+							if ck_visit(me.ei, c, visited, cond, &stack, &touched) {
+								progressed = true
+							}
 						}
 					}
+					for ei in ran_escapees {
+						if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
+							if ck_visit(ei, c, visited, cond, &stack, &touched) {
+								progressed = true
+							}
+						}
+					}
+				}
+				if len(popped_for_esc) > 0 {
+					for by_fi in popped_for_esc {
+						for ei in fn_escapees_by[by_fi] {
+							if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
+								if ck_visit(ei, c, visited, cond, &stack, &touched) {
+									progressed = true
+								}
+							}
+						}
+					}
+					clear(&popped_for_esc)
 				}
 			}
 			if !progressed {
@@ -3267,7 +3420,15 @@ ck_check_calls :: proc() {
 			}
 		}
 		for fi in touched {
-			ran[fi] = true
+			if !ran[fi] {
+				ran[fi] = true
+				for ei in fn_escapees_by[fi] {
+					if !in_ran_escapees[ei] {
+						in_ran_escapees[ei] = true
+						append(&ran_escapees, ei)
+					}
+				}
+			}
 			visited[fi] = false
 			cond[fi] = nil
 		}

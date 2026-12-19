@@ -65,12 +65,21 @@ Source_Unit :: struct {
 
 @(thread_local) source_units:       [dynamic]Source_Unit
 @(thread_local) source_is_combined: bool
+@(thread_local) tl_last_unit:       int
 all_source:         [dynamic]byte
+unit_line_starts:   [dynamic][]u32
 
 unit_of_pos :: proc(pos: u32) -> int {
 	n := len(source_units)
 	if n == 0 {
 		return 0
+	}
+	last := tl_last_unit
+	if last >= 0 && last < n {
+		u := source_units[last]
+		if pos >= u.base && pos < u.base + u.length {
+			return last
+		}
 	}
 	// source_units are appended in non-decreasing base order; binary search for the unit holding `pos`.
 	lo, hi := 0, n - 1
@@ -82,14 +91,17 @@ unit_of_pos :: proc(pos: u32) -> int {
 		} else if pos >= u.base + u.length {
 			lo = mid + 1
 		} else {
+			tl_last_unit = mid
 			return mid
 		}
 	}
 	if hi >= 0 && pos == source_units[hi].base + source_units[hi].length {
+		tl_last_unit = hi
 		return hi
 	}
 	for u, i in source_units {
 		if pos == u.base + u.length {
+			tl_last_unit = i
 			return i
 		}
 	}
@@ -103,22 +115,60 @@ path_at :: proc(pos: u32) -> string {
 	return source_units[unit_of_pos(pos)].path
 }
 
+line_col_from_starts :: proc(starts: []u32, end: u32) -> (line: int, col: int) {
+	// Binary search for the largest starts[mid] <= end.
+	lo, hi := 0, len(starts) - 1
+	for lo < hi {
+		mid := lo + (hi - lo + 1) / 2
+		if starts[mid] <= end {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo + 1, int(end - starts[lo])
+}
+
 // Line (1-based) and byte column (0-based) of a byte offset.
 line_col :: proc(offset: u32) -> (line: int, col: int) {
+	if source_is_combined && len(source_units) > 0 {
+		uidx := unit_of_pos(offset)
+		u := source_units[uidx]
+		end := min(offset, u.base + u.length)
+		if fe_err_catch == nil {
+			if len(unit_line_starts) < len(source_units) {
+				resize(&unit_line_starts, len(source_units))
+			}
+			starts := unit_line_starts[uidx]
+			if len(starts) == 0 {
+				buf := make([dynamic]u32, 0, 64, vmem.arena_allocator(&whole_arena))
+				append(&buf, u.base)
+				limit := int(u.base + u.length)
+				for i := int(u.base); i < limit; i += 1 {
+					if source[i] == '\n' {
+						append(&buf, u32(i + 1))
+					}
+				}
+				starts = buf[:]
+				unit_line_starts[uidx] = starts
+			}
+			return line_col_from_starts(starts, end)
+		}
+		line = 1
+		line_start := int(u.base)
+		for i := line_start; i < int(end); i += 1 {
+			if source[i] == '\n' {
+				line += 1
+				line_start = i + 1
+			}
+		}
+		col = int(end) - line_start
+		return
+	}
 	line = 1
 	line_start := 0
-	end: int
-	if source_is_combined && len(source_units) > 0 {
-		u := source_units[unit_of_pos(offset)]
-		line_start = int(u.base)
-		end = min(int(offset), int(u.base + u.length))
-	} else {
-		end = min(int(offset), len(source))
-	}
+	end := min(int(offset), len(source))
 	for i in 0 ..< end {
-		if i < line_start {
-			continue
-		}
 		if source[i] == '\n' {
 			line += 1
 			line_start = i + 1
