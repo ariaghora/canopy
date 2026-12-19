@@ -8,6 +8,12 @@
 #define PY_SSL_CERT_OPTIONAL 1
 #define PY_SSL_CERT_REQUIRED 2
 
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+#define SSL_ASN1_LEN(s) ASN1_STRING_get_length(s)
+#else
+#define SSL_ASN1_LEN(s) ASN1_STRING_length(s)
+#endif
+
 #define PY_SSL_VERSION_TLS        2
 #define PY_SSL_VERSION_TLS_CLIENT 16
 #define PY_SSL_VERSION_TLS_SERVER 17
@@ -328,7 +334,7 @@ static rt_val ssl_str_from_asn1(const ASN1_STRING *s)
     int len = ASN1_STRING_to_UTF8(&utf8, s);
     if (len < 0) {
         const unsigned char *p = ASN1_STRING_get0_data(s);
-        int n = ASN1_STRING_length(s);
+        int n = SSL_ASN1_LEN(s);
         char *buf = rt_alloc((size_t)(n > 0 ? n : 0) + 1);
         if (n > 0) memcpy(buf, p, (size_t)n);
         buf[n > 0 ? n : 0] = '\0';
@@ -345,7 +351,7 @@ static rt_val ssl_tuple_from_list(rt_list *lst)
 {
     rt_tuple *t = rt_tuple_new(lst->len);
     for (int64_t i = 0; i < lst->len; i++) {
-        t->items[i] = lst->items[i];
+        t->items[i] = rt_list_get(lst, i);
     }
     return rt_val_tuple(t);
 }
@@ -357,7 +363,7 @@ static rt_val ssl_decode_x509_name(const X509_NAME *name)
     int prev_set = -1;
     rt_list *cur_rdn = NULL;
     for (int i = 0; i < n; i++) {
-        X509_NAME_ENTRY *e = X509_NAME_get_entry(name, i);
+        const X509_NAME_ENTRY *e = X509_NAME_get_entry(name, i);
         int set = X509_NAME_ENTRY_set(e);
         if (cur_rdn == NULL || set != prev_set) {
             if (cur_rdn != NULL) {
@@ -366,8 +372,8 @@ static rt_val ssl_decode_x509_name(const X509_NAME *name)
             cur_rdn = rt_list_new_cap(2);
             prev_set = set;
         }
-        ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
-        ASN1_STRING *val = X509_NAME_ENTRY_get_data(e);
+        const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
+        const ASN1_STRING *val = X509_NAME_ENTRY_get_data(e);
         int nid = OBJ_obj2nid(obj);
         const char *kname = (nid != NID_undef) ? OBJ_nid2ln(nid) : NULL;
         char oidbuf[128];
@@ -433,7 +439,7 @@ static rt_val ssl_decode_san(X509 *cert)
             break;
         case GEN_IPADD: {
             const unsigned char *ip = ASN1_STRING_get0_data(gn->d.iPAddress);
-            int iplen = ASN1_STRING_length(gn->d.iPAddress);
+            int iplen = SSL_ASN1_LEN(gn->d.iPAddress);
             char ipbuf[128];
             ipbuf[0] = '\0';
 #if defined(__unix__) || defined(__APPLE__)
@@ -768,7 +774,7 @@ static int ssl_is_ctx_obj(rt_val v)
 {
     if (!rt_val_is_obj(v)) return 0;
     rt_class *c = rt_val_obj_ptr(v)->cls;
-    return rt_class_issubclass(c, &rt_nc__ssl__SSLContext);
+    return rt_class_is_subclass(c, &rt_nc__ssl__SSLContext);
 }
 
 static rt_ssl_ctx_obj *ssl_ctx_self(rt_val *a, int64_t n, const char *meth)
@@ -822,7 +828,7 @@ static int ssl_sni_cb(SSL *ssl, int *al, void *arg)
         sname ? sys_cstr(sname) : rt_val_none(),
         rt_val_obj(&ctx->hdr),
     };
-    rt_val ret = rt_call(ctx->sni_callback, argv, 3);
+    rt_val ret = rt_val_call(ctx->sni_callback, argv, 3);
     if (rt_val_is_none(ret)) return SSL_TLSEXT_ERR_OK;
     if (rt_val_is_int(ret)) {
         *al = (int)rt_val_i48(ret);
@@ -838,7 +844,7 @@ static rt_val ssl_ctx_new(rt_val *a, int64_t n)
         rt_fail("TypeError", "_SSLContext.__new__(X): X is not a type object");
     }
     rt_class *cls = rt_val_class_ptr(a[0]);
-    if (!rt_class_issubclass(cls, &rt_nc__ssl__SSLContext)) {
+    if (!rt_class_is_subclass(cls, &rt_nc__ssl__SSLContext)) {
         rt_fail("TypeError", "_SSLContext.__new__(X): X is not a subtype of _SSLContext");
     }
     int64_t proto = (n >= 2) ? ssl_int_arg(a[1]) : PY_SSL_VERSION_TLS;
@@ -944,7 +950,7 @@ static rt_val ssl_ctx_get_check_hostname(rt_val *a, int64_t n)
 static rt_val ssl_ctx_set_check_hostname(rt_val *a, int64_t n)
 {
     rt_ssl_ctx_obj *o = ssl_ctx_self(a, n, "check_hostname");
-    int truth = rt_val_truth(a[1]) ? 1 : 0;
+    int truth = rt_val_truthy(a[1]) ? 1 : 0;
     if (truth && SSL_CTX_get_verify_mode((SSL_CTX *)o->ssl_ctx) == SSL_VERIFY_NONE) {
         SSL_CTX_set_verify((SSL_CTX *)o->ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
     }
@@ -1114,7 +1120,7 @@ static rt_val ssl_ctx_get_pha(rt_val *a, int64_t n)
 static rt_val ssl_ctx_set_pha(rt_val *a, int64_t n)
 {
     rt_ssl_ctx_obj *o = ssl_ctx_self(a, n, "post_handshake_auth");
-    int v = rt_val_truth(a[1]) ? 1 : 0;
+    int v = rt_val_truthy(a[1]) ? 1 : 0;
     o->post_handshake_auth = v;
     SSL_CTX_set_post_handshake_auth((SSL_CTX *)o->ssl_ctx, v);
     return rt_val_none();
@@ -1174,7 +1180,7 @@ static rt_val ssl_ctx_load_cert_chain(rt_val *a, int64_t n)
 
     if (!rt_val_is_none(pw_val)) {
         if (!rt_val_is_str(pw_val) && !RT_BYTESLIKE_P(pw_val)) {
-            pw_val = rt_call(pw_val, NULL, 0);
+            pw_val = rt_val_call(pw_val, NULL, 0);
         }
         ud.pw = ssl_cstr_from_val(pw_val, &ud.len);
         SSL_CTX_set_default_passwd_cb(ctx, ssl_pw_cb);
@@ -1416,7 +1422,7 @@ static rt_val ssl_ctx_cert_store_stats(rt_val *a, int64_t n)
     X509_STORE *store = SSL_CTX_get_cert_store((SSL_CTX *)o->ssl_ctx);
     int x509 = 0, crl = 0, ca = 0;
     if (store) {
-        STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+        STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
         int cnt = objs ? sk_X509_OBJECT_num(objs) : 0;
         for (int i = 0; i < cnt; i++) {
             X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
@@ -1428,6 +1434,7 @@ static rt_val ssl_ctx_cert_store_stats(rt_val *a, int64_t n)
                 crl++;
             }
         }
+        if (objs) sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
     }
     rt_dict *d = rt_dict_new();
     dict_set_raw(d, sys_cstr("x509"), rt_val_int(x509));
@@ -1439,11 +1446,11 @@ static rt_val ssl_ctx_cert_store_stats(rt_val *a, int64_t n)
 static rt_val ssl_ctx_get_ca_certs(rt_val *a, int64_t n)
 {
     rt_ssl_ctx_obj *o = ssl_ctx_self(a, n, "get_ca_certs");
-    int binary = (n >= 2) ? (rt_val_truth(a[1]) ? 1 : 0) : 0;
+    int binary = (n >= 2) ? (rt_val_truthy(a[1]) ? 1 : 0) : 0;
     X509_STORE *store = SSL_CTX_get_cert_store((SSL_CTX *)o->ssl_ctx);
     rt_list *lst = rt_list_new_cap(8);
     if (store) {
-        STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+        STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
         int cnt = objs ? sk_X509_OBJECT_num(objs) : 0;
         for (int i = 0; i < cnt; i++) {
             X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
@@ -1454,6 +1461,7 @@ static rt_val ssl_ctx_get_ca_certs(rt_val *a, int64_t n)
                 }
             }
         }
+        if (objs) sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
     }
     return rt_val_list(lst);
 }
@@ -1580,12 +1588,12 @@ static rt_val ssl_create_sslobj(
 
     if (!rt_val_is_none(sock_val)) {
         int fd = -1;
-        if (rt_val_is_obj(sock_val) && rt_class_issubclass(rt_val_obj_ptr(sock_val)->cls, &rt_nc__socket_socket)) {
+        if (rt_val_is_obj(sock_val) && rt_class_is_subclass(rt_val_obj_ptr(sock_val)->cls, &rt_nc__socket_socket)) {
             rt_socket_obj *so = (rt_socket_obj *)rt_val_obj_ptr(sock_val);
             fd = so->fd_plus_1 - 1;
         } else {
-            rt_val fn = rt_obj_getattr(sock_val, rt_name_c("fileno"));
-            rt_val fdv = rt_call(fn, NULL, 0);
+            rt_val fn = rt_val_getattr(sock_val, rt_name_c("fileno"));
+            rt_val fdv = rt_val_call(fn, NULL, 0);
             fd = (int)ssl_int_arg(fdv);
         }
         if (fd < 0) {
@@ -1656,7 +1664,7 @@ static rt_val ssl_ctx_wrap_socket(rt_val *a, int64_t n)
     /* (self, sock, server_side, server_hostname=None, owner=None, session=None) */
     rt_ssl_ctx_obj *ctx = ssl_ctx_self(a, n, "_wrap_socket");
     if (n < 3) rt_fail("TypeError", "_wrap_socket() missing required arguments");
-    int server_side = rt_val_truth(a[2]) ? 1 : 0;
+    int server_side = rt_val_truthy(a[2]) ? 1 : 0;
     rt_val host = (n >= 4) ? a[3] : rt_val_none();
     rt_val owner = (n >= 5) ? a[4] : rt_val_none();
     rt_val sess = (n >= 6) ? a[5] : rt_val_none();
@@ -1675,7 +1683,7 @@ static rt_val ssl_ctx_wrap_bio(rt_val *a, int64_t n)
     }
     rt_ssl_bio_obj *in_bio = (rt_ssl_bio_obj *)rt_val_obj_ptr(a[1]);
     rt_ssl_bio_obj *out_bio = (rt_ssl_bio_obj *)rt_val_obj_ptr(a[2]);
-    int server_side = rt_val_truth(a[3]) ? 1 : 0;
+    int server_side = rt_val_truthy(a[3]) ? 1 : 0;
     rt_val host = (n >= 5) ? a[4] : rt_val_none();
     rt_val owner = (n >= 6) ? a[5] : rt_val_none();
     rt_val sess = (n >= 7) ? a[6] : rt_val_none();
@@ -1729,7 +1737,7 @@ static int ssl_wait_socket(rt_ssl_sock_obj *o, int ssl_err, double deadline, int
     if (fd < 0) return 0;
     int has_t = 0;
     double timeout_s = -1.0;
-    if (rt_val_is_obj(o->sock_val) && rt_class_issubclass(rt_val_obj_ptr(o->sock_val)->cls, &rt_nc__socket_socket)) {
+    if (rt_val_is_obj(o->sock_val) && rt_class_is_subclass(rt_val_obj_ptr(o->sock_val)->cls, &rt_nc__socket_socket)) {
         rt_socket_obj *so = (rt_socket_obj *)rt_val_obj_ptr(o->sock_val);
         has_t = so->has_timeout;
         timeout_s = so->timeout_sec;
@@ -1770,7 +1778,7 @@ static void ssl_get_deadline(rt_ssl_sock_obj *o, int *has_timeout, double *deadl
     *has_timeout = 0;
     *deadline = 0.0;
     if (!rt_val_is_none(o->sock_val) && rt_val_is_obj(o->sock_val) &&
-        rt_class_issubclass(rt_val_obj_ptr(o->sock_val)->cls, &rt_nc__socket_socket)) {
+        rt_class_is_subclass(rt_val_obj_ptr(o->sock_val)->cls, &rt_nc__socket_socket)) {
         rt_socket_obj *so = (rt_socket_obj *)rt_val_obj_ptr(o->sock_val);
         if (so->has_timeout && so->timeout_sec > 0.0) {
             *has_timeout = 1;
@@ -1986,7 +1994,7 @@ static rt_val ssl_sock_compression(rt_val *a, int64_t n)
 static rt_val ssl_sock_getpeercert(rt_val *a, int64_t n)
 {
     rt_ssl_sock_obj *o = ssl_sock_self(a, n, "getpeercert");
-    int binary = (n >= 2) ? (rt_val_truth(a[1]) ? 1 : 0) : 0;
+    int binary = (n >= 2) ? (rt_val_truthy(a[1]) ? 1 : 0) : 0;
     if (!o->ssl) rt_fail("ValueError", "SSL object closed");
     if (!o->handshake_done) rt_fail("ValueError", "handshake not done yet");
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -2206,7 +2214,7 @@ static rt_val ssl_mod_txt2obj(rt_val *a, int64_t n)
 {
     /* (txt, name=False) */
     if (n < 1 || !rt_val_is_str(a[0])) rt_fail("TypeError", "txt2obj() argument 1 must be str");
-    int allow_name = (n >= 2) ? (rt_val_truth(a[1]) ? 1 : 0) : 0;
+    int allow_name = (n >= 2) ? (rt_val_truthy(a[1]) ? 1 : 0) : 0;
     char *txt = ssl_cstr_from_val(a[0], NULL);
     ASN1_OBJECT *obj = OBJ_txt2obj(txt, !allow_name);
     if (!obj) {
