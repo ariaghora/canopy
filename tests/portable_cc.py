@@ -45,6 +45,7 @@ class Item:
     def __init__(self, ident: str, path: Path, cwd: Path) -> None:
         self.ident, self.path, self.cwd = ident, path, cwd
         self.args = rt.read_args(path)
+        self.flags: list[str] = []
         self.dir: Path | None = None
         self.exp_out = b""
         self.exp_rc: int | None = 0
@@ -68,16 +69,19 @@ def prepare(canopy: Path, it: Item, work: Path) -> Item:
     if hdrs.expect_error:
         it.note = "skipped (expected compile error)"
         return it
+    it.flags = list(hdrs.flags)
     d = work / it.ident
     d.mkdir(parents=True, exist_ok=True)
     exp = run(["env", "PYTHONHASHSEED=0", sys.executable, "-X", "utf8", "-B", str(it.path), *it.args], 60, cwd=it.cwd)
     if exp.rc is None or exp.rc < 0:
-        it.note = "the python3 oracle run failed"
+        reason = f"[{exp.limit}]" if exp.limit else f"rc {exp.rc}"
+        it.note = f"the python3 oracle run failed ({reason})"
         return it
     it.exp_out, it.exp_rc, it.exp_err = exp.out, exp.rc, exp.err
     p = run([str(canopy), str(it.path), "--emit-c", str(d / "prog.c"), *hdrs.flags], 120)
     if p.rc != 0 or not (d / "prog.c").is_file():
-        it.note = "canopy did not emit C: " + p.err.decode("utf-8", "replace").strip().split("\n")[-1][:200]
+        detail = f"[{p.limit}]" if p.limit else p.err.decode("utf-8", "replace").strip().split("\n")[-1][:200]
+        it.note = "canopy did not emit C: " + detail
         return it
     (d / "cmd.sh").write_text("exec ./bin " + shlex.join(it.args) + "\n", encoding="utf-8")
     it.dir = d
@@ -129,54 +133,56 @@ def main() -> int:
     print("compiler:", (ver.out + ver.err).decode("utf-8", "replace").strip().split("\n")[0])
     work = Path(args.keep).resolve() if args.keep else Path(tempfile.mkdtemp(prefix="portable_cc_"))
     work.mkdir(parents=True, exist_ok=True)
-    items = collect(args.groups, args.k)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        items = list(ex.map(lambda i: prepare(canopy, i, work), items))
-    ready = [i for i in items if i.dir is not None]
-    skipped = [i for i in items if i.dir is None]
-    batches = [ready[k:k + args.batch] for k in range(0, len(ready), args.batch)]
+    try:
+        items = collect(args.groups, args.k)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+            items = list(ex.map(lambda i: prepare(canopy, i, work), items))
+        ready = [i for i in items if i.dir is not None]
+        skipped = [i for i in items if i.dir is None]
+        batches = [ready[k:k + args.batch] for k in range(0, len(ready), args.batch)]
 
-    def do_batch(n: int) -> None:
-        ids = [i.ident for i in batches[n]]
-        (work / f"batch_{n}.sh").write_text(batch_script(spec["cc"], spec["flags"], n, ids), encoding="utf-8")
-        run(["docker", "run", "--rm", "--memory=2g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
-             "sh", f"/w/batch_{n}.sh"], 1800)
+        def do_batch(n: int) -> None:
+            ids = [i.ident for i in batches[n]]
+            (work / f"batch_{n}.sh").write_text(batch_script(spec["cc"], spec["flags"], n, ids), encoding="utf-8")
+            run(["docker", "run", "--rm", "--memory=2g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
+                 "sh", f"/w/batch_{n}.sh"], 1800)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        list(ex.map(do_batch, range(len(batches))))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            list(ex.map(do_batch, range(len(batches))))
 
-    compiled = matched = 0
-    failures: list[str] = []
-    for n, b in enumerate(batches):
-        if (work / f"rt_{n}.fail").exists():
-            failures.append(f"runtime/rt.c did not compile in batch {n}:\n" + (work / f"rt_{n}.err").read_text(errors="replace")[:1500])
-            continue
-        for it in b:
-            assert it.dir is not None
-            if (it.dir / "cc.fail").exists():
-                failures.append(f"COMPILE {it.ident}:\n" + (it.dir / "cc.err").read_text(errors="replace")[:600])
+        compiled = matched = 0
+        failures: list[str] = []
+        for n, b in enumerate(batches):
+            if (work / f"rt_{n}.fail").exists():
+                failures.append(f"runtime/rt.c did not compile in batch {n}:\n" + (work / f"rt_{n}.err").read_text(errors="replace")[:1500])
                 continue
-            compiled += 1
-            rc_file = it.dir / "rc"
-            got_rc = int(rc_file.read_text().strip()) if rc_file.exists() else None
-            got_out = (it.dir / "out").read_bytes() if (it.dir / "out").exists() else b""
-            got_err = (it.dir / "err").read_bytes() if (it.dir / "err").exists() else b""
-            err_problem = rt.stderr_problem(it.exp_rc, it.exp_err, got_err)
-            if got_rc == it.exp_rc and got_out == it.exp_out and not err_problem:
-                matched += 1
-            else:
-                failures.append(f"DIFFERS {it.ident}: exit python3 {it.exp_rc}, binary {got_rc}; stdout {'equal' if got_out == it.exp_out else 'differs'}"
-                                + (f"; {err_problem}" if err_problem else ""))
-    for f in failures[:args.show]:
-        print(f)
-    print("=" * 60)
-    print(f"{args.compiler} ({spec['image']}): {len(items)} programs, {len(ready)} emitted, {len(skipped)} skipped, "
-          f"{compiled} compiled, {matched} match python3 (stdout and exit code), {len(ready) - compiled} compile failures, {compiled - matched} mismatches")
-    for it in skipped[:5]:
-        print(f"  skipped {it.ident}: {it.note}")
-    if not args.keep:
-        shutil.rmtree(work, ignore_errors=True)
-    return 0 if ready and matched == len(ready) else 1
+            for it in b:
+                assert it.dir is not None
+                if (it.dir / "cc.fail").exists():
+                    failures.append(f"COMPILE {it.ident}:\n" + (it.dir / "cc.err").read_text(errors="replace")[:600])
+                    continue
+                compiled += 1
+                rc_file = it.dir / "rc"
+                got_rc = int(rc_file.read_text().strip()) if rc_file.exists() else None
+                got_out = (it.dir / "out").read_bytes() if (it.dir / "out").exists() else b""
+                got_err = (it.dir / "err").read_bytes() if (it.dir / "err").exists() else b""
+                err_problem = rt.stderr_problem(it.exp_rc, it.exp_err, got_err)
+                if got_rc == it.exp_rc and got_out == it.exp_out and not err_problem:
+                    matched += 1
+                else:
+                    failures.append(f"DIFFERS {it.ident}: exit python3 {it.exp_rc}, binary {got_rc}; stdout {'equal' if got_out == it.exp_out else 'differs'}"
+                                    + (f"; {err_problem}" if err_problem else ""))
+        for f in failures[:args.show]:
+            print(f)
+        print("=" * 60)
+        print(f"{args.compiler} ({spec['image']}): {len(items)} programs, {len(ready)} emitted, {len(skipped)} skipped, "
+              f"{compiled} compiled, {matched} match python3 (stdout and exit code), {len(ready) - compiled} compile failures, {compiled - matched} mismatches")
+        for it in skipped[:5]:
+            print(f"  skipped {it.ident}: {it.note}")
+        return 0 if ready and matched == len(ready) else 1
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
