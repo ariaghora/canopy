@@ -203,6 +203,15 @@ static void cls_fill_namespace(rt_class *c, rt_val bases)
         if (rt_val_is_str(sv)) nitems = 1;
         else if (rt_val_is_tuple(sv)) { items = rt_val_tuple_ptr(sv)->items; nitems = rt_val_tuple_ptr(sv)->len; }
         else if (rt_val_is_list(sv)) { rt_list_box(rt_val_list_ptr(sv)); items = rt_val_list_ptr(sv)->u.v; nitems = rt_val_list_ptr(sv)->len; }
+        else if (rt_val_is_dict(sv)) {
+            rt_dict *sd = rt_val_dict_ptr(sv);
+            rt_list *keys = rt_list_new_cap(sd->len);
+            for (int64_t i = 0; i < sd->nent; i++)
+                if (!rt_val_is_dummy(sd->ent[i].key)) rt_list_append(keys, sd->ent[i].key);
+            rt_list_box(keys);
+            items = keys->u.v;
+            nitems = keys->len;
+        }
     }
     for (int64_t i = 0; i < nitems; i++) {
         if (!rt_val_is_str(items[i])) continue;
@@ -545,6 +554,23 @@ static bool cls_slots_deny(rt_class *c, const rt_name *name)
         if (rt_val_is_str(e->v)) n = 1;
         else if (rt_val_is_tuple(e->v)) { items = rt_val_tuple_ptr(e->v)->items; n = rt_val_tuple_ptr(e->v)->len; }
         else if (rt_val_is_list(e->v)) { rt_list_box(rt_val_list_ptr(e->v)); items = rt_val_list_ptr(e->v)->u.v; n = rt_val_list_ptr(e->v)->len; }
+        else if (rt_val_is_dict(e->v)) {
+            const rt_dict *sd = rt_val_dict_ptr(e->v);
+            for (int64_t i = 0; i < sd->nent; i++) {
+                rt_val kv = sd->ent[i].key;
+                if (rt_val_is_dummy(kv) || !rt_val_is_str(kv)) continue;
+                const rt_str *ss = rt_val_str_ptr(kv);
+                if (ss->len >= 2 && ss->p[0] == '_' && ss->p[1] == '_' && !(ss->len >= 4 && ss->p[ss->len - 2] == '_' && ss->p[ss->len - 1] == '_')) {
+                    const rt_name *nm = cls_mangle_slot(c->mro[k]->name, *ss);
+                    if (nm == n_dict) return false;
+                    if (nm == name) listed = true;
+                } else {
+                    if (ss->len == 8 && memcmp(ss->p, "__dict__", 8) == 0) return false;
+                    if (ss == &name->s || (ss->len == name->s.len && (ss->len == 0 || memcmp(ss->p, name->s.p, (size_t)ss->len) == 0))) listed = true;
+                }
+            }
+            continue;
+        }
         for (int64_t i = 0; i < n; i++) {
             if (!rt_val_is_str(items[i])) continue;
             const rt_str *ss = rt_val_str_ptr(items[i]);
