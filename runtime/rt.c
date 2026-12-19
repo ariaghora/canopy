@@ -1,6 +1,10 @@
 /* canopy runtime amalgamation: includes all 36 standalone plain-C11 translation units.
  * Canopy's driver compiles each rt_*.c unit individually into its build cache and links them as a static archive;
  * this file keeps single-TU compilation (e.g. tests/big_driver.c, tests/difftest.py, cc prog.c runtime/rt.c) working identically. */
+#ifdef CANOPY_WITH_PYBRIDGE
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#endif
 #include "rt_codecs.c"
 #include "rt_base.c"
 #include "rt_gc.c"
@@ -63,6 +67,9 @@
 #include "rt_core_fcntl.c"
 #include "rt_core_socket.c"
 #include "rt_core_binascii.c"
+#ifdef CANOPY_WITH_PYBRIDGE
+#include "rt_pybridge.c"
+#endif
 #ifdef CANOPY_WITH_SQLITE3
 #include "rt_core_sqlite3.c"
 #endif
