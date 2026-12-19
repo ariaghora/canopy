@@ -4836,6 +4836,7 @@ em_while :: proc(n: Node) {
 		em_ind -= 1
 		em_ln("}")
 	}
+	em_ln("if (rt_mt_is_active()) { RT_ATOMIC_FENCE_ACQ(); rt_gc_safepoint(); }")
 	em_block(n.b)
 	em_ind -= 1
 	em_ln("}")
