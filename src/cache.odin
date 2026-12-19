@@ -24,6 +24,7 @@ import "core:time"
 RT_CACHE_FORMAT :: "canopy-object-4" // bump whenever object layout or key semantics change
 RT_CACHE_KEEP :: 256 // pruning keeps the newest 256 runtime subsystem entries (`rt-...`)
 TU_CACHE_KEEP :: 2048 // and the newest 2048 module entries (`tu-...`); a hit makes an entry the newest
+EXT_PROBE_CACHE_KEEP :: 256 // and the newest 256 external C-library probe entries (`ext-*.probe`)
 
 // The flags of the runtime and module compiles. The compile command and the cache key both use this list, so they
 // cannot differ. On ELF platforms (Linux/BSD), -ffunction-sections and -fdata-sections pair with -Wl,--gc-sections
@@ -129,6 +130,8 @@ Ext_Rt_Unit :: struct {
 	pkg_name:      string,
 	fallback_libs: []string,
 	homebrew_pkg:  string,
+	header:        string,
+	probe_c:       string,
 }
 
 EXT_RT_UNITS := [?]Ext_Rt_Unit {
@@ -138,6 +141,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		define        = "CANOPY_WITH_SQLITE3",
 		pkg_name      = "sqlite3",
 		fallback_libs = {"-lsqlite3"},
+		header        = "sqlite3.h",
+		probe_c       = "#include <sqlite3.h>\nint main(void) { return sqlite3_libversion() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_pyexpat", "rt_core_pyexpat.c", {"rt_core_pyexpat.c", "rt_core_pyexpat.inc"}},
@@ -145,6 +150,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		define        = "CANOPY_WITH_PYEXPAT",
 		pkg_name      = "expat",
 		fallback_libs = {"-lexpat"},
+		header        = "expat.h",
+		probe_c       = "#include <expat.h>\nint main(void) { return XML_ExpatVersion() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_zlib", "rt_core_zlib.c", {"rt_core_zlib.c", "rt_core_zlib.inc"}},
@@ -152,6 +159,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		define        = "CANOPY_WITH_ZLIB",
 		pkg_name      = "zlib",
 		fallback_libs = {"-lz"},
+		header        = "zlib.h",
+		probe_c       = "#include <zlib.h>\nint main(void) { return zlibVersion() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_bz2", "rt_core_bz2.c", {"rt_core_bz2.c", "rt_core_bz2.inc"}},
@@ -159,6 +168,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		define        = "CANOPY_WITH_BZ2",
 		pkg_name      = "bzip2",
 		fallback_libs = {"-lbz2"},
+		header        = "bzlib.h",
+		probe_c       = "#include <bzlib.h>\nint main(void) { return BZ2_bzlibVersion() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_lzma", "rt_core_lzma.c", {"rt_core_lzma.c", "rt_core_lzma.inc"}},
@@ -167,6 +178,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		pkg_name      = "liblzma",
 		fallback_libs = {"-llzma"},
 		homebrew_pkg  = "xz",
+		header        = "lzma.h",
+		probe_c       = "#include <lzma.h>\nint main(void) { return lzma_version_number() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_ssl", "rt_core_ssl.c", {"rt_core_ssl.c", "rt_core_ssl.inc"}},
@@ -175,6 +188,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		pkg_name      = "openssl",
 		fallback_libs = {"-lssl", "-lcrypto"},
 		homebrew_pkg  = "openssl@3",
+		header        = "openssl/ssl.h",
+		probe_c       = "#include <openssl/ssl.h>\n#include <openssl/evp.h>\nint main(void) { return TLS_method() == 0 || EVP_sha256() == 0; }\n",
 	},
 	{
 		unit          = {"rt_core_hashlib", "rt_core_hashlib.c", {"rt_core_hashlib.c", "rt_core_hashlib.inc"}},
@@ -183,6 +198,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		pkg_name      = "libcrypto",
 		fallback_libs = {"-lcrypto"},
 		homebrew_pkg  = "openssl@3",
+		header        = "openssl/evp.h",
+		probe_c       = "#include <openssl/core_names.h>\n#include <openssl/evp.h>\n#include <openssl/params.h>\nint main(void) { return EVP_sha256() == 0; }\n",
 	},
 }
 
@@ -321,20 +338,32 @@ rt_file_bytes :: proc(name: string, rt_dir: string, embedded: bool) -> (data: []
 	return bytes, true
 }
 
+cc_fp_cache_cc: string
+cc_fp_cache_val: string
+cc_fp_cache_ok: bool
+cc_fp_cache_valid: bool
+
 // Hash of the C compiler and environment variables that steer it (resolved path, size, mtime, `--version`,
-// `-dumpmachine`, RT_CC_ENV). Runtime source bytes are hashed per-TU by rt_unit_cache_key and tu_cache_key.
+// `-dumpmachine`, RT_CC_ENV). Memoized per compiler invocation so external probes and split builds share one query.
+// Runtime source bytes are hashed per-TU by rt_unit_cache_key and tu_cache_key.
 cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
+	if cc_fp_cache_valid && cc_fp_cache_cc == cc {
+		return cc_fp_cache_val, cc_fp_cache_ok
+	}
 	cc_path, found := rt_find_cc(cc)
 	if !found {
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
 		return "", false
 	}
 	info, stat_err := os.stat(cc_path, context.allocator)
 	if stat_err != nil {
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
 		return "", false
 	}
 	version, v_ok := rt_cc_query(cc, "--version")
 	machine, m_ok := rt_cc_query(cc, "-dumpmachine")
 	if !v_ok || !m_ok {
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
 		return "", false
 	}
 	ctx: sha2.Context_256
@@ -349,7 +378,9 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	}
 	digest: [32]byte
 	sha2.final(&ctx, digest[:])
-	return rt_hex(digest[:]), true
+	res := rt_hex(digest[:])
+	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, res, true, true
+	return res, true
 }
 
 // Pre-initialize the common SHA-256 prefix for all generated TU cache keys (`RT_CACHE_FORMAT`, "tu", fp, flags, rt.h).
@@ -518,18 +549,22 @@ cache_prune :: proc(dir: string) {
 	}
 	runtime_entries := make([dynamic]os.File_Info)
 	module_entries := make([dynamic]os.File_Info)
+	probe_entries := make([dynamic]os.File_Info)
 	for fi in infos {
 		switch {
 		case strings.has_prefix(fi.name, "rt-") && strings.has_suffix(fi.name, ".o"):
 			append(&runtime_entries, fi)
 		case strings.has_prefix(fi.name, "tu-") && strings.has_suffix(fi.name, ".o"):
 			append(&module_entries, fi)
+		case strings.has_prefix(fi.name, "ext-") && strings.has_suffix(fi.name, ".probe"):
+			append(&probe_entries, fi)
 		case strings.has_prefix(fi.name, ".tmp-") && time.since(fi.modification_time) > 24 * time.Hour:
 			_ = os.remove(strings.concatenate({dir, "/", fi.name}))
 		}
 	}
 	cache_trim(dir, runtime_entries[:], RT_CACHE_KEEP)
 	cache_trim(dir, module_entries[:], TU_CACHE_KEEP)
+	cache_trim(dir, probe_entries[:], EXT_PROBE_CACHE_KEEP)
 }
 
 // Store the object file `object_path` as the entry of `kind` and `key`. Silent on every failure.
