@@ -396,7 +396,7 @@ static rt_class *pyb_custom_exc_class(PyTypeObject *tp, const char *short_nm, rt
     e->bases[0] = base_cls;
     e->cls.name = e->name_copy;
     e->cls.size = sizeof(struct rt_exc);
-    e->cls.flags = RT_CLS_BUILTIN;
+    e->cls.ready = RT_CLS_BUILTIN;
     e->cls.bases = e->bases;
     e->cls.nbases = 1;
     e->cls.is_exc = 1;
