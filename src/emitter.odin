@@ -3815,6 +3815,8 @@ em_call :: proc(n: Node) -> string {
 			em_ln("rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", em_box(vv, vn.type), ");")
 			em_ind -= 1
 			em_ln("}")
+		} else if vn.kind == .Name && vn.d == ATTR_MOD_GLOBAL && vn.b == 0 {
+			// Not a compiled module global (e.g. deleted/local walrus name inside a dynamic module init): skip safely.
 		} else {
 			vv := em_lower(args[2])
 			em_ln("rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", em_box(vv, vn.type), ");")
