@@ -428,6 +428,75 @@ def build_rt(ctx: Ctx) -> str:
     return ""
 
 
+EXT_UNITS = {
+    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "sqlite3", ["-lsqlite3"], ""),
+    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "expat", ["-lexpat"], ""),
+    "rt_core_zlib": ("rt_reg_mod_zlib(", "zlib", ["-lz"], ""),
+    "rt_core_bz2": ("rt_reg_mod__bz2(", "bzip2", ["-lbz2"], ""),
+    "rt_core_lzma": ("rt_reg_mod__lzma(", "liblzma", ["-llzma"], "xz"),
+    "rt_core_ssl": ("rt_reg_mod__ssl(", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
+    "rt_core_hashlib": ("rt_reg_mod__hashlib(", "libcrypto", ["-lcrypto"], "openssl@3"),
+}
+_EXT_LOCK = threading.Lock()
+_EXT_OBJS: dict[tuple[Path, str], tuple[Path | None, list[str], str]] = {}
+
+
+def _resolve_ext_pkg(pkg_name: str, fallback_libs: list[str], homebrew_pkg: str = "") -> tuple[list[str], list[str]]:
+    cflags: list[str] = []
+    libs: list[str] = []
+    try:
+        r = subprocess.run(["pkg-config", "--cflags", pkg_name], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            cflags = r.stdout.split()
+        r = subprocess.run(["pkg-config", "--libs", pkg_name], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            libs = r.stdout.split()
+    except OSError:
+        pass
+    if not libs:
+        if homebrew_pkg:
+            for pfx in ("/opt/homebrew/opt", "/usr/local/opt"):
+                inc = Path(pfx) / homebrew_pkg / "include"
+                lib = Path(pfx) / homebrew_pkg / "lib"
+                if inc.is_dir() and not cflags:
+                    cflags.append(f"-I{inc}")
+                if lib.is_dir():
+                    libs.append(f"-L{lib}")
+                if inc.is_dir() or lib.is_dir():
+                    break
+        libs.extend(fallback_libs)
+    return cflags, libs
+
+
+def ext_link_args(ctx: Ctx, c_text: str) -> tuple[list[str], list[str], str]:
+    """Compile on-demand external native units referenced by `c_text`; returns (extra_objs, extra_libs, err)."""
+    extra_objs: list[str] = []
+    extra_libs: list[str] = []
+    for stem, (marker, pkg, fb, hb) in EXT_UNITS.items():
+        if marker not in c_text:
+            continue
+        key = (ctx.work, stem)
+        with _EXT_LOCK:
+            cached = _EXT_OBJS.get(key)
+            if cached is None:
+                cflags, libs = _resolve_ext_pkg(pkg, fb, hb)
+                obj = ctx.work / f"{stem}.o"
+                src = ctx.runtime / f"{stem}.c"
+                p = sh([ctx.cc, *CFLAGS, *cflags, f"-I{ctx.runtime}", "-c", str(src), "-o", str(obj)], 120)
+                if p.rc != 0:
+                    cached = (None, [], f"runtime/{stem}.c failed to compile ({describe_rc(p)}):\n{tail(p.err, 25)}")
+                else:
+                    cached = (obj, libs, "")
+                _EXT_OBJS[key] = cached
+        obj, libs, err = cached
+        if err:
+            return [], [], err
+        assert obj is not None
+        extra_objs.append(str(obj))
+        extra_libs.extend(libs)
+    return extra_objs, extra_libs, ""
+
+
 def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None = None) -> tuple[Path | None, str, list[tuple[int, str]]]:
     """canopy --emit-c (with optional warning flags), then the harness's own cc call.
     Returns (exe, error, warnings); warnings is [(line, message)] from this source file."""
@@ -439,11 +508,15 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
                       f"{text(p.err + p.out).strip()}"), []
     if not csrc.is_file():
         return None, "canopy exited 0 but wrote no C file", []
-    banned = banned_in_c(csrc.read_text(encoding="utf-8", errors="replace"))
+    c_text = csrc.read_text(encoding="utf-8", errors="replace")
+    banned = banned_in_c(c_text)
     if banned:
         return None, "the generated C contains a compiler extension:\n" + "\n".join(f"  line {n}: {s}" for n, s in banned[:10]), []
     warnings = parse_warnings(p, path)
-    cc = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), "-lm", "-o", str(exe)], 120)
+    ext_objs, ext_libs, ext_err = ext_link_args(ctx, c_text)
+    if ext_err:
+        return None, ext_err, []
+    cc = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
     if cc.rc != 0:
         return None, (f"generated C failed to compile with {' '.join(CFLAGS)} ({describe_rc(cc)}):\n"
                       f"{tail(cc.err, 25)}"), []
