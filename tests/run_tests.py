@@ -1187,13 +1187,13 @@ def test_multi_third_party_ext_reject(ctx: Ctx) -> Result:
     (ext / "pkg_unguarded_sub" / "_native_sub.so").write_bytes(b"not a real shared object\n")
     (ext / "pkg_unguarded_sub" / "__init__.py").write_text("from . import _native_sub\n", encoding="utf-8")
     (ext / "pkg_unguarded_cmod").mkdir()
-    (ext / "pkg_unguarded_cmod" / "__init__.py").write_text("import zlib\n", encoding="utf-8")
+    (ext / "pkg_unguarded_cmod" / "__init__.py").write_text("import mmap\n", encoding="utf-8")
     app = wd / "app"
     app.mkdir()
     cases = [
         ("unguarded_top_ext", "import pkg_unguarded_top\n", ["native_top", "C extension module"]),
         ("unguarded_sub_ext", "import pkg_unguarded_sub\n", ["pkg_unguarded_sub._native_sub", "C extension module"]),
-        ("unguarded_c_mod", "import pkg_unguarded_cmod\n", ["zlib", "it is a C module in CPython"]),
+        ("unguarded_c_mod", "import pkg_unguarded_cmod\n", ["mmap", "it is a C module in CPython"]),
         ("user_root_guarded_ext", "try:\n    import native_top\nexcept ImportError:\n    print('fb')\n", ["native_top", "C extension module"]),
     ]
     for tag, src, expected_subs in cases:

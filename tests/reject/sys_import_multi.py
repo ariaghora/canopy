@@ -1,3 +1,3 @@
-# expect-error: import of 'zlib' is not supported
-import sys, zlib
+# expect-error: import of 'mmap' is not supported
+import sys, mmap
 print(len(sys.argv))

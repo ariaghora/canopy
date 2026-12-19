@@ -1,3 +1,3 @@
 # expect-error: import
-import zlib
+import mmap
 print(1)

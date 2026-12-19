@@ -1,3 +1,3 @@
 # expect-error: it is a C module in CPython
-import zlib
+import mmap
 print(1)
