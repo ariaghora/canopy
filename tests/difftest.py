@@ -31,6 +31,7 @@ def last_line(b: bytes) -> str:
 
 
 def compare(path: Path, canopy: str, cc: list[str], wd: Path, rt_o: Path) -> tuple[bool, str]:
+    path = path.resolve()
     exp = run(["env", "PYTHONHASHSEED=0", sys.executable, "-X", "utf8", "-B", str(path)], cwd=path.parent)
     if exp.rc is None or exp.rc < 0:
         reason = f"[{exp.limit}]" if exp.limit else f"rc {exp.rc}"
