@@ -256,7 +256,7 @@ LD_BLOCKED :: [?]string{}
 
 // Lib modules canopy cannot compile yet (docs/GAPS.md): a function-level import of one of them, written in a CPython Lib
 // module, raises ImportError when it runs, and the rest of the program compiles. A program's own code gets the compile error.
-LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "warnings", "subprocess", "io", "http.cookiejar", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter"}
+LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "warnings", "subprocess", "io", "http.cookiejar", "ftplib", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter"}
 
 // Pure-Python Lib wrappers around C extensions canopy does not implement: inside a Lib try/except ImportError, run the except branch.
 LD_GUARDED_C_WRAPPERS :: [?]string{}
