@@ -3924,6 +3924,17 @@ ld_collect_targets :: proc(target: u32, mi: int, kind: Ld_Export_Kind, order: in
 	}
 }
 
+ld_collect_walrus_defs :: proc(expr: u32, mi: int, order: int) {
+	if expr == 0 {
+		return
+	}
+	names := make([dynamic]u32, context.temp_allocator)
+	rw_collect_walrus(expr, &names)
+	for id in names {
+		ld_add_export(mi, id, .Global, ld_mangle(mi, id), true, order)
+	}
+}
+
 ld_collect_defs_stmt :: proc(stmt: u32, mi: int, order: int) {
 	nd := nodes[stmt]
 	#partial switch nd.kind {
@@ -3931,15 +3942,23 @@ ld_collect_defs_stmt :: proc(stmt: u32, mi: int, order: int) {
 		ld_add_export(mi, nd.a, .Func, ld_mangle(mi, nd.a), true, order)
 	case .Class_Def:
 		ld_add_export(mi, nd.a, .Class, ld_mangle(mi, nd.a), true, order)
+	case .Expr_Stmt:
+		ld_collect_walrus_defs(nd.a, mi, order)
+	case .Assert:
+		ld_collect_walrus_defs(nd.a, mi, order)
+		ld_collect_walrus_defs(nd.b, mi, order)
 	case .Assign:
 		ld_collect_targets(nd.a, mi, .Global, order)
 		for t in list_get(nd.c) {
 			ld_collect_targets(t, mi, .Global, order)
 		}
+		ld_collect_walrus_defs(nd.b, mi, order)
 	case .Ann_Assign:
 		ld_collect_targets(nd.a, mi, .Global, order)
+		ld_collect_walrus_defs(nd.c, mi, order)
 	case .Aug_Assign:
 		ld_collect_targets(nd.a, mi, .Global, order)
+		ld_collect_walrus_defs(nd.b, mi, order)
 	case .Try:
 		for blk in ck_try_blocks(nd) {
 			for s in list_get(blk) {
@@ -3948,10 +3967,12 @@ ld_collect_defs_stmt :: proc(stmt: u32, mi: int, order: int) {
 		}
 	case .For:
 		ld_collect_targets(nd.a, mi, .Global, order)
+		ld_collect_walrus_defs(nd.b, mi, order)
 		for s in list_get(nd.c) {
 			ld_collect_defs_stmt(s, mi, order)
 		}
 	case .If:
+		ld_collect_walrus_defs(nd.a, mi, order)
 		switch ld_main_guard(mi, nd.a) {
 		case 1:
 			for s in list_get(nd.c) {
@@ -3970,6 +3991,7 @@ ld_collect_defs_stmt :: proc(stmt: u32, mi: int, order: int) {
 			}
 		}
 	case .While:
+		ld_collect_walrus_defs(nd.a, mi, order)
 		for s in list_get(nd.b) {
 			ld_collect_defs_stmt(s, mi, order)
 		}

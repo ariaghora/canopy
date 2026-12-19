@@ -233,9 +233,6 @@ em_walrus_read :: proc(n: Node) -> string {
 // imported module are collected from its statements, and its module-level names from its definitions).
 rw_walrus :: proc(n: u32) {
 	nd := nodes[n]
-	if rw_mi > 0 && !rw_f.on {
-		fatal(nd.pos, "an assignment expression in an imported module is not supported yet")
-	}
 	rw_expr(nd.a)
 	rw_expr(nd.b)
 }

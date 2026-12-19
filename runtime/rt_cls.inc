@@ -292,6 +292,7 @@ static rt_val cls_new(rt_class *meta, rt_val name, rt_val bases, rt_val ns, cons
             continue;
         }
         if ((key == n_isc || key == n_cgi) && rt_val_is_func(v)) v = rt_classmethod_new(v);   /* implicit classmethods */
+        if (key->wk == RT_WK_NEW && rt_val_is_func(v)) v = rt_staticmethod_new(v);            /* implicit staticmethod */
         ntab_put((ntab **)&c->extra, key, v);
     }
     if (meta != &rt_type_type) c->meta = meta;
@@ -347,6 +348,8 @@ static rt_val cls_meta_call(rt_class *meta, rt_val *a, int64_t n, const char *co
     rt_val fn, cls;
     rt_val *buf = rt_alloc((size_t)(n + 1) * sizeof *buf);
     if (mro_method(meta, rt_wk(RT_WK_NEW), &fn)) {
+        if (rt_val_is_obj(fn) && rt_class_is_subclass(rt_val_obj_ptr(fn)->cls, &rt_type_staticmethod))
+            fn = rt_val_getattr(fn, rt_name_c("__func__"));
         buf[0] = rt_val_class(meta);
         for (int64_t i = 0; i < n; i++) buf[i + 1] = a[i];
         cls = nkw ? rt_call_kw(fn, buf, n + 1, kn, kv, nkw) : rt_val_call(fn, buf, n + 1);
@@ -410,6 +413,8 @@ static bool cls_construct_hook(rt_class *c, rt_val *args, int64_t nargs, const c
         return true;
     }
     if (mro_method(c, rt_wk(RT_WK_NEW), &fn)) {
+        if (rt_val_is_obj(fn) && rt_class_is_subclass(rt_val_obj_ptr(fn)->cls, &rt_type_staticmethod))
+            fn = rt_val_getattr(fn, rt_name_c("__func__"));
         rt_val sbuf[16];
         rt_val *buf = nargs < 16 ? sbuf : rt_alloc((size_t)(nargs + 1) * sizeof *buf);
         buf[0] = cv;
@@ -615,7 +620,12 @@ rt_val cls_dict_snapshot(rt_class *c)
     }
     if (!ntab_find((const ntab *)c->extra, n_module)) rt_dict_set(d, rt_val_str(n_module->s), cstr_val("__main__"));
     for (int32_t i = 0; i < c->nslots; i++)
-        if (c->slots[i].set) rt_dict_set(d, rt_val_str(c->slots[i].id->s), c->slots[i].fn);
+        if (c->slots[i].set) {
+            rt_val sv = c->slots[i].fn;
+            if (c->slots[i].id->wk == RT_WK_NEW && rt_val_is_func(sv) && !bkind && c != &rt_type_object && c != &rt_type_type)
+                sv = rt_staticmethod_new(sv);
+            rt_dict_set(d, rt_val_str(c->slots[i].id->s), sv);
+        }
     for (int32_t i = 0; i < c->ncattrs; i++)
         if (c->cattrs[i].present) rt_dict_set(d, rt_val_str(c->cattrs[i].id->s), c->cattrs[i].value);
     const ntab *t = (const ntab *)c->extra;
