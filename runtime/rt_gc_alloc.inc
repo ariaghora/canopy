@@ -1082,7 +1082,7 @@ void rt_gc_mcache_release(void *p)
 {
     if (!p || p == &gc_main_mcache) return;
     gc_lock();
-    gc_flush_mcache((gc_mcache *)p, 1);
+    gc_flush_mcache((gc_mcache *)p, 0);
     gc_unlock();
     free(p);
 }

@@ -146,25 +146,21 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
                 hi = hi & ~(sizeof(uintptr_t) - 1u);
                 if (hi > lo) gc_scan_range((const void *)lo, (size_t)(hi - lo));
             }
-            gc_mark_ptr((uintptr_t)t->cur_exc.bits);
-            gc_mark_ptr((uintptr_t)t->handled.bits);
-            gc_mark_ptr((uintptr_t)t->aug_a.bits);
-            gc_mark_ptr((uintptr_t)t->aug_b.bits);
-            gc_mark_ptr((uintptr_t)t->ctx_current.bits);
-            gc_mark_ptr((uintptr_t)t->local_dict.bits);
-            gc_mark_ptr((uintptr_t)t->pending_exc.bits);
+            rt_val tvals[7] = {
+                t->cur_exc, t->handled, t->aug_a, t->aug_b,
+                t->ctx_current, t->local_dict, t->pending_exc,
+            };
+            gc_scan_range(tvals, sizeof tvals);
             if (t->cls_ns_top > 0) gc_scan_range(t->cls_ns_stack, (size_t)t->cls_ns_top * sizeof(rt_val));
             if (t->repr_len > 0 && t->repr_stack) gc_scan_range(t->repr_stack, (size_t)t->repr_len * sizeof(const void *));
         }
     } else {
         rt_thread_state *t = &rt_main_tls;
-        gc_mark_ptr((uintptr_t)t->cur_exc.bits);
-        gc_mark_ptr((uintptr_t)t->handled.bits);
-        gc_mark_ptr((uintptr_t)t->aug_a.bits);
-        gc_mark_ptr((uintptr_t)t->aug_b.bits);
-        gc_mark_ptr((uintptr_t)t->ctx_current.bits);
-        gc_mark_ptr((uintptr_t)t->local_dict.bits);
-        gc_mark_ptr((uintptr_t)t->pending_exc.bits);
+        rt_val tvals[7] = {
+            t->cur_exc, t->handled, t->aug_a, t->aug_b,
+            t->ctx_current, t->local_dict, t->pending_exc,
+        };
+        gc_scan_range(tvals, sizeof tvals);
         if (t->cls_ns_top > 0) gc_scan_range(t->cls_ns_stack, (size_t)t->cls_ns_top * sizeof(rt_val));
         if (t->repr_len > 0 && t->repr_stack) gc_scan_range(t->repr_stack, (size_t)t->repr_len * sizeof(const void *));
     }

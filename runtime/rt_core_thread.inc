@@ -121,14 +121,14 @@ static rt_atomic_u64 thr_local_seq;
 typedef struct rt_lock_obj {
     rt_obj hdr;
     int locked;
-    rt_thr_sync *sync;
+    rt_atomic_uptr sync;
 } rt_lock_obj;
 
 typedef struct rt_rlock_obj {
     rt_obj hdr;
     int64_t owner;
     int64_t count;
-    rt_thr_sync *sync;
+    rt_atomic_uptr sync;
 } rt_rlock_obj;
 
 static rt_class thr_lock_class;
@@ -164,9 +164,11 @@ static rt_lock_obj *lock_self(rt_val *a, int64_t n, const char *meth)
 static rt_thr_sync *lock_ensure_sync(rt_lock_obj *lk)
 {
 #if defined(__unix__) || defined(__APPLE__)
-    if (lk->sync) return lk->sync;
+    rt_thr_sync *cur = (rt_thr_sync *)RT_ATOMIC_LOAD_ACQ(&lk->sync);
+    if (cur) return cur;
     pthread_mutex_lock(&thr_meta_mu);
-    if (!lk->sync) {
+    cur = (rt_thr_sync *)RT_ATOMIC_LOAD_RELAXED(&lk->sync);
+    if (!cur) {
         rt_thr_sync *s = (rt_thr_sync *)calloc(1, sizeof *s);
         if (!s) { pthread_mutex_unlock(&thr_meta_mu); rt_fail("MemoryError", "out of memory allocating lock"); }
         pthread_mutex_init(&s->mu, NULL);
@@ -174,11 +176,11 @@ static rt_thr_sync *lock_ensure_sync(rt_lock_obj *lk)
         s->owner_obj = lk;
         s->next = thr_sync_head;
         thr_sync_head = s;
-        lk->sync = s;
+        RT_ATOMIC_STORE_REL(&lk->sync, (uintptr_t)s);
+        cur = s;
     }
-    rt_thr_sync *res = lk->sync;
     pthread_mutex_unlock(&thr_meta_mu);
-    return res;
+    return cur;
 #else
     (void)lk;
     return NULL;
@@ -263,11 +265,14 @@ static rt_val lock_locked(rt_val *a, int64_t n)
     rt_lock_obj *lk = lock_self(a, n, "locked");
     if (n != 1) rt_fail_fmt("TypeError", "locked() takes no arguments (%lld given)", (long long)(n - 1));
 #if defined(__unix__) || defined(__APPLE__)
-    if (rt_mt_is_active() && lk->sync) {
-        pthread_mutex_lock(&lk->sync->mu);
-        int v = lk->locked;
-        pthread_mutex_unlock(&lk->sync->mu);
-        return rt_val_bool(v);
+    if (rt_mt_is_active()) {
+        rt_thr_sync *s = (rt_thr_sync *)RT_ATOMIC_LOAD_ACQ(&lk->sync);
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            int v = lk->locked;
+            pthread_mutex_unlock(&s->mu);
+            return rt_val_bool(v);
+        }
     }
 #endif
     return rt_val_bool(lk->locked);
@@ -300,7 +305,7 @@ static rt_val lock_at_fork_reinit(rt_val *a, int64_t n)
     if (n != 1) rt_fail_fmt("TypeError", "_at_fork_reinit() takes no arguments (%lld given)", (long long)(n - 1));
     lk->locked = 0;
 #if defined(__unix__) || defined(__APPLE__)
-    lk->sync = NULL;
+    RT_ATOMIC_STORE_RELAXED(&lk->sync, (uintptr_t)0);
 #endif
     return rt_val_none();
 }
@@ -317,9 +322,11 @@ static rt_rlock_obj *rlock_self(rt_val *a, int64_t n, const char *meth)
 static rt_thr_sync *rlock_ensure_sync(rt_rlock_obj *rk)
 {
 #if defined(__unix__) || defined(__APPLE__)
-    if (rk->sync) return rk->sync;
+    rt_thr_sync *cur = (rt_thr_sync *)RT_ATOMIC_LOAD_ACQ(&rk->sync);
+    if (cur) return cur;
     pthread_mutex_lock(&thr_meta_mu);
-    if (!rk->sync) {
+    cur = (rt_thr_sync *)RT_ATOMIC_LOAD_RELAXED(&rk->sync);
+    if (!cur) {
         rt_thr_sync *s = (rt_thr_sync *)calloc(1, sizeof *s);
         if (!s) { pthread_mutex_unlock(&thr_meta_mu); rt_fail("MemoryError", "out of memory allocating RLock"); }
         pthread_mutex_init(&s->mu, NULL);
@@ -327,11 +334,11 @@ static rt_thr_sync *rlock_ensure_sync(rt_rlock_obj *rk)
         s->owner_obj = rk;
         s->next = thr_sync_head;
         thr_sync_head = s;
-        rk->sync = s;
+        RT_ATOMIC_STORE_REL(&rk->sync, (uintptr_t)s);
+        cur = s;
     }
-    rt_thr_sync *res = rk->sync;
     pthread_mutex_unlock(&thr_meta_mu);
-    return res;
+    return cur;
 #else
     (void)rk;
     return NULL;
@@ -344,7 +351,7 @@ static rt_val rlock_init(rt_val *a, int64_t n)
     if (n != 1) rt_fail_fmt("TypeError", "RLock() takes no arguments (%lld given)", (long long)(n - 1));
     rk->owner = 0;
     rk->count = 0;
-    rk->sync = NULL;
+    RT_ATOMIC_STORE_RELAXED(&rk->sync, (uintptr_t)0);
     return rt_val_none();
 }
 
@@ -431,11 +438,14 @@ static rt_val rlock_is_owned(rt_val *a, int64_t n)
     int64_t me = rt_tls_get()->ident;
     if (me == 0) me = 1;
 #if defined(__unix__) || defined(__APPLE__)
-    if (rt_mt_is_active() && rk->sync) {
-        pthread_mutex_lock(&rk->sync->mu);
-        int owned = (rk->count > 0 && rk->owner == me);
-        pthread_mutex_unlock(&rk->sync->mu);
-        return rt_val_bool(owned);
+    if (rt_mt_is_active()) {
+        rt_thr_sync *s = (rt_thr_sync *)RT_ATOMIC_LOAD_ACQ(&rk->sync);
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            int owned = (rk->count > 0 && rk->owner == me);
+            pthread_mutex_unlock(&s->mu);
+            return rt_val_bool(owned);
+        }
     }
 #endif
     return rt_val_bool(rk->count > 0 && rk->owner == me);
@@ -532,7 +542,7 @@ static rt_val rlock_at_fork_reinit(rt_val *a, int64_t n)
     rk->owner = 0;
     rk->count = 0;
 #if defined(__unix__) || defined(__APPLE__)
-    rk->sync = NULL;
+    RT_ATOMIC_STORE_RELAXED(&rk->sync, (uintptr_t)0);
 #endif
     return rt_val_none();
 }
@@ -542,11 +552,14 @@ static rt_val rlock_locked(rt_val *a, int64_t n)
     rt_rlock_obj *rk = rlock_self(a, n, "locked");
     if (n != 1) rt_fail_fmt("TypeError", "locked() takes no arguments (%lld given)", (long long)(n - 1));
 #if defined(__unix__) || defined(__APPLE__)
-    if (rt_mt_is_active() && rk->sync) {
-        pthread_mutex_lock(&rk->sync->mu);
-        int v = rk->count > 0;
-        pthread_mutex_unlock(&rk->sync->mu);
-        return rt_val_bool(v);
+    if (rt_mt_is_active()) {
+        rt_thr_sync *s = (rt_thr_sync *)RT_ATOMIC_LOAD_ACQ(&rk->sync);
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            int v = rk->count > 0;
+            pthread_mutex_unlock(&s->mu);
+            return rt_val_bool(v);
+        }
     }
 #endif
     return rt_val_bool(rk->count > 0);
@@ -695,7 +708,7 @@ typedef struct {
     rt_obj hdr;
     int64_t ident;
     int done;
-    rt_thr_handle_state *state;
+    rt_atomic_uptr state;
 } rt_thr_handle_obj;
 
 static rt_thr_handle_obj *thr_handle_self(rt_val *a, int64_t n, const char *meth)
@@ -708,9 +721,11 @@ static rt_thr_handle_obj *thr_handle_self(rt_val *a, int64_t n, const char *meth
 #if defined(__unix__) || defined(__APPLE__)
 static rt_thr_handle_state *thr_handle_ensure_state(rt_thr_handle_obj *h)
 {
-    if (h->state) return h->state;
+    rt_thr_handle_state *cur = (rt_thr_handle_state *)RT_ATOMIC_LOAD_ACQ(&h->state);
+    if (cur) return cur;
     pthread_mutex_lock(&thr_meta_mu);
-    if (!h->state) {
+    cur = (rt_thr_handle_state *)RT_ATOMIC_LOAD_RELAXED(&h->state);
+    if (!cur) {
         rt_thr_handle_state *hs = (rt_thr_handle_state *)calloc(1, sizeof *hs);
         if (!hs) { pthread_mutex_unlock(&thr_meta_mu); rt_fail("MemoryError", "out of memory allocating thread handle"); }
         pthread_mutex_init(&hs->mu, NULL);
@@ -721,11 +736,11 @@ static rt_thr_handle_state *thr_handle_ensure_state(rt_thr_handle_obj *h)
         hs->owner_obj = h;
         hs->next = thr_hstate_head;
         thr_hstate_head = hs;
-        h->state = hs;
+        RT_ATOMIC_STORE_REL(&h->state, (uintptr_t)hs);
+        cur = hs;
     }
-    rt_thr_handle_state *res = h->state;
     pthread_mutex_unlock(&thr_meta_mu);
-    return res;
+    return cur;
 }
 
 typedef struct rt_thr_launch {
@@ -906,7 +921,7 @@ static rt_val thr_allocate_lock(rt_val *a, int64_t n)
     thr_init_classes();
     rt_lock_obj *lk = (rt_lock_obj *)rt_obj_new(&thr_lock_class, sizeof *lk);
     lk->locked = 0;
-    lk->sync = NULL;
+    RT_ATOMIC_STORE_RELAXED(&lk->sync, (uintptr_t)0);
     return rt_val_obj(&lk->hdr);
 }
 
@@ -999,7 +1014,7 @@ static rt_val thr_start_joinable_thread(rt_val *a, int64_t n)
         h = (rt_thr_handle_obj *)rt_obj_new(&thr_handle_class, sizeof *h);
         h->ident = 0;
         h->done = 0;
-        h->state = NULL;
+        RT_ATOMIC_STORE_RELAXED(&h->state, (uintptr_t)0);
     }
     int daemon = (n >= 3) ? (rt_val_truthy(a[2]) ? 1 : 0) : 1;
 #if defined(__unix__) || defined(__APPLE__)
@@ -1189,7 +1204,7 @@ static rt_val thr_handle_init(rt_val *a, int64_t n)
     if (n != 1) rt_fail_fmt("TypeError", "_ThreadHandle() takes no arguments (%lld given)", (long long)(n - 1));
     h->ident = 0;
     h->done = 0;
-    h->state = NULL;
+    RT_ATOMIC_STORE_RELAXED(&h->state, (uintptr_t)0);
     return rt_val_none();
 }
 
@@ -1197,10 +1212,11 @@ static rt_val thr_handle_ident_get(rt_val *a, int64_t n)
 {
     rt_thr_handle_obj *h = thr_handle_self(a, n, "ident");
 #if defined(__unix__) || defined(__APPLE__)
-    if (h->state) {
-        pthread_mutex_lock(&h->state->mu);
-        int64_t id = h->state->ident;
-        pthread_mutex_unlock(&h->state->mu);
+    rt_thr_handle_state *hs = (rt_thr_handle_state *)RT_ATOMIC_LOAD_ACQ(&h->state);
+    if (hs) {
+        pthread_mutex_lock(&hs->mu);
+        int64_t id = hs->ident;
+        pthread_mutex_unlock(&hs->mu);
         return rt_val_int(id);
     }
 #endif
@@ -1212,10 +1228,11 @@ static rt_val thr_handle_is_done(rt_val *a, int64_t n)
     rt_thr_handle_obj *h = thr_handle_self(a, n, "is_done");
     if (n != 1) rt_fail_fmt("TypeError", "is_done() takes no arguments (%lld given)", (long long)(n - 1));
 #if defined(__unix__) || defined(__APPLE__)
-    if (h->state) {
-        pthread_mutex_lock(&h->state->mu);
-        int d = h->state->done;
-        pthread_mutex_unlock(&h->state->mu);
+    rt_thr_handle_state *hs = (rt_thr_handle_state *)RT_ATOMIC_LOAD_ACQ(&h->state);
+    if (hs) {
+        pthread_mutex_lock(&hs->mu);
+        int d = hs->done;
+        pthread_mutex_unlock(&hs->mu);
         return rt_val_bool(d != 0);
     }
 #endif
@@ -1228,11 +1245,12 @@ static rt_val thr_handle_set_done(rt_val *a, int64_t n)
     if (n != 1) rt_fail_fmt("TypeError", "_set_done() takes no arguments (%lld given)", (long long)(n - 1));
     h->done = 1;
 #if defined(__unix__) || defined(__APPLE__)
-    if (h->state) {
-        pthread_mutex_lock(&h->state->mu);
-        h->state->done = 1;
-        pthread_cond_broadcast(&h->state->cv);
-        pthread_mutex_unlock(&h->state->mu);
+    rt_thr_handle_state *hs = (rt_thr_handle_state *)RT_ATOMIC_LOAD_ACQ(&h->state);
+    if (hs) {
+        pthread_mutex_lock(&hs->mu);
+        hs->done = 1;
+        pthread_cond_broadcast(&hs->cv);
+        pthread_mutex_unlock(&hs->mu);
     }
 #endif
     return rt_val_none();
@@ -1253,8 +1271,8 @@ static rt_val thr_handle_join(rt_val *a, int64_t n)
         has_timeout = 1;
     }
 #if defined(__unix__) || defined(__APPLE__)
-    if (h->state) {
-        rt_thr_handle_state *hs = h->state;
+    rt_thr_handle_state *hs = (rt_thr_handle_state *)RT_ATOMIC_LOAD_ACQ(&h->state);
+    if (hs) {
         struct timespec dl;
         int has_dl = (has_timeout && timeout > 0.0 && thr_abs_deadline(timeout, &dl) == 0);
         rt_gc_detach_guard dg;
@@ -1285,7 +1303,7 @@ static rt_val thr_make_handle(rt_val *a, int64_t n)
     rt_thr_handle_obj *h = (rt_thr_handle_obj *)rt_obj_new(&thr_handle_class, sizeof *h);
     h->ident = rt_val_as_int(a[0]);
     h->done = 0;
-    h->state = NULL;
+    RT_ATOMIC_STORE_RELAXED(&h->state, (uintptr_t)0);
     return rt_val_obj(&h->hdr);
 }
 
