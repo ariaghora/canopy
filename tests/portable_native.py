@@ -27,12 +27,15 @@ import portable_cc as pc  # noqa: E402
 FLAGS = ["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O2"]
 
 EXT_UNITS = {
-    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"]),
-    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"]),
+    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"], ""),
+    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"], ""),
+    "rt_core_zlib": ("rt_reg_mod_zlib(", "CANOPY_WITH_ZLIB", "zlib", ["-lz"], ""),
+    "rt_core_bz2": ("rt_reg_mod__bz2(", "CANOPY_WITH_BZ2", "bzip2", ["-lbz2"], ""),
+    "rt_core_lzma": ("rt_reg_mod__lzma(", "CANOPY_WITH_LZMA", "liblzma", ["-llzma"], "xz"),
 }
 
 
-def resolve_pkg(pkg_name: str, fallback_libs: list[str]) -> tuple[list[str], list[str]]:
+def resolve_pkg(pkg_name: str, fallback_libs: list[str], homebrew_pkg: str = "") -> tuple[list[str], list[str]]:
     cflags: list[str] = []
     libs: list[str] = []
     try:
@@ -44,10 +47,22 @@ def resolve_pkg(pkg_name: str, fallback_libs: list[str]) -> tuple[list[str], lis
             libs = r.stdout.split()
     except OSError:
         pass
-    return cflags, (libs if libs else list(fallback_libs))
+    if not libs:
+        if homebrew_pkg:
+            for pfx in ("/opt/homebrew/opt", "/usr/local/opt"):
+                inc = Path(pfx) / homebrew_pkg / "include"
+                lib = Path(pfx) / homebrew_pkg / "lib"
+                if inc.is_dir() and not cflags:
+                    cflags.append(f"-I{inc}")
+                if lib.is_dir():
+                    libs.append(f"-L{lib}")
+                if inc.is_dir() or lib.is_dir():
+                    break
+        libs.extend(fallback_libs)
+    return cflags, libs
 
 
-EXT_FLAGS = {stem: resolve_pkg(pkg, fb) for stem, (_, _, pkg, fb) in EXT_UNITS.items()}
+EXT_FLAGS = {stem: resolve_pkg(pkg, fb, hb) for stem, (_, _, pkg, fb, hb) in EXT_UNITS.items()}
 
 
 def build_and_run(cc: str, rt_obj: Path, it: pc.Item) -> str:
@@ -56,7 +71,7 @@ def build_and_run(cc: str, rt_obj: Path, it: pc.Item) -> str:
     exe = it.dir / "bin"
     prog_src = (it.dir / "prog.c").read_text("utf-8", "replace")
     extra_libs: list[str] = []
-    for stem, (marker, _, _, _) in EXT_UNITS.items():
+    for stem, (marker, _, _, _, _) in EXT_UNITS.items():
         if marker in prog_src:
             extra_libs.extend(EXT_FLAGS[stem][1])
     c = pc.run([cc, *FLAGS, f"-I{ROOT / 'runtime'}", str(it.dir / "prog.c"), str(rt_obj), "-lm", *extra_libs, "-o", str(exe)], 300)
@@ -93,7 +108,7 @@ def main() -> int:
     if r.rc != 0:
         print("runtime/rt.c did not compile:\n" + r.err.decode("utf-8", "replace")[:1500])
         return 1
-    ext_defines = [f"-D{macro}" for (_, macro, _, _) in EXT_UNITS.values()]
+    ext_defines = [f"-D{macro}" for (_, macro, _, _, _) in EXT_UNITS.values()]
     ext_cflags = [flag for (cf, _) in EXT_FLAGS.values() for flag in cf]
     r_ext = pc.run([args.cc, *FLAGS, *ext_defines, *ext_cflags, f"-I{ROOT / 'runtime'}", "-fsyntax-only", str(ROOT / "runtime" / "rt.c")], 300)
     if r_ext.rc != 0:
@@ -103,7 +118,7 @@ def main() -> int:
     rt_objs: list[Path] = []
     def compile_rt(src: Path) -> tuple[Path, pc.Run]:
         obj = work / (src.stem + ".o")
-        cflags = EXT_FLAGS[src.stem][0] if src.stem in EXT_FLAGS else []
+        cflags = ([f"-D{EXT_UNITS[src.stem][1]}"] + EXT_FLAGS[src.stem][0]) if src.stem in EXT_UNITS else []
         return obj, pc.run([args.cc, *FLAGS, *cflags, f"-I{ROOT / 'runtime'}", "-c", str(src), "-o", str(obj)], 300)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
         for obj, res in ex.map(compile_rt, rt_srcs):

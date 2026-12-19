@@ -69,3 +69,12 @@
 #ifdef CANOPY_WITH_PYEXPAT
 #include "rt_core_pyexpat.c"
 #endif
+#ifdef CANOPY_WITH_ZLIB
+#include "rt_core_zlib.c"
+#endif
+#ifdef CANOPY_WITH_BZ2
+#include "rt_core_bz2.c"
+#endif
+#ifdef CANOPY_WITH_LZMA
+#include "rt_core_lzma.c"
+#endif
