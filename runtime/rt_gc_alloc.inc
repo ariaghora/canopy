@@ -198,10 +198,10 @@ static size_t gc_npages;
 static gc_pdir_ent *gc_pdir;
 static size_t gc_pdir_mask;
 static size_t gc_pdir_used;
-static uint64_t *gc_flat_bits;
-static uint64_t *gc_minor_fbits;
+static rt_atomic_u64 *gc_flat_bits;
+static rt_atomic_u64 *gc_minor_fbits;
 static uint64_t *gc_old_p0_fbits;
-static const uint64_t *gc_mark_fbits;
+static const rt_atomic_u64 *gc_mark_fbits;
 static gc_page *gc_free_pages[GC_FREE_PAGES_MAX];
 static size_t gc_free_pages_len;
 static size_t gc_flat_words;
@@ -432,8 +432,8 @@ static void gc_prepare_flat_map(void)
     if (npg <= GC_FLAT_MAX_PAGES) {
         size_t words = (npg + 63u) >> 6;
         if (words > gc_flat_words) {
-            uint64_t *nb = realloc(gc_flat_bits, words * sizeof(uint64_t));
-            uint64_t *mb = realloc(gc_minor_fbits, words * sizeof(uint64_t));
+            rt_atomic_u64 *nb = realloc(gc_flat_bits, words * sizeof(rt_atomic_u64));
+            rt_atomic_u64 *mb = realloc(gc_minor_fbits, words * sizeof(rt_atomic_u64));
             uint64_t *ob = realloc(gc_old_p0_fbits, words * sizeof(uint64_t));
             if (nb) gc_flat_bits = nb;
             if (mb) gc_minor_fbits = mb;
@@ -446,11 +446,11 @@ static void gc_prepare_flat_map(void)
             }
             gc_flat_words = words;
         }
-        memset(gc_flat_bits, 0, words * sizeof(uint64_t));
+        for (size_t i = 0; i < words; i++) RT_ATOMIC_STORE_RELAXED(&gc_flat_bits[i], 0ULL);
         memset(gc_old_p0_fbits, 0, words * sizeof(uint64_t));
         for (gc_page *p = gc_all_pages; p; p = p->h.next_all) {
             size_t pg = (size_t)(((uintptr_t)p - pmin) >> GC_PAGE_SHIFT);
-            gc_flat_bits[pg >> 6] |= (uint64_t)1 << (pg & 63u);
+            RT_ATOMIC_OR_RELAXED(&gc_flat_bits[pg >> 6], (uint64_t)1 << (pg & 63u));
         }
         gc_flat_base = pmin;
         gc_flat_span = npg << GC_PAGE_SHIFT;
@@ -1255,7 +1255,7 @@ static gc_page *gc_new_page(size_t cls_idx, int pool)
         uintptr_t foff = (uintptr_t)p - gc_flat_base;
         if (foff < gc_flat_span) {
             size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
-            gc_flat_bits[pg >> 6] |= (uint64_t)1 << (pg & 63u);
+            RT_ATOMIC_OR_RELAXED(&gc_flat_bits[pg >> 6], (uint64_t)1 << (pg & 63u));
         } else {
             gc_flat_need_rebuild = 1;
         }

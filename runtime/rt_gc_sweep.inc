@@ -51,13 +51,13 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     }
     if (!is_major && gc_flat_complete && gc_minor_fbits) {
         size_t fwords = ((gc_flat_span >> GC_PAGE_SHIFT) + 63u) >> 6;
-        memset(gc_minor_fbits, 0, fwords * sizeof(uint64_t));
+        for (size_t i = 0; i < fwords; i++) RT_ATOMIC_STORE_RELAXED(&gc_minor_fbits[i], 0ULL);
         uintptr_t mmin = UINTPTR_MAX, mmax = 0;
         if (gc_dirty_overflow) {
             for (gc_page *p = gc_all_pages; p; p = p->h.next_all) {
                 if (!p->h.alloc_dirty) continue;
                 size_t pg = (size_t)(((uintptr_t)p - gc_flat_base) >> GC_PAGE_SHIFT);
-                gc_minor_fbits[pg >> 6] |= (uint64_t)1 << (pg & 63u);
+                RT_ATOMIC_OR_RELAXED(&gc_minor_fbits[pg >> 6], (uint64_t)1 << (pg & 63u));
                 if ((uintptr_t)p->h.base < mmin) mmin = (uintptr_t)p->h.base;
                 if ((uintptr_t)p->h.end > mmax) mmax = (uintptr_t)p->h.end;
             }
@@ -65,7 +65,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
             for (size_t i = 0; i < gc_dirty_pages_len; i++) {
                 gc_page *p = gc_dirty_pages[i];
                 size_t pg = (size_t)(((uintptr_t)p - gc_flat_base) >> GC_PAGE_SHIFT);
-                gc_minor_fbits[pg >> 6] |= (uint64_t)1 << (pg & 63u);
+                RT_ATOMIC_OR_RELAXED(&gc_minor_fbits[pg >> 6], (uint64_t)1 << (pg & 63u));
                 if ((uintptr_t)p->h.base < mmin) mmin = (uintptr_t)p->h.base;
                 if ((uintptr_t)p->h.end > mmax) mmax = (uintptr_t)p->h.end;
             }
@@ -253,7 +253,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
                 if (foff < gc_flat_span) {
                     size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
                     uint64_t pbit = (uint64_t)1 << (pg & 63u);
-                    gc_flat_bits[pg >> 6] &= ~pbit;
+                    RT_ATOMIC_STORE_RELAXED(&gc_flat_bits[pg >> 6], RT_ATOMIC_LOAD_RELAXED(&gc_flat_bits[pg >> 6]) & ~pbit);
                     if (gc_old_p0_fbits) gc_old_p0_fbits[pg >> 6] &= ~pbit;
                 }
             }

@@ -828,7 +828,7 @@ typedef struct {
     uintptr_t flat_base;
     uintptr_t flat_span;
     const uint64_t *old_p0_fbits;
-    const uint64_t *all_fbits;
+    const rt_atomic_u64 *all_fbits;
     uintptr_t old_lmin;
     uintptr_t old_lspan;
     int active;
@@ -851,7 +851,7 @@ static inline void rt_gc_wb(const void *addr)
             rt_gc_wb_slow(addr);
             return;
         }
-        if (rt_gc_wb_st.all_fbits[wi] & pb) return;
+        if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_wb_st.all_fbits[wi]) & pb) return;
     }
     if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) rt_gc_wb_slow(addr);
 }
@@ -873,7 +873,7 @@ static inline void rt_gc_wb_range(const void *addr, size_t nbytes)
             rt_gc_wb_range_slow(addr, nbytes);
             return;
         }
-        if (rt_gc_wb_st.all_fbits[wi] & pb) return;
+        if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_wb_st.all_fbits[wi]) & pb) return;
     }
     if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) rt_gc_wb_range_slow(addr, nbytes);
 }

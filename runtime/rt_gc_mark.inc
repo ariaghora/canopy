@@ -109,7 +109,7 @@ static void gc_mark_ptr(uintptr_t addr)
         if (foff < gc_flat_span) {
             size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
             uint64_t pbit = (uint64_t)1 << (pg & 63u);
-            if (gc_mark_fbits[pg >> 6] & pbit) {
+            if (RT_ATOMIC_LOAD_RELAXED(&gc_mark_fbits[pg >> 6]) & pbit) {
                 gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                 size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
                 if (poff >= GC_PAGE_BASE_OFF && poff < p->h.end_off) {
@@ -117,7 +117,7 @@ static void gc_mark_ptr(uintptr_t addr)
                 }
                 return;
             }
-            if (gc_flat_bits[pg >> 6] & pbit) return;
+            if (RT_ATOMIC_LOAD_RELAXED(&gc_flat_bits[pg >> 6]) & pbit) return;
         }
     } else if (gc_pdir) {
         uintptr_t key = (addr >> GC_PAGE_SHIFT) + 1u;
@@ -149,7 +149,7 @@ int rt_gc_is_marked(const void *ptr)
         uintptr_t foff = addr - gc_flat_base;
         if (foff < gc_flat_span) {
             size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
-            if ((gc_flat_bits[pg >> 6] >> (pg & 63u)) & 1u) {
+            if ((RT_ATOMIC_LOAD_RELAXED(&gc_flat_bits[pg >> 6]) >> (pg & 63u)) & 1u) {
                 gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                 size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
                 if (poff >= GC_PAGE_BASE_OFF && poff < p->h.end_off) {
@@ -203,7 +203,7 @@ static void gc_scan_range(const void *base, size_t size)
     if (gc_flat_complete && gc_mark_fbits) {
         uintptr_t fbase = gc_flat_base;
         uintptr_t fspan = gc_flat_span;
-        const uint64_t *fbits = gc_mark_fbits;
+        const rt_atomic_u64 *fbits = gc_mark_fbits;
         uintptr_t lmin = gc_mark_lmin;
         uintptr_t lspan = (gc_nlarge > 0 && gc_mark_lmax > lmin) ? gc_mark_lmax - lmin : 0u;
         for (size_t i = 0; i < n; i++) {
@@ -215,7 +215,7 @@ static void gc_scan_range(const void *base, size_t size)
             if (foff < fspan) {
                 size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
                 uint64_t pbit = (uint64_t)1 << (pg & 63u);
-                if (fbits[pg >> 6] & pbit) {
+                if (RT_ATOMIC_LOAD_RELAXED(&fbits[pg >> 6]) & pbit) {
                     gc_page *gp = (gc_page *)(w & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                     size_t poff = (size_t)(w & (GC_PAGE_TOTAL - 1u));
                     if (poff >= GC_PAGE_BASE_OFF && poff < gp->h.end_off) {
@@ -223,7 +223,7 @@ static void gc_scan_range(const void *base, size_t size)
                     }
                     continue;
                 }
-                if (lspan && (gc_flat_bits[pg >> 6] & pbit)) continue;
+                if (lspan && (RT_ATOMIC_LOAD_RELAXED(&gc_flat_bits[pg >> 6]) & pbit)) continue;
             }
             if (lspan && (w - lmin) < lspan) gc_mark_large(w);
         }
@@ -242,7 +242,7 @@ typedef struct {
     uintptr_t span;
     uintptr_t fbase;
     uintptr_t fspan;
-    const uint64_t *fbits;
+    const rt_atomic_u64 *fbits;
     uintptr_t lmin;
     uintptr_t lspan;
     int flat;
@@ -269,7 +269,7 @@ static inline void gc_mark_word_ctx(const gc_scan_ctx *c, uintptr_t w)
         if (foff < c->fspan) {
             size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
             uint64_t pbit = (uint64_t)1 << (pg & 63u);
-            if (c->fbits[pg >> 6] & pbit) {
+            if (RT_ATOMIC_LOAD_RELAXED(&c->fbits[pg >> 6]) & pbit) {
                 gc_page *gp = (gc_page *)(w & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
                 size_t poff = (size_t)(w & (GC_PAGE_TOTAL - 1u));
                 if (poff >= GC_PAGE_BASE_OFF && poff < gp->h.end_off) {
@@ -277,7 +277,7 @@ static inline void gc_mark_word_ctx(const gc_scan_ctx *c, uintptr_t w)
                 }
                 return;
             }
-            if (c->lspan && (gc_flat_bits[pg >> 6] & pbit)) return;
+            if (c->lspan && (RT_ATOMIC_LOAD_RELAXED(&gc_flat_bits[pg >> 6]) & pbit)) return;
         }
         if (c->lspan && (w - c->lmin) < c->lspan) gc_mark_large(w);
         return;
