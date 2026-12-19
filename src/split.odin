@@ -137,14 +137,41 @@ split_unstatic :: proc(line: string) -> string {
 	return line
 }
 
-split_is_droppable :: proc(it: Split_Item) -> bool {
+split_non_main_untagged :: proc() -> map[string]struct{} {
+	out := make(map[string]struct{})
+	if !source_is_combined {
+		return out
+	}
+	for s, sid in symbols {
+		if (s.kind != .Global && s.kind != .Func && s.kind != .Class) || s.node == 0 || int(s.node) >= len(nodes) {
+			continue
+		}
+		if unit_of_pos(nodes[s.node].pos) == 0 {
+			continue
+		}
+		nm := intern_get(s.name)
+		if strings.contains(nm, "canopy_m") {
+			continue
+		}
+		out[strings.concatenate({"py_", nm})] = {}
+		if s.needs_set_flag {
+			out[em_flag_name(u32(sid))] = {}
+		}
+	}
+	return out
+}
+
+split_is_droppable :: proc(it: Split_Item, non_main: map[string]struct{}) -> bool {
 	if it.owner != 0 || it.kind == .Type || !strings.has_prefix(it.name, "py_") {
 		return false
 	}
-	return !strings.has_prefix(it.name, "py___canopy_") &&
-		!strings.has_prefix(it.name, "py___comp_") &&
-		!strings.has_prefix(it.name, "py___genexpr_") &&
-		!strings.has_prefix(it.name, "py___ge_")
+	if strings.has_prefix(it.name, "py___canopy_") ||
+		strings.has_prefix(it.name, "py___comp_") ||
+		strings.has_prefix(it.name, "py___genexpr_") ||
+		strings.has_prefix(it.name, "py___ge_") {
+		return false
+	}
+	return it.name not_in non_main
 }
 
 split_add_decl :: proc(pool: ^[dynamic]Split_Decl, by_name: ^map[string][dynamic]int, seen: ^map[string]struct{}, name, text: string, droppable: bool) {
@@ -449,9 +476,10 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 	by_name := make(map[string][dynamic]int, len(items))
 	seen_decl := make(map[string]struct{}, len(items))
 	owner_map := make(map[int][dynamic]int)
+	non_main := split_non_main_untagged()
 	owner_map[0] = make([dynamic]int)
 	for it, idx in items {
-		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, split_is_droppable(it))
+		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, split_is_droppable(it, non_main))
 		if it.kind == .Func || it.kind == .Var {
 			if it.owner not_in owner_map {
 				owner_map[it.owner] = make([dynamic]int)
