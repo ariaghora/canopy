@@ -573,6 +573,59 @@ p_decode_string :: proc(tok: int, b: ^strings.Builder) -> bool {
 	return false
 }
 
+// Decode an escape sequence shared by str and bytes literals (line continuation, single-char escapes, octal).
+// Returns (next_index, handled). For octal escapes, bytes mode writes a masked byte while str mode writes a rune.
+p_decode_common_escape :: proc(b: ^strings.Builder, body: string, i: int, e: byte, as_bytes: bool) -> (int, bool) {
+	switch e {
+	case '\n':
+		// backslash-newline: the line continues
+		return i, true
+	case '\r':
+		if i < len(body) && body[i] == '\n' {
+			return i + 1, true
+		}
+		return i, true
+	case '\\', '\'', '"':
+		strings.write_byte(b, e)
+		return i, true
+	case 'a':
+		strings.write_byte(b, 7)
+		return i, true
+	case 'b':
+		strings.write_byte(b, 8)
+		return i, true
+	case 'f':
+		strings.write_byte(b, 12)
+		return i, true
+	case 'n':
+		strings.write_byte(b, 10)
+		return i, true
+	case 'r':
+		strings.write_byte(b, 13)
+		return i, true
+	case 't':
+		strings.write_byte(b, 9)
+		return i, true
+	case 'v':
+		strings.write_byte(b, 11)
+		return i, true
+	case '0' ..= '7':
+		v := int(e - '0')
+		ni := i
+		for k := 0; k < 2 && ni < len(body) && body[ni] >= '0' && body[ni] <= '7'; k += 1 {
+			v = v * 8 + int(body[ni] - '0')
+			ni += 1
+		}
+		if as_bytes {
+			strings.write_byte(b, u8(v & 0xff))
+		} else {
+			strings.write_rune(b, rune(v))
+		}
+		return ni, true
+	}
+	return i, false
+}
+
 // The bytes of a bytes-literal body appended to b (p_decode_body for bytes): only ASCII characters may be written in the literal, \xhh is one
 // byte, \ooo an octal byte (modulo 256), and \u, \U and \N are not escapes (the backslash stays), as in CPython.
 p_decode_bytes_body :: proc(b: ^strings.Builder, body: string, base: u32, raw: bool) {
@@ -602,43 +655,17 @@ p_decode_bytes_body :: proc(b: ^strings.Builder, body: string, base: u32, raw: b
 		}
 		e := body[i]
 		i += 1
-		switch e {
-		case '\n':
-		// backslash-newline: the line continues
-		case '\r':
-			if i < len(body) && body[i] == '\n' {
-				i += 1
-			}
-		case '\\', '\'', '"':
-			strings.write_byte(b, e)
-		case 'a':
-			strings.write_byte(b, 7)
-		case 'b':
-			strings.write_byte(b, 8)
-		case 'f':
-			strings.write_byte(b, 12)
-		case 'n':
-			strings.write_byte(b, 10)
-		case 'r':
-			strings.write_byte(b, 13)
-		case 't':
-			strings.write_byte(b, 9)
-		case 'v':
-			strings.write_byte(b, 11)
-		case '0' ..= '7':
-			v := int(e - '0')
-			for k := 0; k < 2 && i < len(body) && body[i] >= '0' && body[i] <= '7'; k += 1 {
-				v = v * 8 + int(body[i] - '0')
-				i += 1
-			}
-			strings.write_byte(b, u8(v & 0xff))
-		case 'x':
+		if ni, handled := p_decode_common_escape(b, body, i, e, true); handled {
+			i = ni
+			continue
+		}
+		if e == 'x' {
 			if i + 2 > len(body) || p_digit_val(body[i]) < 0 || p_digit_val(body[i + 1]) < 0 {
 				p_failf(epos, "(value error) invalid \\x escape at position %d", int(epos - base))
 			}
 			strings.write_byte(b, u8(p_digit_val(body[i]) << 4 | p_digit_val(body[i + 1])))
 			i += 2
-		case:
+		} else {
 			// an unknown escape keeps its backslash, the next character is copied normally
 			strings.write_byte(b, '\\')
 			i -= 1
@@ -672,36 +699,11 @@ p_decode_body :: proc(b: ^strings.Builder, body: string, base: u32, raw: bool) {
 		}
 		e := body[i]
 		i += 1
+		if ni, handled := p_decode_common_escape(b, body, i, e, false); handled {
+			i = ni
+			continue
+		}
 		switch e {
-		case '\n':
-		// backslash-newline: the line continues
-		case '\r':
-			if i < len(body) && body[i] == '\n' {
-				i += 1
-			}
-		case '\\', '\'', '"':
-			strings.write_byte(b, e)
-		case 'a':
-			strings.write_byte(b, 7)
-		case 'b':
-			strings.write_byte(b, 8)
-		case 'f':
-			strings.write_byte(b, 12)
-		case 'n':
-			strings.write_byte(b, 10)
-		case 'r':
-			strings.write_byte(b, 13)
-		case 't':
-			strings.write_byte(b, 9)
-		case 'v':
-			strings.write_byte(b, 11)
-		case '0' ..= '7':
-			v := int(e - '0')
-			for k := 0; k < 2 && i < len(body) && body[i] >= '0' && body[i] <= '7'; k += 1 {
-				v = v * 8 + int(body[i] - '0')
-				i += 1
-			}
-			strings.write_rune(b, rune(v))
 		case 'x':
 			i = p_hex_escape(b, body, i, 2, 'x', epos)
 		case 'u':
