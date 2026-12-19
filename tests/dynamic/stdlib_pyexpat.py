@@ -9,11 +9,11 @@ from xml.parsers.expat import errors as expat_errors, model as expat_model
 # 1. Module metadata, submodules, constants, ErrorString
 print("ver:", pyexpat.EXPAT_VERSION, pyexpat.version_info, pyexpat.native_encoding)
 print("same_mod:", expat.EXPAT_VERSION == pyexpat.EXPAT_VERSION, expat.version_info == pyexpat.version_info)
-print("same_err:", expat.ExpatError is expat.error, expat.ExpatError is pyexpat.ExpatError, issubclass(expat.ExpatError, Exception))
+print("same_err:", id(expat.ExpatError) == id(expat.error), id(expat.ExpatError) == id(pyexpat.ExpatError), issubclass(expat.ExpatError, Exception))
 print("err_mod:", expat.ExpatError.__module__, expat.ExpatError.__name__)
-print("submods:", expat.errors is pyexpat.errors, expat.model is pyexpat.model)
-print("sys_mods:", sys.modules["pyexpat.errors"] is pyexpat.errors, sys.modules["pyexpat.model"] is pyexpat.model)
-print("sys_xml_mods:", sys.modules["xml.parsers.expat.errors"] is expat_errors, sys.modules["xml.parsers.expat.model"] is expat_model)
+print("submods:", id(expat.errors) == id(pyexpat.errors), id(expat.model) == id(pyexpat.model))
+print("sys_mods:", id(sys.modules["pyexpat.errors"]) == id(pyexpat.errors), id(sys.modules["pyexpat.model"]) == id(pyexpat.model))
+print("sys_xml_mods:", id(sys.modules["xml.parsers.expat.errors"]) == id(expat_errors), id(sys.modules["xml.parsers.expat.model"]) == id(expat_model))
 print("features:", pyexpat.features)
 print("param_ent:", expat.XML_PARAM_ENTITY_PARSING_NEVER, expat.XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE, expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
 print("model:", expat_model.XML_CTYPE_EMPTY, expat_model.XML_CTYPE_ANY, expat_model.XML_CTYPE_MIXED, expat_model.XML_CTYPE_NAME, expat_model.XML_CTYPE_CHOICE, expat_model.XML_CTYPE_SEQ)
@@ -34,7 +34,7 @@ p0 = expat.ParserCreate()
 print("defaults:", p0.buffer_text, p0.buffer_size, p0.buffer_used, p0.ordered_attributes, p0.specified_attributes, p0.namespace_prefixes, type(p0.intern).__name__, p0.GetBase(), p0.GetInputContext(), p0.GetReparseDeferralEnabled())
 custom_intern = {}
 p_kw = expat.ParserCreate(encoding="utf-8", namespace_separator=":", intern=custom_intern)
-print("intern_same:", p_kw.intern is custom_intern)
+print("intern_same:", id(p_kw.intern) == id(custom_intern))
 for bad_kw in [{"encoding": 123}, {"encoding": "a\x00b"}, {"namespace_separator": "ab"}, {"namespace_separator": 123}, {"intern": 42}]:
     try:
         expat.ParserCreate(**bad_kw)
@@ -159,7 +159,7 @@ pe.ordered_attributes = True
 def ext_handler(context, base, sysid, pubid):
     ext_ev.append(("ext", context, base, sysid, pubid, pe.GetInputContext()))
     ep = pe.ExternalEntityParserCreate(context)
-    ext_ev.append(("inherited", ep.intern is pe.intern, ep.ordered_attributes))
+    ext_ev.append(("inherited", id(ep.intern) == id(pe.intern), ep.ordered_attributes))
     ep.CharacterDataHandler = lambda s: ext_ev.append(("ext_char", s))
     ep.Parse(b"EXPANDED", True)
     return 1
