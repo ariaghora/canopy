@@ -345,6 +345,14 @@ rt_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 	}
 }
 
+append_unique_flags :: proc(dst: ^[dynamic]string, src: []string) {
+	for flag in src {
+		if !slice.contains(dst[:], flag) {
+			append(dst, flag)
+		}
+	}
+}
+
 // Queue cache-miss compile jobs for all split runtime TUs (or fallback single rt.c for an unsplit CANOPY_RUNTIME).
 // Returns the ordered list of runtime `.o` paths, how many hit the cache, and total runtime unit count.
 queue_runtime_jobs :: proc(
@@ -367,7 +375,7 @@ queue_runtime_jobs :: proc(
 			ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
 			append(&args, strings.concatenate({"-D", ext.define}))
 			append(&args, ..ef.cflags)
-			append(&ext_libs, ..ef.libs)
+			append_unique_flags(&ext_libs, ef.libs)
 		}
 		if pybridge_enabled {
 			append(&args, ..pybridge_compile_flags())
@@ -427,7 +435,7 @@ queue_runtime_jobs :: proc(
 	for ext in active_ext {
 		u := ext.unit
 		ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
-		append(&ext_libs, ..ef.libs)
+		append_unique_flags(&ext_libs, ef.libs)
 		cc_flags := make([dynamic]string)
 		append(&cc_flags, ..RT_CC_FLAGS[:])
 		if ext.define != "" {
