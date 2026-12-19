@@ -2334,7 +2334,7 @@ static rt_val ssl_error_str(rt_val *a, int64_t n)
         if (rt_val_is_tuple(e->args)) {
             rt_tuple *t = rt_val_tuple_ptr(e->args);
             if (t->len == 2 && rt_val_is_str(t->items[1])) return t->items[1];
-            if (t->len == 1) return rt_val_to_str(t->items[0]);
+            if (t->len == 1) return rt_val_str(rt_val_to_str(t->items[0]));
         }
     }
     return rt_val_str(RT_STR(""));
