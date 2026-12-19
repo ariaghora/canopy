@@ -2966,16 +2966,9 @@ ck_prescan_walrus_funcs :: proc() {
 		return
 	}
 	fn_nodes := make([dynamic]u32, 0, 128, context.temp_allocator)
-	for stmt in list_get(nodes[module_root].a) {
-		nd := nodes[stmt]
+	for nd, ni in nodes {
 		if nd.kind == .Func_Def {
-			append(&fn_nodes, stmt)
-		} else if nd.kind == .Class_Def {
-			for m in list_get(nd.b) {
-				if nodes[m].kind == .Func_Def {
-					append(&fn_nodes, m)
-				}
-			}
+			append(&fn_nodes, u32(ni))
 		}
 	}
 	if len(fn_nodes) == 0 {
@@ -2998,9 +2991,15 @@ ck_check_func :: proc(fi: int) {
 	ftype := types[symbols[fn.sym].type]
 	saved_have_walrus := have_walrus
 	if have_walrus {
-		orig_fn := cmethods[fn.method].node if fn.method != 0 else ck_tmpls[ck_insts[fn.inst].tmpl].node
-		if !ck_fn_has_walrus[orig_fn] && ck_tmpls[ck_insts[fn.inst].tmpl].lambda_node == 0 {
-			have_walrus = false
+		if fn.method != 0 {
+			if !ck_fn_has_walrus[cmethods[fn.method].node] {
+				have_walrus = false
+			}
+		} else {
+			t := ck_tmpls[ck_insts[fn.inst].tmpl]
+			if t.lambda_node == 0 && !ck_fn_has_walrus[t.node] {
+				have_walrus = false
+			}
 		}
 	}
 	defer have_walrus = saved_have_walrus
