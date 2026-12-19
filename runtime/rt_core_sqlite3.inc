@@ -165,7 +165,8 @@ typedef struct {
 static struct {
     rt_val adapters;
     rt_val converters;
-    rt_val connect_defaults[7];
+    rt_val connect_defaults[8];
+    rt_val kw_defaults[4];
     rt_val cur_exec_defaults[1];
     rt_val cur_fetchmany_defaults[1];
     rt_val cur_setout_defaults[1];
@@ -3051,6 +3052,7 @@ static const uint8_t sq3_kw1_def[1] = { 1 };
 static const rt_sig sq3_cf_sig = { .nposonly = 4, .nkwonly = 1, .kwhasdef = sq3_kw1_def };
 static rt_func sq3f_conn_create_function = {
     .fn = sq3_conn_create_function, .name = "Connection.create_function", .nparams = 5,
+    .ndefaults = 1, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_cf_pnames, .sig = &sq3_cf_sig
 };
 
@@ -3058,6 +3060,7 @@ static const char *const sq3_ser_pnames[] = { "self", "name" };
 static const rt_sig sq3_ser_sig = { .nposonly = 1, .nkwonly = 1, .kwhasdef = sq3_kw1_def };
 static rt_func sq3f_conn_serialize = {
     .fn = sq3_conn_serialize, .name = "Connection.serialize", .nparams = 2,
+    .ndefaults = 1, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_ser_pnames, .sig = &sq3_ser_sig
 };
 
@@ -3065,6 +3068,7 @@ static const char *const sq3_deser_pnames[] = { "self", "data", "name" };
 static const rt_sig sq3_deser_sig = { .nposonly = 2, .nkwonly = 1, .kwhasdef = sq3_kw1_def };
 static rt_func sq3f_conn_deserialize = {
     .fn = sq3_conn_deserialize, .name = "Connection.deserialize", .nparams = 3,
+    .ndefaults = 1, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_deser_pnames, .sig = &sq3_deser_sig
 };
 
@@ -3073,6 +3077,7 @@ static const uint8_t sq3_kw4_def[4] = { 1, 1, 1, 1 };
 static const rt_sig sq3_backup_sig = { .nposonly = 2, .nkwonly = 4, .kwhasdef = sq3_kw4_def };
 static rt_func sq3f_conn_backup = {
     .fn = sq3_conn_backup, .name = "Connection.backup", .nparams = 6,
+    .ndefaults = 4, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_backup_pnames, .sig = &sq3_backup_sig
 };
 
@@ -3081,6 +3086,7 @@ static const uint8_t sq3_kw2_def[2] = { 1, 1 };
 static const rt_sig sq3_blobopen_sig = { .nposonly = 4, .nkwonly = 2, .kwhasdef = sq3_kw2_def };
 static rt_func sq3f_conn_blobopen = {
     .fn = sq3_conn_blobopen, .name = "Connection.blobopen", .nparams = 6,
+    .ndefaults = 2, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_blobopen_pnames, .sig = &sq3_blobopen_sig
 };
 
@@ -3088,6 +3094,7 @@ static const char *const sq3_iterdump_pnames[] = { "self", "filter" };
 static const rt_sig sq3_iterdump_sig = { .nposonly = 1, .nkwonly = 1, .kwhasdef = sq3_kw1_def };
 static rt_func sq3f_conn_iterdump = {
     .fn = sq3_conn_iterdump, .name = "Connection.iterdump", .nparams = 2,
+    .ndefaults = 1, .defaults = sq3_roots.kw_defaults,
     .pnames = sq3_iterdump_pnames, .sig = &sq3_iterdump_sig
 };
 
@@ -3381,6 +3388,8 @@ static void sq3_init_classes(void)
     sq3_roots.connect_defaults[4] = rt_val_class(&sq3_conn_class);
     sq3_roots.connect_defaults[5] = rt_val_int(128);
     sq3_roots.connect_defaults[6] = rt_val_bool(false);
+    sq3_roots.connect_defaults[7] = rt_val_dummy();
+    for (int i = 0; i < 4; i++) sq3_roots.kw_defaults[i] = rt_val_dummy();
 
     sq3_roots.cur_exec_defaults[0] = rt_val_dummy();
     sq3_roots.cur_fetchmany_defaults[0] = rt_val_dummy();
