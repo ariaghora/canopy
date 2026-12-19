@@ -1138,6 +1138,16 @@ ld_static_names :: proc(mi: int, ref: u32) {
 					for nm in NATIVE_MODULES[native_find(star_text)].exports {
 						ld_modules[mi].native_names[intern(nm)] = true
 					}
+					found_ns := false
+					for existing in ld_modules[mi].native_stars {
+						if existing == nd.a {
+							found_ns = true
+							break
+						}
+					}
+					if !found_ns {
+						append(&ld_modules[mi].native_stars, nd.a)
+					}
 				}
 			}
 		}
@@ -3698,26 +3708,26 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 				ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", prefix))
 				return -1
 			}
-			if ld_guarded_depth > 0 && ld_guarded_allow_c {
-				ld_guarded_abort = true
-				return -1
-			}
 			if ctx.func != 0 && ld_allows_c_fallback(ctx.mi) {
 				ld_lib_note(ld_modules[ctx.mi].path, prefix)
 				ld_site_fail(site, "ImportError", fmt.aprintf("'%s' is a C extension module and canopy compiles pure Python only", prefix))
+				return -1
+			}
+			if ld_guarded_depth > 0 && ld_guarded_allow_c {
+				ld_guarded_abort = true
 				return -1
 			}
 			fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only (in a third-party module, an import inside try/except ImportError runs the except branch instead)", prefix, prefix, found_file.path)
 		}
 		if found_file.kind == .None {
 			if k == 0 && ld_is_c_module(part) && !(ctx.guarded && ld_allows_c_fallback(ctx.mi)) {
-				if ld_guarded_depth > 0 && ld_guarded_allow_c {
-					ld_guarded_abort = true
-					return -1
-				}
 				if ctx.func != 0 && ld_allows_c_fallback(ctx.mi) {
 					ld_lib_note(ld_modules[ctx.mi].path, part)
 					ld_site_fail(site, "ImportError", fmt.aprintf("canopy has no native core for C module '%s'", part))
+					return -1
+				}
+				if ld_guarded_depth > 0 && ld_guarded_allow_c {
+					ld_guarded_abort = true
 					return -1
 				}
 				fatal(nodes[stmt].pos, "import of '%s' is not supported: it is a C module in CPython and canopy has no native core for it (in a CPython Lib or third-party module, an import inside try/except ImportError runs the except branch instead)", part)

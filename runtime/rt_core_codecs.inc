@@ -178,14 +178,14 @@ static rt_val codecs_err_stub(rt_val *a, int64_t n)
     return rt_val_tuple(t);
 }
 
-static rt_func cf_err_strict = { .fn = codecs_err_strict, .name = "strict_errors", .nparams = -1 };
-static rt_func cf_err_ignore = { .fn = codecs_err_stub, .name = "ignore_errors", .nparams = -1 };
-static rt_func cf_err_replace = { .fn = codecs_err_stub, .name = "replace_errors", .nparams = -1 };
-static rt_func cf_err_xml = { .fn = codecs_err_stub, .name = "xmlcharrefreplace_errors", .nparams = -1 };
-static rt_func cf_err_back = { .fn = codecs_err_stub, .name = "backslashreplace_errors", .nparams = -1 };
-static rt_func cf_err_name = { .fn = codecs_err_stub, .name = "namereplace_errors", .nparams = -1 };
-static rt_func cf_err_surr = { .fn = codecs_err_stub, .name = "surrogateescape_errors", .nparams = -1 };
-static rt_func cf_err_surrp = { .fn = codecs_err_stub, .name = "surrogatepass_errors", .nparams = -1 };
+static rt_func cf_err_strict = { .fn = codecs_err_strict, .name = "strict_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_ignore = { .fn = codecs_err_stub, .name = "ignore_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_replace = { .fn = codecs_err_stub, .name = "replace_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_xml = { .fn = codecs_err_stub, .name = "xmlcharrefreplace_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_back = { .fn = codecs_err_stub, .name = "backslashreplace_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_name = { .fn = codecs_err_stub, .name = "namereplace_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_surr = { .fn = codecs_err_stub, .name = "surrogateescape_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_err_surrp = { .fn = codecs_err_stub, .name = "surrogatepass_errors", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
 
 static rt_val codecs_register_error(rt_val *a, int64_t n)
 {
@@ -236,13 +236,38 @@ static rt_val codecs_decode_one(const char *enc, rt_val *a, int64_t n)
 {
     if (n < 1 || n > 3) rt_fail_fmt("TypeError", "%s_decode() takes from 1 to 3 arguments (%lld given)", enc, (long long)n);
     if (!RT_BYTESLIKE_P(a[0])) rt_fail_fmt("TypeError", "a bytes-like object is required, not '%s'", tag_name(a[0]));
+    int is_final = (n >= 3) ? (rt_val_truthy(a[2]) ? 1 : 0) : 0;
+    rt_val src = a[0];
+    int64_t consumed = rt_val_len(src);
+    if (!is_final && consumed > 0 && strcmp(enc, "utf-8") == 0) {
+        const unsigned char *p = NULL;
+        int64_t blen = 0;
+        if (rt_val_is_bytes(src) || rt_val_is_bytearray(src)) {
+            p = rt_val_bytes_ptr(src)->p;
+            blen = rt_val_bytes_ptr(src)->len;
+        }
+        if (p && blen > 0) {
+            /* Trim an incomplete trailing UTF-8 sequence when final=False. */
+            int64_t check = blen < 4 ? blen : 4;
+            for (int64_t back = 1; back <= check; back++) {
+                unsigned char b = p[blen - back];
+                if ((b & 0xC0u) == 0x80u) continue;
+                int64_t need = (b >= 0xC2u && b <= 0xDFu) ? 2 : (b >= 0xE0u && b <= 0xEFu) ? 3 : (b >= 0xF0u && b <= 0xF4u) ? 4 : 1;
+                if (back < need) {
+                    consumed = blen - back;
+                    src = rt_bytes_from(p, consumed);
+                }
+                break;
+            }
+        }
+    }
     rt_val args[2];
     args[0] = cstr_val(enc);
     args[1] = n >= 2 && !rt_val_is_none(a[1]) ? a[1] : cstr_val("strict");
-    rt_val res = rt_bytes_decode_val(a[0], args, 2);
+    rt_val res = rt_bytes_decode_val(src, args, 2);
     rt_tuple *t = rt_tuple_new(2);
     t->items[0] = res;
-    t->items[1] = rt_val_int(rt_val_len(a[0]));
+    t->items[1] = rt_val_int(consumed);
     return rt_val_tuple(t);
 }
 
@@ -269,8 +294,8 @@ static rt_val codecs_decode(rt_val *a, int64_t n)
 #define CODEC_PAIR(id, enc) \
     static rt_val cc_##id##_enc(rt_val *a, int64_t n) { return codecs_encode_one(enc, a, n); } \
     static rt_val cc_##id##_dec(rt_val *a, int64_t n) { return codecs_decode_one(enc, a, n); } \
-    static rt_func cf_##id##_enc = { .fn = cc_##id##_enc, .name = #id "_encode", .nparams = -1 }; \
-    static rt_func cf_##id##_dec = { .fn = cc_##id##_dec, .name = #id "_decode", .nparams = -1 };
+    static rt_func cf_##id##_enc = { .fn = cc_##id##_enc, .name = #id "_encode", .has_env = RT_FUNC_NOBIND, .nparams = -1 }; \
+    static rt_func cf_##id##_dec = { .fn = cc_##id##_dec, .name = #id "_decode", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
 
 CODEC_PAIR(utf_8, "utf-8")
 CODEC_PAIR(utf_16, "utf-16")
@@ -291,18 +316,18 @@ static rt_val codecs_notimpl(rt_val *a, int64_t n)
     rt_fail("NotImplementedError", "this _codecs helper is not implemented in canopy");
 }
 
-static rt_func cf_norm = { .fn = codecs_normalize_encoding, .name = "_normalize_encoding", .nparams = -1 };
-static rt_func cf_reg = { .fn = codecs_register, .name = "register", .nparams = -1 };
-static rt_func cf_unreg = { .fn = codecs_unregister, .name = "unregister", .nparams = -1 };
-static rt_func cf_lookup = { .fn = codecs_lookup, .name = "lookup", .nparams = -1 };
-static rt_func cf_reg_err = { .fn = codecs_register_error, .name = "register_error", .nparams = -1 };
-static rt_func cf_unreg_err = { .fn = codecs_unregister_error, .name = "_unregister_error", .nparams = -1 };
-static rt_func cf_lookup_err = { .fn = codecs_lookup_error, .name = "lookup_error", .nparams = -1 };
+static rt_func cf_norm = { .fn = codecs_normalize_encoding, .name = "_normalize_encoding", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_reg = { .fn = codecs_register, .name = "register", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_unreg = { .fn = codecs_unregister, .name = "unregister", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_lookup = { .fn = codecs_lookup, .name = "lookup", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_reg_err = { .fn = codecs_register_error, .name = "register_error", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_unreg_err = { .fn = codecs_unregister_error, .name = "_unregister_error", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
+static rt_func cf_lookup_err = { .fn = codecs_lookup_error, .name = "lookup_error", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
 static const char *const codecs_encdec_pnames[] = { "obj", "encoding", "errors" };
 static rt_val codecs_encdec_defaults[2] = { RT_VAL_NONE_INIT, RT_VAL_NONE_INIT };
-static rt_func cf_encode = { .fn = codecs_encode, .name = "encode", .nparams = 3, .ndefaults = 2, .defaults = codecs_encdec_defaults, .pnames = codecs_encdec_pnames };
-static rt_func cf_decode = { .fn = codecs_decode, .name = "decode", .nparams = 3, .ndefaults = 2, .defaults = codecs_encdec_defaults, .pnames = codecs_encdec_pnames };
-static rt_func cf_notimpl = { .fn = codecs_notimpl, .name = "_codecs_helper", .nparams = -1 };
+static rt_func cf_encode = { .fn = codecs_encode, .name = "encode", .has_env = RT_FUNC_NOBIND, .nparams = 3, .ndefaults = 2, .defaults = codecs_encdec_defaults, .pnames = codecs_encdec_pnames };
+static rt_func cf_decode = { .fn = codecs_decode, .name = "decode", .has_env = RT_FUNC_NOBIND, .nparams = 3, .ndefaults = 2, .defaults = codecs_encdec_defaults, .pnames = codecs_encdec_pnames };
+static rt_func cf_notimpl = { .fn = codecs_notimpl, .name = "_codecs_helper", .has_env = RT_FUNC_NOBIND, .nparams = -1 };
 
 static void nm_build__codecs(rt_obj *m)
 {
