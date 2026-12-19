@@ -48,6 +48,31 @@ Prune_Rt_Class :: struct {
 	skip_pairs:     map[int]bool,
 }
 
+Prune_Cls_Attr :: struct {
+	cid:  int,
+	attr: u32,
+}
+
+// Per-worker discovery log during parallel fixed-point rounds in `prune_program`.
+// Workers never mutate shared `Prune_State` slices/maps; discoveries are merged
+// deterministically on the main thread at the end of each round.
+Prune_Log :: struct {
+	insts:                  [dynamic]int,
+	meth_live:              [dynamic]u32,
+	meth_slot:              [dynamic]u32,
+	cls_live:               [dynamic]int,
+	cls_escapes:            [dynamic]int,
+	cls_all_slots:          [dynamic]int,
+	cls_attrs:              [dynamic]Prune_Cls_Attr,
+	global_attrs:           [dynamic]u32,
+	rt_used:                [dynamic]int,
+	rt_opaque:              [dynamic]int,
+	all_reflection:         bool,
+	has_custom_metaclass:   bool,
+	has_user_init_subclass: bool,
+	io_wrappers:            bool,
+}
+
 Prune_State :: struct {
 	inst_live:              []bool,
 	inst_scanned:           []bool,
@@ -86,6 +111,7 @@ Prune_State :: struct {
 	close_id:               u32,
 	insert_id:              u32,
 	io_wrappers_marked:     bool,
+	log:                    ^Prune_Log, // non-nil inside parallel scan workers
 }
 
 pr_display_text :: proc(name: u32) -> string {
@@ -644,6 +670,10 @@ pr_mark_io_stream_attrs :: proc(st: ^Prune_State) {
 	if st.io_wrappers_marked {
 		return
 	}
+	if st.log != nil {
+		st.log.io_wrappers = true
+		return
+	}
 	st.io_wrappers_marked = true
 	io_methods := [?]string {
 		"read", "read1", "readable", "readall", "readinto", "readline",
@@ -673,6 +703,10 @@ pr_mark_inst :: proc(st: ^Prune_State, ii: int) {
 		return
 	}
 	if !st.inst_live[ii] {
+		if st.log != nil {
+			append(&st.log.insts, ii)
+			return
+		}
 		st.inst_live[ii] = true
 		st.changed = true
 	}
@@ -696,6 +730,10 @@ pr_mark_meth_live :: proc(st: ^Prune_State, mi: u32) {
 		return
 	}
 	if !st.meth_live[mi] {
+		if st.log != nil {
+			append(&st.log.meth_live, mi)
+			return
+		}
 		st.meth_live[mi] = true
 		st.changed = true
 	}
@@ -703,6 +741,12 @@ pr_mark_meth_live :: proc(st: ^Prune_State, mi: u32) {
 
 pr_mark_meth_slot :: proc(st: ^Prune_State, mi: u32) {
 	if mi == 0 || int(mi) >= len(cmethods) {
+		return
+	}
+	if st.log != nil {
+		if !st.meth_slot[mi] {
+			append(&st.log.meth_slot, mi)
+		}
 		return
 	}
 	pr_mark_meth_live(st, mi)
@@ -717,6 +761,10 @@ pr_mark_cls_live :: proc(st: ^Prune_State, cid: int) {
 		return
 	}
 	if !st.cls_live[cid] {
+		if st.log != nil {
+			append(&st.log.cls_live, cid)
+			return
+		}
 		st.cls_live[cid] = true
 		st.changed = true
 		if classes[cid].dyn {
@@ -732,6 +780,12 @@ pr_mark_cls_live :: proc(st: ^Prune_State, cid: int) {
 
 pr_mark_cls_escapes :: proc(st: ^Prune_State, cid: int) {
 	if cid < 0 || cid >= len(classes) {
+		return
+	}
+	if st.log != nil {
+		if !st.cls_escapes[cid] {
+			append(&st.log.cls_escapes, cid)
+		}
 		return
 	}
 	pr_mark_cls_live(st, cid)
@@ -750,6 +804,12 @@ pr_mark_cls_all_slots :: proc(st: ^Prune_State, cid: int) {
 	if cid < 0 || cid >= len(classes) {
 		return
 	}
+	if st.log != nil {
+		if !st.cls_all_slots[cid] {
+			append(&st.log.cls_all_slots, cid)
+		}
+		return
+	}
 	pr_mark_cls_escapes(st, cid)
 	if !st.cls_all_slots[cid] {
 		st.cls_all_slots[cid] = true
@@ -766,8 +826,14 @@ pr_mark_cls_attr :: proc(st: ^Prune_State, cid: int, attr: u32) {
 	if cid < 0 || cid >= len(classes) || attr == 0 {
 		return
 	}
-	pr_mark_cls_live(st, cid)
 	key := ck_ckey(cid, attr)
+	if st.log != nil {
+		if !st.cls_dyn_attrs[key] {
+			append(&st.log.cls_attrs, Prune_Cls_Attr{cid = cid, attr = attr})
+		}
+		return
+	}
+	pr_mark_cls_live(st, cid)
 	if !st.cls_dyn_attrs[key] {
 		st.cls_dyn_attrs[key] = true
 		st.changed = true
@@ -784,6 +850,10 @@ pr_mark_global_attr :: proc(st: ^Prune_State, attr: u32) {
 		return
 	}
 	if !st.global_dyn_attrs[attr] {
+		if st.log != nil {
+			append(&st.log.global_attrs, attr)
+			return
+		}
 		st.global_dyn_attrs[attr] = true
 		st.changed = true
 	}
@@ -791,6 +861,10 @@ pr_mark_global_attr :: proc(st: ^Prune_State, attr: u32) {
 
 pr_mark_all_reflection :: proc(st: ^Prune_State) {
 	if !st.all_reflection {
+		if st.log != nil {
+			st.log.all_reflection = true
+			return
+		}
 		st.all_reflection = true
 		st.changed = true
 	}
@@ -798,6 +872,10 @@ pr_mark_all_reflection :: proc(st: ^Prune_State) {
 
 pr_mark_custom_metaclass :: proc(st: ^Prune_State) {
 	if !st.has_custom_metaclass {
+		if st.log != nil {
+			st.log.has_custom_metaclass = true
+			return
+		}
 		st.has_custom_metaclass = true
 		st.changed = true
 	}
@@ -808,7 +886,36 @@ pr_mark_rt_used :: proc(st: ^Prune_State, rc_idx: int) {
 		return
 	}
 	if !st.rt_classes[rc_idx].used {
+		if st.log != nil {
+			append(&st.log.rt_used, rc_idx)
+			return
+		}
 		st.rt_classes[rc_idx].used = true
+		st.changed = true
+	}
+}
+
+pr_mark_rt_opaque :: proc(st: ^Prune_State, rc_idx: int) {
+	if rc_idx < 0 || rc_idx >= len(st.rt_classes) {
+		return
+	}
+	if !st.rt_classes[rc_idx].opaque {
+		if st.log != nil {
+			append(&st.log.rt_opaque, rc_idx)
+			return
+		}
+		st.rt_classes[rc_idx].opaque = true
+		st.changed = true
+	}
+}
+
+pr_mark_user_init_subclass :: proc(st: ^Prune_State) {
+	if !st.has_user_init_subclass {
+		if st.log != nil {
+			st.log.has_user_init_subclass = true
+			return
+		}
+		st.has_user_init_subclass = true
 		st.changed = true
 	}
 }
@@ -1052,7 +1159,7 @@ pr_check_metaclass_call :: proc(st: ^Prune_State, nd: Node) {
 				callee := nodes[nd.a]
 				if !(callee.kind == .Name && pr_is_lib_known_meta_name(nd.pos, callee.a)) {
 					pr_mark_custom_metaclass(st)
-					st.rt_classes[rc_idx].opaque = true
+					pr_mark_rt_opaque(st, rc_idx)
 					pr_mark_rt_used(st, rc_idx)
 				}
 			}
@@ -1452,10 +1559,7 @@ pr_scan_cbody :: proc(st: ^Prune_State, rc_idx: int) {
 		// Non-prunable (e.g. decorated) __init_subclass__ outside Lib random.py
 		if !is_dict_unpack_key(items[pair]) && nodes[items[pair]].kind == .Str_Lit && nodes[items[pair]].a == st.init_subclass_id {
 			if !pr_is_lib_random_init_subclass(fn.pos) {
-				if !st.has_user_init_subclass {
-					st.has_user_init_subclass = true
-					st.changed = true
-				}
+				pr_mark_user_init_subclass(st)
 			}
 		}
 		pr_scan_expr(st, items[pair], false)
@@ -1512,7 +1616,104 @@ pr_apply_rt_pruning :: proc(st: ^Prune_State) {
 	}
 }
 
+Prune_Work_Item :: struct {
+	is_meth: bool,
+	idx:     int,
+}
+
+Prune_Round_Ctx :: struct {
+	base_st: ^Prune_State,
+	work:    []Prune_Work_Item,
+	logs:    []Prune_Log,
+}
+
+pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
+	if item.is_meth {
+		cm := cmethods[item.idx]
+		fn := nodes[cm.node]
+		saved_ret := st.cur_ret_type
+		st.cur_ret_type = Type_Id(types[symbols[cm.sym].type].a)
+		pr_scan_params_defaults(st, fn.b)
+		pr_scan_stmts(st, fn.c)
+		st.cur_ret_type = saved_ret
+		return
+	}
+	if rc_idx, is_cb := st.cbody_of_inst[item.idx]; is_cb {
+		pr_scan_cbody(st, rc_idx)
+	} else {
+		inst := ck_insts[item.idx]
+		fn := nodes[inst.node]
+		saved_ret := st.cur_ret_type
+		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
+		pr_scan_params_defaults(st, fn.b)
+		pr_scan_stmts(st, fn.c)
+		st.cur_ret_type = saved_ret
+	}
+}
+
+pr_round_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
+	ctx := (^Prune_Round_Ctx)(user_data)
+	lst := ctx.base_st^
+	lst.log = &ctx.logs[worker_id]
+	for i in start ..< end {
+		pr_scan_one_item(&lst, ctx.work[i])
+	}
+}
+
+pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
+	for &lg in logs {
+		if lg.all_reflection {
+			pr_mark_all_reflection(st)
+		}
+		if lg.has_custom_metaclass {
+			pr_mark_custom_metaclass(st)
+		}
+		if lg.has_user_init_subclass {
+			pr_mark_user_init_subclass(st)
+		}
+		if lg.io_wrappers {
+			pr_mark_io_stream_attrs(st)
+		}
+		for ii in lg.insts {
+			pr_mark_inst(st, ii)
+		}
+		for mi in lg.meth_live {
+			pr_mark_meth_live(st, mi)
+		}
+		for mi in lg.meth_slot {
+			pr_mark_meth_slot(st, mi)
+		}
+		for cid in lg.cls_live {
+			pr_mark_cls_live(st, cid)
+		}
+		for cid in lg.cls_escapes {
+			pr_mark_cls_escapes(st, cid)
+		}
+		for cid in lg.cls_all_slots {
+			pr_mark_cls_all_slots(st, cid)
+		}
+		for ca in lg.cls_attrs {
+			pr_mark_cls_attr(st, ca.cid, ca.attr)
+		}
+		for a in lg.global_attrs {
+			pr_mark_global_attr(st, a)
+		}
+		for rc_idx in lg.rt_used {
+			pr_mark_rt_used(st, rc_idx)
+		}
+		for rc_idx in lg.rt_opaque {
+			pr_mark_rt_opaque(st, rc_idx)
+		}
+	}
+}
+
 prune_program :: proc() {
+	// Pre-populate ld_in_lib_cache so parallel prune workers only perform read-only lookups.
+	if source_is_combined {
+		for u in source_units {
+			_ = ld_in_lib(u.path)
+		}
+	}
 	n_insts := len(ck_insts)
 	n_meths := len(cmethods)
 	n_classes := len(classes)
@@ -1588,6 +1789,8 @@ prune_program :: proc() {
 
 	// Fixed-point propagation across functions, static class methods, and runtime class methods.
 	prune_scanned := 0
+	work := make([dynamic]Prune_Work_Item, 0, 256, context.temp_allocator)
+	n_workers := par_worker_count()
 	for {
 		st.changed = false
 
@@ -1650,48 +1853,46 @@ prune_program :: proc() {
 			}
 		}
 
-		// Scan newly live static class methods.
+		// Collect newly live static class methods and function instances for this round.
+		clear(&work)
 		for mi in 1 ..< n_meths {
 			if !st.meth_live[mi] || st.meth_scanned[mi] {
 				continue
 			}
 			st.meth_scanned[mi] = true
-			prune_scanned += 1
-			if (prune_scanned & 63) == 0 && progress_stage_due() {
-				progress_stage_update("pruning (%d scanned)", prune_scanned)
-			}
-			cm := cmethods[mi]
-			fn := nodes[cm.node]
-			saved_ret := st.cur_ret_type
-			st.cur_ret_type = Type_Id(types[symbols[cm.sym].type].a)
-			pr_scan_params_defaults(&st, fn.b)
-			pr_scan_stmts(&st, fn.c)
-			st.cur_ret_type = saved_ret
+			append(&work, Prune_Work_Item{is_meth = true, idx = mi})
 			st.changed = true
 		}
 
-		// Scan newly live function instances (including runtime class bodies).
 		for ii in 0 ..< n_insts {
 			if !st.inst_live[ii] || st.inst_scanned[ii] {
 				continue
 			}
 			st.inst_scanned[ii] = true
-			prune_scanned += 1
-			if (prune_scanned & 63) == 0 && progress_stage_due() {
+			append(&work, Prune_Work_Item{is_meth = false, idx = ii})
+			st.changed = true
+		}
+
+		if len(work) > 0 {
+			prune_scanned += len(work)
+			if progress_stage_due() {
 				progress_stage_update("pruning (%d scanned)", prune_scanned)
 			}
-			if rc_idx, is_cb := st.cbody_of_inst[ii]; is_cb {
-				pr_scan_cbody(&st, rc_idx)
+			if len(work) < 64 || n_workers <= 1 {
+				for item in work {
+					pr_scan_one_item(&st, item)
+				}
 			} else {
-				inst := ck_insts[ii]
-				fn := nodes[inst.node]
-				saved_ret := st.cur_ret_type
-				st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
-				pr_scan_params_defaults(&st, fn.b)
-				pr_scan_stmts(&st, fn.c)
-				st.cur_ret_type = saved_ret
+				logs := make([]Prune_Log, n_workers, context.temp_allocator)
+				rctx := Prune_Round_Ctx {
+					base_st = &st,
+					work    = work[:],
+					logs    = logs,
+				}
+				par_for(len(work), 64, 16, .Stage, &rctx, pr_round_worker)
+				pr_merge_logs(&st, logs)
+				par_reset_stage()
 			}
-			st.changed = true
 		}
 
 		if !st.changed {

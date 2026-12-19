@@ -1347,53 +1347,132 @@ ir_analyze_func :: proc(fn: u32, record: bool) -> Int_Range {
 	return IR_TOP
 }
 
+Ir_Pass1_Ctx :: struct {
+	insts:   []int,
+	results: []Int_Range,
+}
+
+ir_pass1_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
+	_ = worker_id
+	ctx := (^Ir_Pass1_Ctx)(user_data)
+	for i in start ..< end {
+		inst := ck_insts[ctx.insts[i]]
+		ctx.results[i] = ir_analyze_func(inst.node, false)
+	}
+}
+
+Ir_Pass2_Ctx :: struct {
+	fn_nodes: []u32,
+}
+
+ir_pass2_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
+	_ = worker_id
+	ctx := (^Ir_Pass2_Ctx)(user_data)
+	for i in start ..< end {
+		_ = ir_analyze_func(ctx.fn_nodes[i], true)
+	}
+}
+
 ir_analyze :: proc(stmts: []u32) {
 	ir_node_range = make([]Int_Range, len(nodes), vmem.arena_allocator(&c_arena))
 	ir_func_ret = make(map[u32]Int_Range, 32, vmem.arena_allocator(&c_arena))
 
-	// Pass 1 (2 rounds): infer return ranges of direct functions returning int
-	for _ in 0 ..< 2 {
-		for inst in ck_insts {
-			if !inst.used {
-				continue
+	// Collect int-returning direct functions for Pass 1.
+	int_insts := make([dynamic]int, 0, 64, context.temp_allocator)
+	for inst, ii in ck_insts {
+		if !inst.used {
+			continue
+		}
+		fn := inst.node
+		if .Generator in nodes[fn].flags {
+			continue
+		}
+		ft := types[nodes[fn].type]
+		if types[ft.a].kind != .Int {
+			continue
+		}
+		append(&int_insts, ii)
+	}
+
+	// Pass 1 (2 rounds): infer return ranges of direct functions returning int.
+	if len(int_insts) < 64 || par_worker_count() <= 1 {
+		for _ in 0 ..< 2 {
+			for ii in int_insts {
+				inst := ck_insts[ii]
+				r := ir_analyze_func(inst.node, false)
+				if r.has_lo || r.has_hi {
+					ir_func_ret[inst.sym] = r
+				} else {
+					delete_key(&ir_func_ret, inst.sym)
+				}
+				free_all(context.temp_allocator)
 			}
-			fn := inst.node
-			if .Generator in nodes[fn].flags {
-				continue
+		}
+	} else {
+		// Round-parallel Pass 1: each round reads frozen `ir_func_ret` and merges deterministically at barrier.
+		p1_results := make([]Int_Range, len(int_insts), context.temp_allocator)
+		for _ in 0 ..< 3 {
+			p1_ctx := Ir_Pass1_Ctx{insts = int_insts[:], results = p1_results}
+			par_for(len(int_insts), 64, 16, .Stage, &p1_ctx, ir_pass1_worker)
+			par_reset_stage()
+			changed := false
+			for ii, idx in int_insts {
+				inst := ck_insts[ii]
+				r := p1_results[idx]
+				prev, had := ir_func_ret[inst.sym]
+				if r.has_lo || r.has_hi {
+					if !had || prev != r {
+						ir_func_ret[inst.sym] = r
+						changed = true
+					}
+				} else if had {
+					delete_key(&ir_func_ret, inst.sym)
+					changed = true
+				}
 			}
-			ft := types[nodes[fn].type]
-			if types[ft.a].kind != .Int {
-				continue
+			if !changed {
+				break
 			}
-			r := ir_analyze_func(fn, false)
-			if r.has_lo || r.has_hi {
-				ir_func_ret[inst.sym] = r
-			} else {
-				delete_key(&ir_func_ret, inst.sym)
-			}
-			free_all(context.temp_allocator)
 		}
 	}
 
-	// Pass 2: record exact proven ranges for every function, method, and module-level statement
+	// Pass 2: record exact proven ranges for every function, method, and module-level statement.
+	// Every live function instance and class method owns a disjoint AST subtree, so `ir_node_range`
+	// writes are disjoint and race-free.
+	fn_nodes := make([dynamic]u32, 0, len(ck_insts) + len(cmethods), context.temp_allocator)
+	seen_fn := make(map[u32]struct{}, len(ck_insts) + len(cmethods), context.temp_allocator)
+	dup_nodes := make([dynamic]u32, 0, 4, context.temp_allocator)
 	for inst in ck_insts {
 		if inst.used {
-			if progress_stage_due() {
-				progress_stage_update("analyzing int ranges")
+			if inst.node not_in seen_fn {
+				seen_fn[inst.node] = {}
+				append(&fn_nodes, inst.node)
+			} else {
+				append(&dup_nodes, inst.node)
 			}
-			_ = ir_analyze_func(inst.node, true)
-			free_all(context.temp_allocator)
 		}
 	}
 	for ci in classes {
 		for m in ci.methods {
-			if progress_stage_due() {
-				progress_stage_update("analyzing int ranges")
+			mn := cmethods[m].node
+			if mn not_in seen_fn {
+				seen_fn[mn] = {}
+				append(&fn_nodes, mn)
+			} else {
+				append(&dup_nodes, mn)
 			}
-			_ = ir_analyze_func(cmethods[m].node, true)
-			free_all(context.temp_allocator)
 		}
 	}
+	if progress_mode != .Off && len(fn_nodes) >= 64 {
+		progress_stage_update("analyzing int ranges")
+	}
+	p2_ctx := Ir_Pass2_Ctx{fn_nodes = fn_nodes[:]}
+	par_for(len(fn_nodes), 64, 32, .Stage, &p2_ctx, ir_pass2_worker)
+	par_reset_stage()
+	for fn in dup_nodes {
+		_ = ir_analyze_func(fn, true)
+	}
+
 	st := IR_State{
 		in_func = false,
 		record  = true,
