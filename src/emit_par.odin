@@ -154,49 +154,13 @@ em_restore_state :: proc(s: ^Em_Saved_State) {
 em_emit_one_func_thunk :: proc(ti: int) {
 	tm := ck_tmpls[ti]
 	inst := ck_insts[tm.dyn_inst]
-	ft := types[symbols[inst.sym].type]
-	ptypes := list_get(ft.b)
-	em_tmp = 0
-	em_ln("static rt_val ", inst.cname, "__thunk(rt_val *args, int64_t nargs) {")
-	em_ind = 1
-	em_ln("(void)args;")
-	em_ln("(void)nargs;")
-	atoms := em_thunk_atoms(inst.node, ptypes, intern_get(tm.name))
-	call := fmt.tprintf("%s(%s)", inst.cname, strings.join(atoms, ", ", context.temp_allocator))
-	if types[ft.a].kind == .None {
-		em_ln(call, ";")
-		em_ln("return rt_val_none();")
-	} else {
-		r := em_temp(ft.a, call)
-		em_ln("return ", em_box(r, ft.a), ";")
-	}
-	em_ind = 0
-	em_ln("}")
-	em_ln()
+	em_emit_thunk(inst.cname, inst.node, types[symbols[inst.sym].type], intern_get(tm.name))
 }
 
 em_emit_one_meth_thunk :: proc(m: u32) {
 	cm := cmethods[m]
-	cn := emc_cnames[m]
-	ft := types[symbols[cm.sym].type]
-	ptypes := list_get(ft.b)
-	em_tmp = 0
-	em_ln("static rt_val ", cn, "__thunk(rt_val *args, int64_t nargs) {")
-	em_ind = 1
-	em_ln("(void)args;")
-	em_ln("(void)nargs;")
-	atoms := em_thunk_atoms(cm.node, ptypes, fmt.tprintf("%s.%s", intern_get(classes[cm.cls].display_name), intern_get(cm.name)))
-	call := fmt.tprintf("%s(%s)", cn, strings.join(atoms, ", ", context.temp_allocator))
-	if types[ft.a].kind == .None {
-		em_ln(call, ";")
-		em_ln("return rt_val_none();")
-	} else {
-		r := em_temp(ft.a, call)
-		em_ln("return ", em_box(r, ft.a), ";")
-	}
-	em_ind = 0
-	em_ln("}")
-	em_ln()
+	label := fmt.tprintf("%s.%s", intern_get(classes[cm.cls].display_name), intern_get(cm.name))
+	em_emit_thunk(emc_cnames[m], cm.node, types[symbols[cm.sym].type], label)
 }
 
 Em_Par_Emit_Ctx :: struct {

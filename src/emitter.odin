@@ -522,21 +522,25 @@ emf_prepare :: proc() {
 	}
 }
 
+// Write one byte into a C string literal, escaping everything except safe printable ASCII as 3-digit octal.
+em_write_c_byte :: proc(sb: ^strings.Builder, c: byte) {
+	if c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '?' {
+		strings.write_byte(sb, c)
+	} else {
+		strings.write_byte(sb, '\\')
+		strings.write_byte(sb, '0' + (c >> 6))
+		strings.write_byte(sb, '0' + ((c >> 3) & 7))
+		strings.write_byte(sb, '0' + (c & 7))
+	}
+}
+
 // A C string literal with every byte but printable ASCII (and `"`, `\`, `?`) as a 3-digit octal escape.
 emf_c_lit :: proc(text: string) -> string {
 	sb: strings.Builder
 	strings.builder_init(&sb, context.temp_allocator)
 	strings.write_byte(&sb, '"')
 	for k in 0 ..< len(text) {
-		c := text[k]
-		if c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '?' {
-			strings.write_byte(&sb, c)
-		} else {
-			strings.write_byte(&sb, '\\')
-			strings.write_byte(&sb, '0' + (c >> 6))
-			strings.write_byte(&sb, '0' + ((c >> 3) & 7))
-			strings.write_byte(&sb, '0' + (c & 7))
-		}
+		em_write_c_byte(&sb, text[k])
 	}
 	strings.write_byte(&sb, '"')
 	return strings.to_string(sb)
@@ -656,33 +660,36 @@ emf_decls :: proc() {
 	free_all(context.temp_allocator)
 }
 
+// Emit one `static rt_val <cname>__thunk(rt_val *args, int64_t nargs)` wrapper for a function or method.
+em_emit_thunk :: proc(cname: string, fn_node: u32, ft: Type, label: string) {
+	ptypes := list_get(ft.b)
+	em_tmp = 0
+	em_ln("static rt_val ", cname, "__thunk(rt_val *args, int64_t nargs) {")
+	em_ind = 1
+	em_ln("(void)args;")
+	em_ln("(void)nargs;")
+	atoms := em_thunk_atoms(fn_node, ptypes, label)
+	call := fmt.tprintf("%s(%s)", cname, strings.join(atoms, ", ", context.temp_allocator))
+	if types[ft.a].kind == .None {
+		em_ln(call, ";")
+		em_ln("return rt_val_none();")
+	} else {
+		r := em_temp(ft.a, call)
+		em_ln("return ", em_box(r, ft.a), ";")
+	}
+	em_ind = 0
+	em_ln("}")
+	em_ln()
+}
+
 // `rt_val <cname>__thunk(rt_val *args, int64_t nargs)`: the dynamic calling convention. The runtime has checked the
 // argument count and filled in the defaults, so args holds exactly one boxed value per parameter.
 emf_thunks :: proc() {
-	for tm in ck_tmpls {
+	for tm, ti in ck_tmpls {
 		if !emf_needs_record(tm) {
 			continue
 		}
-		inst := ck_insts[tm.dyn_inst]
-		ft := types[symbols[inst.sym].type]
-		ptypes := list_get(ft.b)
-		em_tmp = 0
-		em_ln("static rt_val ", inst.cname, "__thunk(rt_val *args, int64_t nargs) {")
-		em_ind = 1
-		em_ln("(void)args;")
-		em_ln("(void)nargs;")
-		atoms := em_thunk_atoms(inst.node, ptypes, intern_get(tm.name))
-		call := fmt.tprintf("%s(%s)", inst.cname, strings.join(atoms, ", ", context.temp_allocator))
-		if types[ft.a].kind == .None {
-			em_ln(call, ";")
-			em_ln("return rt_val_none();")
-		} else {
-			r := em_temp(ft.a, call)
-			em_ln("return ", em_box(r, ft.a), ";")
-		}
-		em_ind = 0
-		em_ln("}")
-		em_ln()
+		em_emit_one_func_thunk(ti)
 		free_all(context.temp_allocator)
 	}
 }
@@ -1337,14 +1344,7 @@ em_str_lit_text :: proc(text: string) -> string {
 			nbytes = 0
 		}
 		nbytes += 1
-		if c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '?' {
-			strings.write_byte(&sb, c)
-		} else {
-			strings.write_byte(&sb, '\\')
-			strings.write_byte(&sb, '0' + (c >> 6))
-			strings.write_byte(&sb, '0' + ((c >> 3) & 7))
-			strings.write_byte(&sb, '0' + (c & 7))
-		}
+		em_write_c_byte(&sb, c)
 	}
 	strings.write_string(&sb, "\")")
 	append(&chunks, strings.to_string(sb))
@@ -4043,6 +4043,23 @@ em_write_value :: proc(a: string, t: Type_Id) {
 	}
 }
 
+em_print_sep_end :: proc(kw: u32, val_node: u32, v: string, sep: ^string, end: ^string) {
+	if types[nodes[val_node].type].kind == .None {
+		return // sep=None / end=None mean the default
+	}
+	is_sep := kw == u32(Name_Id.Sep)
+	out := sep if is_sep else end
+	if types[nodes[val_node].type].kind == .Value {
+		def_s := "RT_STR(\" \")" if is_sep else "RT_STR(\"\\n\")"
+		knm := "sep" if is_sep else "end"
+		t := em_temp(TY_STR, def_s)
+		em_ln("if (rt_val_is_str(", v, ")) ", t, " = *rt_val_str_ptr(", v, "); else if (!rt_val_is_none(", v, ")) rt_fail(\"TypeError\", \"", knm, " must be None or a string\");")
+		out^ = t
+		return
+	}
+	out^ = v
+}
+
 // All operands (positional, then keywords) are evaluated before the first write.
 em_print :: proc(n: Node) -> string {
 	args := list_get(n.b)
@@ -4091,27 +4108,7 @@ em_print :: proc(n: Node) -> string {
 					pflush = em_truth(v, nodes[kws[k + 1]].type)
 					continue
 				}
-				if types[nodes[kws[k + 1]].type].kind == .None {
-					continue
-				}
-				if types[nodes[kws[k + 1]].type].kind == .Value {
-					is_sep := kws[k] == u32(Name_Id.Sep)
-					def_s := "RT_STR(\" \")" if is_sep else "RT_STR(\"\\n\")"
-					knm := "sep" if is_sep else "end"
-					t := em_temp(TY_STR, def_s)
-					em_ln("if (rt_val_is_str(", v, ")) ", t, " = *rt_val_str_ptr(", v, "); else if (!rt_val_is_none(", v, ")) rt_fail(\"TypeError\", \"", knm, " must be None or a string\");")
-					if is_sep {
-						psep = t
-					} else {
-						pend = t
-					}
-					continue
-				}
-				if kws[k] == u32(Name_Id.Sep) {
-					psep = v
-				} else {
-					pend = v
-				}
+				em_print_sep_end(kws[k], kws[k + 1], v, &psep, &pend)
 			}
 			em_ln("rt_print_file(", plist, ", ", psep, ", ", pend, ", ", pfile, ", ", pflush, ");")
 			return "RT_NONE"
@@ -4124,27 +4121,7 @@ em_print :: proc(n: Node) -> string {
 	end := "RT_STR(\"\\n\")"
 	for k := 0; k + 1 < len(kws); k += 2 {
 		v := em_lower(kws[k + 1])
-		if types[nodes[kws[k + 1]].type].kind == .None {
-			continue // sep=None / end=None mean the default
-		}
-		if types[nodes[kws[k + 1]].type].kind == .Value {
-			is_sep := kws[k] == u32(Name_Id.Sep)
-			def_s := "RT_STR(\" \")" if is_sep else "RT_STR(\"\\n\")"
-			knm := "sep" if is_sep else "end"
-			t := em_temp(TY_STR, def_s)
-			em_ln("if (rt_val_is_str(", v, ")) ", t, " = *rt_val_str_ptr(", v, "); else if (!rt_val_is_none(", v, ")) rt_fail(\"TypeError\", \"", knm, " must be None or a string\");")
-			if is_sep {
-				sep = t
-			} else {
-				end = t
-			}
-			continue
-		}
-		if kws[k] == u32(Name_Id.Sep) {
-			sep = v
-		} else {
-			end = v
-		}
+		em_print_sep_end(kws[k], kws[k + 1], v, &sep, &end)
 	}
 	for a, k in atoms {
 		if k > 0 {
@@ -4864,13 +4841,6 @@ em_while :: proc(n: Node) {
 	em_ln("}")
 }
 
-// A name that the loop body may assign must be copied before the loop.
-em_snapshot :: proc(v: string) -> string {
-	if strings.has_prefix(v, "py_") {
-		return em_temp_c("rt_int", v)
-	}
-	return v
-}
 
 em_for_list_int_sum :: proc(n: Node) -> bool {
 	if types[nodes[n.b].type].kind != .List {
@@ -5228,30 +5198,10 @@ emc_bodies :: proc() {
 emc_thunks :: proc() {
 	for ci in classes {
 		for m in ci.methods {
-			cm := cmethods[m]
-			if !cm.needs_slot {
+			if !cmethods[m].needs_slot {
 				continue
 			}
-			cn := emc_cnames[m]
-			ft := types[symbols[cm.sym].type]
-			ptypes := list_get(ft.b)
-			em_tmp = 0
-			em_ln("static rt_val ", cn, "__thunk(rt_val *args, int64_t nargs) {")
-			em_ind = 1
-			em_ln("(void)args;")
-			em_ln("(void)nargs;")
-			atoms := em_thunk_atoms(cm.node, ptypes, fmt.tprintf("%s.%s", intern_get(classes[cm.cls].display_name), intern_get(cm.name)))
-			call := fmt.tprintf("%s(%s)", cn, strings.join(atoms, ", ", context.temp_allocator))
-			if types[ft.a].kind == .None {
-				em_ln(call, ";")
-				em_ln("return rt_val_none();")
-			} else {
-				r := em_temp(ft.a, call)
-				em_ln("return ", em_box(r, ft.a), ";")
-			}
-			em_ind = 0
-			em_ln("}")
-			em_ln()
+			em_emit_one_meth_thunk(m)
 			free_all(context.temp_allocator)
 		}
 	}
