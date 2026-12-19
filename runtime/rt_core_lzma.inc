@@ -1265,6 +1265,7 @@ static void nm_build__lzma(rt_obj *m)
     nm_set(m, "is_check_supported", sys_func_val(&lzmaf_is_check_supported));
     nm_set(m, "_encode_filter_properties", sys_func_val(&lzmaf_encode_filter_properties));
     nm_set(m, "_decode_filter_properties", sys_func_val(&lzmaf_decode_filter_properties));
+    nm_set(m, "__doc__", rt_val_none());
 }
 
 void rt_reg_mod__lzma(void) { rt_native_register("_lzma", nm_build__lzma); }

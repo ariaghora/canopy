@@ -1778,6 +1778,20 @@ static void nm_build_zlib(rt_obj *m)
 
     nm_set(m, "ZLIB_VERSION", sys_cstr(ZLIB_VERSION));
     nm_set(m, "ZLIB_RUNTIME_VERSION", sys_cstr(zlibVersion()));
+    nm_set(m, "__doc__", sys_cstr(
+        "The functions in this module allow compression and decompression using the\n"
+        "zlib library, which is based on GNU zip.\n\n"
+        "adler32(string[, start]) -- Compute an Adler-32 checksum.\n"
+        "adler32_combine(adler1, adler2, len2, /) -- Combine two Adler-32 checksums.\n"
+        "compress(data[, level]) -- Compress data, with compression level 0-9 or -1.\n"
+        "compressobj([level[, ...]]) -- Return a compressor object.\n"
+        "crc32(string[, start]) -- Compute a CRC-32 checksum.\n"
+        "crc32_combine(crc1, crc2, len2, /) -- Combine two CRC-32 checksums.\n"
+        "decompress(string,[wbits],[bufsize]) -- Decompresses a compressed string.\n"
+        "decompressobj([wbits[, zdict]]) -- Return a decompressor object.\n\n"
+        "'wbits' is window buffer size and container format.\n"
+        "Compressor objects support compress() and flush() methods; decompressor\n"
+        "objects support decompress() and flush()."));
 }
 
 void rt_reg_mod_zlib(void)
