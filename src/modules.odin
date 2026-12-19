@@ -268,23 +268,32 @@ ck_imports_init :: proc() {
 ck_imports_reset :: proc() {
 	clear(&ck_mod_aliases)
 	clear(&ck_from_pos)
+	ck_name_flags_ready = false
 }
 
 ck_module_alias_of :: proc(n: u32) -> (Ck_Mod_Alias, bool) {
 	if nodes[n].kind != .Name {
 		return {}, false
 	}
+	name := nodes[n].a
+	if ck_name_flags_ready {
+		if int(name) >= len(ck_name_flags) || (ck_name_flags[name] & CK_NF_MOD_ALIAS) == 0 {
+			return {}, false
+		}
+	} else if len(ck_mod_aliases) == 0 {
+		return {}, false
+	}
 	for i := len(ck_comp_vars) - 1; i >= 0; i -= 1 {
-		if ck_comp_vars[i][0] == nodes[n].a {
+		if ck_comp_vars[i][0] == name {
 			return {}, false
 		}
 	}
 	if ck_cur_func != 0 {
-		if _, is_local := ck_locals[nodes[n].a]; is_local {
+		if _, is_local := ck_locals[name]; is_local {
 			return {}, false
 		}
 	}
-	if alias, found := ck_mod_aliases[nodes[n].a]; found {
+	if alias, found := ck_mod_aliases[name]; found {
 		return alias, true
 	}
 	return {}, false

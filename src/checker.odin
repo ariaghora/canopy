@@ -1171,7 +1171,7 @@ check :: proc() {
 			ck_check_func(i)
 			free_all(context.temp_allocator)
 		}
-		if !ck_changed || ck_strict || (!ck_eval_globals && len(ck_eval_func_indices) > 0) {
+		if !ck_changed || ck_strict {
 			ck_check_calls()
 		}
 		ck_class_finish()
@@ -1294,6 +1294,13 @@ ck_bound:       map[u32]bool // symbols bound by a statement seen earlier (in te
 ck_typing:      map[u32]u32 // typing name (Union, Optional) -> byte position of the import that brings it in
 ck_comp_vars:   [dynamic][2]u32 // (name, symbol) of the comprehension variables in scope, innermost last
 ck_new_builtins: map[u32]Builtin // list tuple dict repr type isinstance sum ord chr
+CK_NF_RESERVED  :: u8(1 << 0)
+CK_NF_MOD_ALIAS :: u8(1 << 1)
+CK_NF_FROM_IMP  :: u8(1 << 2)
+CK_NF_SYS       :: u8(1 << 3)
+ck_reserved_flags:   [dynamic]u8 // dense per-intern-id flag (non-zero => ck_is_reserved)
+ck_name_flags:       [dynamic]u8 // dense per-intern-id bitmask of CK_NF_* for fast reserved/import checks
+ck_name_flags_ready: bool
 ck_nm:          Ck_Names
 
 Ck_Names :: struct {
@@ -1445,6 +1452,7 @@ ck_init :: proc() {
 	ck_class_prepare()
 	ck_prescan_attrs(nodes[module_root].a)
 	native_bindings_build()
+	ck_build_reserved_flags()
 	ck_types_mark = len(types)
 }
 
@@ -1495,12 +1503,68 @@ ck_key :: proc(func: u32, name: u32) -> u64 {
 	return u64(func) << 32 | u64(name)
 }
 
+ck_build_reserved_flags :: proc() {
+	max_id := u32(Name_Id.Range)
+	if u32(Name_Id.Dunder_Name) > max_id {
+		max_id = u32(Name_Id.Dunder_Name)
+	}
+	for id in ck_new_builtins {
+		if id > max_id {
+			max_id = id
+		}
+	}
+	resize(&ck_reserved_flags, int(max_id) + 1)
+	for i := u32(Name_Id.Print); i <= u32(Name_Id.Range); i += 1 {
+		ck_reserved_flags[i] = CK_NF_RESERVED
+	}
+	ck_reserved_flags[u32(Name_Id.Dunder_Name)] = CK_NF_RESERVED
+	for id in ck_new_builtins {
+		ck_reserved_flags[id] = CK_NF_RESERVED
+	}
+}
+
+ck_build_name_flags :: proc() {
+	max_id := len(ck_reserved_flags) - 1
+	if ck_sys_imported && int(ck_nm.sys) > max_id {
+		max_id = int(ck_nm.sys)
+	}
+	for id in ck_mod_aliases {
+		if int(id) > max_id {
+			max_id = int(id)
+		}
+	}
+	for id in ck_from_pos {
+		if int(id) > max_id {
+			max_id = int(id)
+		}
+	}
+	clear(&ck_name_flags)
+	resize(&ck_name_flags, max_id + 1)
+	copy(ck_name_flags[:len(ck_reserved_flags)], ck_reserved_flags[:])
+	if ck_sys_imported {
+		ck_name_flags[ck_nm.sys] |= CK_NF_SYS
+	}
+	for id in ck_mod_aliases {
+		ck_name_flags[id] |= CK_NF_MOD_ALIAS
+	}
+	for id in ck_from_pos {
+		ck_name_flags[id] |= CK_NF_FROM_IMP
+	}
+	ck_name_flags_ready = true
+}
+
 // Names a program may never bind: builtins we support, the banned dynamic-code names, `__name__`.
 ck_is_reserved :: proc(name: u32) -> bool {
+	if len(ck_reserved_flags) > 0 {
+		return int(name) < len(ck_reserved_flags) && ck_reserved_flags[name] != 0
+	}
 	return (name >= u32(Name_Id.Print) && name <= u32(Name_Id.Range)) || name == u32(Name_Id.Dunder_Name) || name in ck_new_builtins
 }
 
 ck_check_reserved :: proc(name: u32, pos: u32, what: string) {
+	if ck_name_flags_ready && (int(name) >= len(ck_name_flags) || ck_name_flags[name] == 0) {
+		return
+	}
 	if ck_sys_imported && name == ck_nm.sys {
 		if ld_pos_is_lib_or_tp(pos) && (what == "declare parameter" || (ck_cur_func != 0 && (what == "assign to" || what == "use as a comprehension variable"))) {
 			return
@@ -2689,6 +2753,7 @@ ck_collect_imports :: proc() {
 			}
 		}
 	}
+	ck_build_name_flags()
 }
 // SYS.ARGV. `import sys` (the plain form, at module level, once or more) makes the name `sys` the imported module. The only thing the
 // module offers is `sys.argv`, and it is NOT a first-class value: element 0 of argv is the script path in CPython (`python3 f.py`) but
@@ -3206,6 +3271,9 @@ ck_escaped_by :: proc(ei: int, site_top_order: int, ran: []bool, visited: []bool
 				cond = ec
 			}
 			found = true
+			if len(cond) == 0 {
+				return true, nil
+			}
 		}
 	}
 	return found, cond
