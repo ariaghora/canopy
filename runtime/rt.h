@@ -770,26 +770,13 @@ rt_val rt_bytearray_from(const void *p, int64_t n);                      /* a ne
 rt_val rt_bytes_lit(const char *p, int64_t n);                           /* the bytes literal at p (not copied; the same literal gives the same object) */
 rt_val rt_bytes_new_call(int tag, rt_val *args, int64_t n);              /* bytes(...) (tag RT_T_BYTES) / bytearray(...) (RT_T_BYTEARRAY) */
 rt_val rt_memoryview_new(rt_val *args, int64_t n);                       /* memoryview(x) */
-rt_bool rt_bytes_eq(rt_val a, rt_val b);                                 /* equal contents (bytes, bytearray, memoryview mix) */
-int rt_bytes_cmp(rt_val a, rt_val b);                                    /* -1, 0, 1 */
-int64_t rt_bytes_hash(rt_val v);                                         /* hash(bytes), CPython's value under PYTHONHASHSEED=0 */
 rt_val rt_bytes_add(rt_val a, rt_val b);                                 /* a + b: TypeError: can't concat str to bytes */
 rt_val rt_bytearray_iadd(rt_val a, rt_val b);                            /* a += b for a bytearray: extends in place */
-rt_val rt_bytes_mul(rt_val a, rt_int n);
-rt_val rt_bytes_getitem(rt_val x, rt_val i);
-void rt_bytes_setitem(rt_val x, rt_val i, rt_val v);                     /* bytearray and memoryview only */
-void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool del);   /* x[a:b:c] = v, or del x[a:b:c] when del; bytearray and memoryview only */
-void rt_bytes_delitem(rt_val x, rt_val i);                               /* bytearray only */
-rt_val rt_bytes_slice(rt_val x, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c);
-rt_bool rt_bytes_contains(rt_val c, rt_val item);                        /* an int 0..255 or a bytes-like */
 rt_iter rt_bytes_iter(rt_val x);
 rt_bool rt_bytes_iter_next(rt_iter *it, rt_val *out);
-void rt_bytes_repr_sb(rt_val v);                                         /* appends repr(v) to the string scratch buffer */
-rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs);   /* b.name(args) of a bytes, bytearray or memoryview */
 rt_val rt_str_encode(rt_str s, rt_val *args, int64_t nargs);             /* s.encode(encoding='utf-8', errors='strict'); a None argument is the default */
 rt_val rt_bytes_decode_val(rt_val b, rt_val *args, int64_t nargs);       /* str(b, encoding, errors) */
 rt_val rt_int_to_bytes(rt_val self, rt_val *args, int64_t nargs);        /* int.to_bytes(length=1, byteorder='big', signed=False) (int64 values; F13 widens it) */
-rt_val rt_int_from_bytes(rt_val *args, int64_t nargs);                   /* int.from_bytes(bytes, byteorder='big', signed=False); OverflowError beyond int64 (F13) */
 bool rt_builtin_class_attr(rt_class *c, const rt_name *n, rt_val *out);  /* int.from_bytes, bytes.fromhex, bytes.maketrans, bytearray.fromhex */
 #define RT_NUM_FLOAT 1
 #define RT_NUM_BOOL 2                       /* a bool kept as a bool (value in v.i); arithmetic treats it as int */
@@ -939,27 +926,22 @@ rt_val rt_val_range(rt_int start, rt_int stop, rt_int step);             /* rang
  * The rt_big_* functions take rt_val (RT_T_INT, RT_T_BOOL, RT_T_BIG) and return canonical rt_val (inline RT_T_INT if 48-bit, else RT_T_BIG). */
 struct rt_big { int64_t n; int neg; uint32_t d[]; };                      /* n >= 1 limbs, d[n - 1] != 0, neg: the sign */
 typedef struct { rt_int i; rt_big *big; } rt_pint;
-rt_val rt_big_add(rt_val, rt_val);  rt_val rt_big_sub(rt_val, rt_val);  rt_val rt_big_mul(rt_val, rt_val);
-rt_val rt_big_neg(rt_val);  rt_val rt_big_abs(rt_val);  rt_val rt_big_invert(rt_val);
-rt_val rt_big_floordiv(rt_val, rt_val);  rt_val rt_big_mod(rt_val, rt_val);                  /* ZeroDivisionError; floor semantics */
-void rt_big_divmod(rt_val a, rt_val b, rt_val *q, rt_val *r);
+rt_val rt_big_add(rt_val, rt_val);  rt_val rt_big_mul(rt_val, rt_val);
+rt_val rt_big_neg(rt_val);  rt_val rt_big_invert(rt_val);
+  void rt_big_divmod(rt_val a, rt_val b, rt_val *q, rt_val *r);
 rt_val rt_big_pow(rt_val base, rt_val exp);                              /* exp >= 0 */
-rt_val rt_big_shl(rt_val, rt_val);  rt_val rt_big_shr(rt_val, rt_val);   /* ValueError: negative shift count */
-rt_val rt_big_bitop(int op, rt_val, rt_val);                             /* op is '&', '|' or '^': two's complement semantics */
+rt_val rt_big_shl(rt_val, rt_val);                                       /* ValueError: negative shift count */
 int64_t rt_big_bit_length(rt_val);
 int64_t rt_big_bit_count(rt_val);                                        /* popcount of the magnitude: int.bit_count() */
 int rt_big_cmp(rt_val, rt_val);                                          /* -1, 0, 1 */
-int rt_big_cmp_f(rt_val a, double f);                                    /* exact: -1, 0, 1, or 2 when f is NaN */
 double rt_big_to_double(rt_val);                                         /* OverflowError: int too large to convert to float */
 double rt_big_frexp(rt_val, int64_t *e);                                 /* a == m * 2**e, 0.5 <= |m| < 1 */
-double rt_big_truediv(rt_val, rt_val);                                   /* correctly rounded */
 rt_val rt_big_from_double(double);                                       /* the integer part of a finite double */
 rt_val rt_big_from_u64(uint64_t magnitude, int neg);
 rt_val rt_big_from_wide(rt_wide);
 rt_str rt_big_to_str(rt_val);                                            /* decimal; ValueError beyond 4300 digits, like CPython */
 rt_str rt_big_to_pow2(rt_val, int bits, bool upper);                     /* digits of |a| in base 2**bits (1, 3, 4), no sign, no prefix */
 rt_val rt_big_from_digits(const unsigned char *digs, int64_t n, int base, int neg);   /* digit VALUES, most significant first */
-void rt_big_check_digits(int64_t digits, int base);                      /* int(str): ValueError beyond 4300 digits unless the base is a power of two */
 int64_t rt_big_hash(rt_val);                                             /* CPython's hash of an int */
 _Noreturn void rt_big_index_fail(int ctx);                               /* 0 IndexError, 1 OverflowError (counts), 2 OverflowError (C ssize_t) */
 rt_val rt_big_gcd(rt_val, rt_val);  rt_val rt_big_isqrt(rt_val);  rt_val rt_big_factorial(rt_int n);
@@ -1441,13 +1423,9 @@ rt_val rt_set_display_const(int64_t n, const rt_val *items);             /* {1, 
 void rt_set_add(rt_set *s, rt_val key);                                  /* TypeError: cannot use 'list' as a set element (unhashable type: 'list') */
 void rt_set_update(rt_set *s, rt_val iterable);                          /* {*x} / set.update helper: merges set, iterates dict/iterable */
 rt_bool rt_set_has(rt_set *s, rt_val key);                               /* key in s (a set key is looked up as a frozenset) */
-rt_bool rt_set_eq(const rt_set *a, const rt_set *b);                     /* set == set (set and frozenset compare by elements) */
-rt_bool rt_set_order(rt_set *a, rt_set *b, int op);                      /* < <= > >= between two sets: op is 0 lt, 1 le, 2 gt, 3 ge (subset semantics) */
-rt_val rt_set_binop(int op, rt_val a, rt_val b);                         /* a | b, a & b, a - b, a ^ b (op is the character) of two sets; the result has the type of a */
 rt_val rt_set_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs);   /* s.add(x) ... on a set or frozenset */
 rt_bool rt_set_iter_next(rt_iter *it, rt_val *out);
 rt_iter rt_set_iter(rt_set *s);
-int64_t rt_set_frozen_hash(rt_set *s);                                   /* hash(frozenset), CPython's algorithm */
 rt_val rt_val_dict_ior(rt_val a, rt_val b);  /* dict |= x in place (dict.update) */
 rt_val rt_val_ior(rt_val a, rt_val b);  rt_val rt_val_iand(rt_val a, rt_val b);  /* a |= b, a &= b, a -= b, a ^= b: in place for a set, else the plain operator */
 rt_val rt_val_isub(rt_val a, rt_val b);  rt_val rt_val_ixor(rt_val a, rt_val b);

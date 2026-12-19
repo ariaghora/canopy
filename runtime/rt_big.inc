@@ -299,7 +299,7 @@ static rt_val big_addsub(const bview *x, const bview *y, int yneg)       /* x + 
 }
 
 rt_val rt_big_add(rt_val a, rt_val b) { bview x, y; bv_set(&x, a); bv_set(&y, b); return big_addsub(&x, &y, 0); }
-rt_val rt_big_sub(rt_val a, rt_val b) { bview x, y; bv_set(&x, a); bv_set(&y, b); return big_addsub(&x, &y, 1); }
+static rt_val rt_big_sub(rt_val a, rt_val b) { bview x, y; bv_set(&x, a); bv_set(&y, b); return big_addsub(&x, &y, 1); }
 
 rt_val rt_big_mul(rt_val a, rt_val b)
 {
@@ -320,7 +320,7 @@ rt_val rt_big_neg(rt_val a)
     return big_from_mag(x.d, x.n, !x.neg);
 }
 
-rt_val rt_big_abs(rt_val a)
+static rt_val rt_big_abs(rt_val a)
 {
     bview x;
     bv_set(&x, a);
@@ -356,8 +356,8 @@ void rt_big_divmod(rt_val a, rt_val b, rt_val *qo, rt_val *ro)             /* fl
     *ro = big_from_mag(r, rn, x.neg);
 }
 
-rt_val rt_big_floordiv(rt_val a, rt_val b) { rt_val q, r; rt_big_divmod(a, b, &q, &r); return q; }
-rt_val rt_big_mod(rt_val a, rt_val b) { rt_val q, r; rt_big_divmod(a, b, &q, &r); return r; }
+static rt_val rt_big_floordiv(rt_val a, rt_val b) { rt_val q, r; rt_big_divmod(a, b, &q, &r); return q; }
+static rt_val rt_big_mod(rt_val a, rt_val b) { rt_val q, r; rt_big_divmod(a, b, &q, &r); return r; }
 
 /* base ** exp for exp >= 0 (the checker or the caller sends negative exponents to the float path) */
 rt_val rt_big_pow(rt_val base, rt_val exp)
@@ -400,7 +400,7 @@ rt_val rt_big_shl(rt_val a, rt_val n)
     return big_norm(r, len, x.neg);
 }
 
-rt_val rt_big_shr(rt_val a, rt_val n)
+static rt_val rt_big_shr(rt_val a, rt_val n)
 {
     bview x;
     bv_set(&x, a);
@@ -428,7 +428,7 @@ static void twos(uint32_t *out, int64_t len, const bview *x)             /* x as
     }
 }
 
-rt_val rt_big_bitop(int op, rt_val a, rt_val b)                          /* op is '&', '|' or '^' */
+static rt_val rt_big_bitop(int op, rt_val a, rt_val b)                   /* op is '&', '|' or '^' */
 {
     bview x, y;
     bv_set(&x, a);
@@ -541,7 +541,7 @@ rt_val rt_big_from_double(double x)                                       /* the
     return big_norm(r, w + 3, x < 0);
 }
 
-int rt_big_cmp_f(rt_val a, double f)                                      /* exact: -1, 0, 1, or 2 when f is NaN */
+static int rt_big_cmp_f(rt_val a, double f)                              /* exact: -1, 0, 1, or 2 when f is NaN */
 {
     if (isnan(f)) return 2;
     rt_int ai;
@@ -556,7 +556,7 @@ int rt_big_cmp_f(rt_val a, double f)                                      /* exa
 }
 
 /* a / b for ints with a big operand, correctly rounded (CPython's long_true_divide) */
-double rt_big_truediv(rt_val a, rt_val b)
+static double rt_big_truediv(rt_val a, rt_val b)
 {
     bview x, y;
     bv_set(&x, a);
@@ -674,7 +674,7 @@ rt_val rt_big_from_digits(const unsigned char *digs, int64_t n, int base, int ne
     return big_from_mag(d, dn, neg);
 }
 
-void rt_big_check_digits(int64_t digits, int base)                         /* int(str) of more than 4300 digits in a base that is not a power of two */
+static void rt_big_check_digits(int64_t digits, int base)                /* int(str) of more than 4300 digits in a base that is not a power of two */
 {
     if ((base & (base - 1)) != 0 && digits > BIG_MAX_STR_DIGITS) big_digits_limit(digits);
 }

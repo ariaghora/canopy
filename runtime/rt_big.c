@@ -4,6 +4,7 @@
 #define NUM_INTS(a, b) (rt_val_tag((a)) != RT_NUM_FLOAT &&rt_val_tag((b)) != RT_NUM_FLOAT)
 static rt_pint num_p(rt_num a) { return rt_val_to_pint(a); }
 static bool num_neg(rt_num a) { return rt_val_is_big(a) ? rt_val_big_ptr(a)->neg != 0 : rt_val_i48(a) < 0; }
+static int rt_big_cmp_f(rt_val a, double f);
 
 rt_num rt_num_add(rt_num a, rt_num b)
 {

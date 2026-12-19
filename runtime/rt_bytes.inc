@@ -37,6 +37,19 @@ bool by_flat(rt_val v, const unsigned char **p, int64_t *n)
     return true;
 }
 
+static int64_t rt_bytes_hash(rt_val v);
+static rt_bool rt_bytes_eq(rt_val a, rt_val b);
+static int rt_bytes_cmp(rt_val a, rt_val b);
+static rt_val rt_bytes_mul(rt_val a, rt_int n);
+static rt_val rt_bytes_getitem(rt_val x, rt_val i);
+static void rt_bytes_setitem(rt_val x, rt_val i, rt_val v);
+static void rt_bytes_delitem(rt_val x, rt_val i);
+static rt_val rt_bytes_slice(rt_val x, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c);
+static void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool del);
+static rt_bool rt_bytes_contains(rt_val c, rt_val item);
+static void rt_bytes_repr_sb(rt_val v);
+static rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs);
+
 static const rt_bytes_ops_t by_ops_table = {
     .hash = rt_bytes_hash,
     .iter = rt_bytes_iter,
@@ -206,7 +219,7 @@ static void by_repr_raw(const unsigned char *p, int64_t n)
     sb_putc(q);
 }
 
-void rt_bytes_repr_sb(rt_val v)
+static void rt_bytes_repr_sb(rt_val v)
 {
     if (rt_val_is_bytes(v)) by_repr_raw(rt_val_bytes_ptr(v)->p, rt_val_bytes_ptr(v)->len);
     else if (rt_val_is_bytearray(v)) { sb_puts("bytearray("); by_repr_raw(rt_val_bytes_ptr(v)->p, rt_val_bytes_ptr(v)->len); sb_putc(')'); }
@@ -219,7 +232,7 @@ void rt_bytes_repr_sb(rt_val v)
 
 /* ---------- equality, order, hash ---------- */
 
-rt_bool rt_bytes_eq(rt_val a, rt_val b)
+static rt_bool rt_bytes_eq(rt_val a, rt_val b)
 {
     const unsigned char *x, *y;
     int64_t nx, ny;
@@ -227,7 +240,7 @@ rt_bool rt_bytes_eq(rt_val a, rt_val b)
     return nx == ny && (nx == 0 || memcmp(x, y, (size_t)nx) == 0);
 }
 
-int rt_bytes_cmp(rt_val a, rt_val b)
+static int rt_bytes_cmp(rt_val a, rt_val b)
 {
     int64_t nx = rt_val_bytes_ptr(a)->len, ny = rt_val_bytes_ptr(b)->len, m = nx < ny ? nx : ny;
     int c = m ? memcmp(rt_val_bytes_ptr(a)->p, rt_val_bytes_ptr(b)->p, (size_t)m) : 0;
@@ -235,7 +248,7 @@ int rt_bytes_cmp(rt_val a, rt_val b)
     return nx < ny ? -1 : nx > ny ? 1 : 0;
 }
 
-int64_t rt_bytes_hash(rt_val v)
+static int64_t rt_bytes_hash(rt_val v)
 {
     const unsigned char *p;
     int64_t n;
@@ -260,7 +273,7 @@ rt_val rt_bytes_add(rt_val a, rt_val b)
     return by_val(by_rtag(a), r);
 }
 
-rt_val rt_bytes_mul(rt_val a, rt_int n)
+static rt_val rt_bytes_mul(rt_val a, rt_int n)
 {
     int64_t len = rt_val_bytes_ptr(a)->len;
     if (n <= 0 || len == 0) return by_empty(by_rtag(a));
@@ -339,7 +352,7 @@ static int mv_fmt_itemsize(char fc)
     }
 }
 
-rt_val rt_bytes_getitem(rt_val x, rt_val i)
+static rt_val rt_bytes_getitem(rt_val x, rt_val i)
 {
     if (!BY_ISINT(i)) by_index_fail(x, i);
     int64_t k = rt_val_i48(i);
@@ -350,7 +363,7 @@ rt_val rt_bytes_getitem(rt_val x, rt_val i)
     return rt_val_int(rt_val_bytes_ptr(x)->p[k]);
 }
 
-void rt_bytes_setitem(rt_val x, rt_val i, rt_val v)
+static void rt_bytes_setitem(rt_val x, rt_val i, rt_val v)
 {
     if (rt_val_is_bytes(x)) rt_fail("TypeError", "'bytes' object does not support item assignment");
     if (rt_val_is_memview(x) && rt_val_bytes_ptr(x)->ro) rt_fail("TypeError", "cannot modify read-only memory");
@@ -371,7 +384,7 @@ void rt_bytes_setitem(rt_val x, rt_val i, rt_val v)
     if (mt) rt_obj_unlock(b);
 }
 
-void rt_bytes_delitem(rt_val x, rt_val i)
+static void rt_bytes_delitem(rt_val x, rt_val i)
 {
     if (!rt_val_is_bytearray(x)) rt_fail_fmt("TypeError", "'%s' object %s support item deletion", tag_name(x), BY_ISINT(i) ? "doesn't" : "does not");
     if (!BY_ISINT(i)) by_index_fail(x, i);
@@ -387,7 +400,7 @@ void rt_bytes_delitem(rt_val x, rt_val i)
 }
 /* x[a:b:c] = v and del x[a:b:c] on a bytearray or a memoryview (CPython's bytearray_ass_subscript and memory_ass_sub). v is copied first, so that
  * `b[1:3] = b` is safe. A bytearray grows or shrinks for a step of 1; an extended slice needs the same size (or an empty v, which deletes). */
-void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool del)
+static void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool del)
 {
     rt_bytes *s = rt_val_bytes_ptr(x);
     if (rt_val_is_memview(x)) {
@@ -460,7 +473,7 @@ void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, bool de
     if (mt) rt_obj_unlock(s);
 }
 
-rt_val rt_bytes_slice(rt_val x, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c)
+static rt_val rt_bytes_slice(rt_val x, rt_bool ha, rt_int a, rt_bool hb, rt_int b, rt_bool hc, rt_int c)
 {
     const rt_bytes *s = rt_val_bytes_ptr(x);
     int64_t start, step;
@@ -513,7 +526,7 @@ static void by_needle(rt_val v, unsigned char *one, const unsigned char **p, int
     by_need(v, p, n);
 }
 
-rt_bool rt_bytes_contains(rt_val c, rt_val item)
+static rt_bool rt_bytes_contains(rt_val c, rt_val item)
 {
     if (rt_val_is_memview(c)) {                    /* CPython compares the item with each element: no substring search and no range error */
         for (int64_t i = 0; i < rt_val_bytes_ptr(c)->len; i++) if (rt_val_eq(rt_val_int(rt_val_bytes_ptr(c)->p[i * rt_val_bytes_ptr(c)->stride]), item)) return true;
@@ -1776,7 +1789,7 @@ static rt_val ba_method(rt_val recv, const char *name, rt_val *args, int64_t nar
 
 /* ---------- the method dispatcher ---------- */
 
-rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs)
+static rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, int64_t nargs)
 {
     const rt_bytes *b = rt_val_bytes_ptr(recv);
     if (rt_val_is_memview(recv)) {
@@ -2086,7 +2099,7 @@ rt_val rt_int_to_bytes(rt_val self, rt_val *args, int64_t nargs)
     return by_val(RT_T_BYTES, r);
 }
 
-rt_val rt_int_from_bytes(rt_val *args, int64_t nargs)
+static rt_val rt_int_from_bytes(rt_val *args, int64_t nargs)
 {
     by_argc("from_bytes", nargs, 1, 3);
     rt_val bv = args[0];

@@ -17,7 +17,7 @@
 
 static uint64_t set_shuffle_bits(uint64_t h) { return ((h ^ 89869747ULL) ^ (h << 16)) * 3644798167ULL; }
 
-int64_t rt_set_frozen_hash(rt_set *so)
+static int64_t rt_set_frozen_hash(rt_set *so)
 {
     if (so->hash != -1) return so->hash;
     uint64_t hash = 0;
@@ -56,6 +56,10 @@ static rt_set_entry *set_alloc_table(int64_t n)
     for (int64_t i = 0; i < n; i++) { t[i].key = rt_val_set_null(); t[i].hash = 0; }
     return t;
 }
+
+static rt_bool rt_set_eq(const rt_set *a, const rt_set *b);
+static rt_bool rt_set_order(rt_set *a, rt_set *b, int op);
+static rt_val rt_set_binop(int op, rt_val a, rt_val b);
 
 static const rt_set_ops_t set_ops_table = {
     .frozen_hash = rt_set_frozen_hash,
@@ -524,14 +528,14 @@ rt_val rt_set_display_const(int64_t n, const rt_val *items)
 
 /* ---------- comparison, operators ---------- */
 
-rt_bool rt_set_eq(const rt_set *a, const rt_set *b)
+static rt_bool rt_set_eq(const rt_set *a, const rt_set *b)
 {
     if (a == b) return true;
     if (a->used != b->used) return false;
     return set_issubset_set((rt_set *)a, (rt_set *)b);
 }
 
-rt_bool rt_set_order(rt_set *a, rt_set *b, int op)
+static rt_bool rt_set_order(rt_set *a, rt_set *b, int op)
 {
     switch (op) {
     case 0: return a->used < b->used && set_issubset_set(a, b);
@@ -541,7 +545,7 @@ rt_bool rt_set_order(rt_set *a, rt_set *b, int op)
     }
 }
 
-rt_val rt_set_binop(int op, rt_val a, rt_val b)
+static rt_val rt_set_binop(int op, rt_val a, rt_val b)
 {
     rt_set *x = rt_val_set_ptr(a);
     switch (op) {
