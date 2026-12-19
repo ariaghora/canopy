@@ -144,14 +144,23 @@ rt_val rt_native_module(const char *name)
     for (size_t i = 0; i < native_mod_count; i++) {
         native_mod *nm = &native_mods[i];
         if (strcmp(nm->name, name) != 0) continue;
-        if (!nm->built) {
-            rt_obj *m = rt_obj_new(&rt_native_module_class, sizeof(rt_obj));
-            nm->mod = rt_val_obj(m);
-            nm->built = 1;
-            rt_val nms = rt_val_str((rt_str){ name, (int64_t)strlen(name) });
-            nm_set(m, "__name__", nms);
-            rt_dict_set(rt_sys_modules(), nms, nm->mod);
-            nm->build(m);
+        if (nm->built != 2) {
+            int lk = rt_mt_is_active();
+            if (lk) rt_obj_lock(nm);
+            if (!nm->built) {
+                rt_obj *m = rt_obj_new(&rt_native_module_class, sizeof(rt_obj));
+                nm->mod = rt_val_obj(m);
+                nm->built = 1;
+                rt_val nms = rt_val_str((rt_str){ name, (int64_t)strlen(name) });
+                nm_set(m, "__name__", nms);
+                rt_dict_set(rt_sys_modules(), nms, nm->mod);
+                nm->build(m);
+                RT_ATOMIC_FENCE_REL();
+                nm->built = 2;
+            }
+            if (lk) rt_obj_unlock(nm);
+        } else if (rt_mt_is_active()) {
+            RT_ATOMIC_FENCE_ACQ();
         }
         return nm->mod;
     }
@@ -169,9 +178,12 @@ rt_val rt_native_import_name(const char *module, const char *attr)
 rt_val rt_native_attr(const char *module, const char *attr)
 {
     rt_val mod = rt_native_module(module);
+    const rt_name *nm = rt_name_c(attr);
     rt_val out;
-    if (!rt_obj_extra_get(rt_val_obj_ptr(mod), rt_name_c(attr), &out)) rt_fail_fmt("AttributeError", "module '%s' has no attribute '%s'", module, attr);
-    return out;
+    if (rt_obj_extra_get(rt_val_obj_ptr(mod), nm, &out)) return out;
+    if (nm->wk == RT_WK_DICT || nm->wk == RT_WK_CLASS || rt_val_hasattr(mod, nm))
+        return rt_val_getattr(mod, nm);
+    rt_fail_fmt("AttributeError", "module '%s' has no attribute '%s'", module, attr);
 }
 
 static const char *const bi_import_pnames[] = { "name", "globals", "locals", "fromlist", "level" };
