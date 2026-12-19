@@ -387,7 +387,7 @@ void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v)
     dict_set_name(d, name, v);
 }
 
-bool rt_obj_extra_del(rt_obj *o, const rt_name *name)
+static bool rt_obj_extra_del(rt_obj *o, const rt_name *name)
 {
     bool mt = rt_mt_is_active();
     if (mt) rt_obj_lock(o);

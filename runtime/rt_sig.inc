@@ -195,7 +195,7 @@ static const char *callee_name(rt_val f)
     return b;
 }
 
-void rt_print_list(rt_list *l, rt_str sep, rt_str end)
+static void rt_print_list(rt_list *l, rt_str sep, rt_str end)
 {
     for (int64_t i = 0; i < l->len; i++) {
         if (i > 0) rt_write(sep);

@@ -38,7 +38,7 @@ static pthread_mutex_t rt_stw_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rt_stw_cond = PTHREAD_COND_INITIALIZER;
 static int rt_stw_in_progress = 0;
 
-rt_rlock rt_io_lock = RT_RLOCK_INIT;
+static rt_rlock rt_io_lock = RT_RLOCK_INIT;
 rt_rlock rt_name_lock = RT_RLOCK_INIT;
 rt_rlock rt_shape_lock = RT_RLOCK_INIT;
 rt_rlock rt_mro_lock = RT_RLOCK_INIT;
@@ -67,7 +67,7 @@ static void rt_stripes_init(void)
     rt_stripes_inited = 1;
 }
 #else
-rt_rlock rt_io_lock = RT_RLOCK_INIT;
+static rt_rlock rt_io_lock = RT_RLOCK_INIT;
 rt_rlock rt_name_lock = RT_RLOCK_INIT;
 rt_rlock rt_shape_lock = RT_RLOCK_INIT;
 rt_rlock rt_mro_lock = RT_RLOCK_INIT;
@@ -455,7 +455,7 @@ void rt_ic_write_end(const void *p) { (void)p; }
 void (*rt_fail_hook)(const char *error_name, const char *message);
 
 /* Plain C11 decoupling hooks for optional subsystems (NULL until that subsystem initializes). */
-void rt_gc_set_stack_base(const void *p) { rt_tls_get()->stack_base = (uintptr_t)p; }
+static void rt_gc_set_stack_base(const void *p) { rt_tls_get()->stack_base = (uintptr_t)p; }
 void (*rt_throw_hook)(const char *name, const char *msg, int64_t len);
 const char *(*rt_attr_err_suffix_hook)(const char *msg, char *buf, size_t cap);
 void (*rt_io_flush_stdout_hook)(void);
@@ -699,7 +699,7 @@ void rt_assert_fail_msg(rt_str m)
 
 /* ---------- integer arithmetic ---------- */
 
-rt_wide rt_wide_mul_u64(uint64_t a, uint64_t b)
+static rt_wide rt_wide_mul_u64(uint64_t a, uint64_t b)
 {
     uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
     uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;

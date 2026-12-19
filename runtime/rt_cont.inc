@@ -421,7 +421,7 @@ rt_bool rt_list_contains(rt_list *l, rt_val x)
 
 /* ---------- tuple ---------- */
 
-rt_tuple *tuple_alloc_uninit(int64_t n)
+static rt_tuple *tuple_alloc_uninit(int64_t n)
 {
     if (n < 0 || n > RT_MAX_ELEMS) rt_fail("MemoryError", "");
     if (n == 0) return rt_tuple_empty();
@@ -604,7 +604,7 @@ static int64_t dict_key_hash(rt_val key)
 
 /* ---------- dict: dense entries (insertion order) + open addressing index, like CPython 3.7+ ---------- */
 
-void dict_alloc(rt_dict *d, int64_t sz)                  /* sz: power of two >= 8; len is kept by the caller */
+static void dict_alloc(rt_dict *d, int64_t sz)           /* sz: power of two >= 8; len is kept by the caller */
 {
     if (sz > ((int64_t)1 << 30)) rt_fail("MemoryError", "");
     int64_t cap = sz * 2 / 3;
@@ -687,7 +687,7 @@ static inline bool dict_entry_matches_name(const rt_dict_entry *e, const rt_name
     return false;
 }
 
-int64_t dict_find_name(rt_dict *d, const rt_name *n, int64_t *pslot)
+static int64_t dict_find_name(rt_dict *d, const rt_name *n, int64_t *pslot)
 {
     if (d->len == 0 || !d->idx) return -1;
     int64_t h = n->dict_hash;
@@ -795,7 +795,7 @@ void dict_set_raw(rt_dict *d, rt_val key, rt_val v)
     if (mt) rt_obj_unlock(d);
 }
 
-void dict_delete_raw(rt_dict *d, rt_val key)
+static void dict_delete_raw(rt_dict *d, rt_val key)
 {
     int64_t h = dict_key_hash(key);
     bool mt = rt_mt_is_active();
@@ -856,7 +856,7 @@ rt_iter iter_blank(int kind)
     return it;
 }
 
-rt_iter rt_list_iter(rt_list *l) { rt_iter it = iter_blank(RT_IT_LIST); it.u.l = l; return it; }
+static rt_iter rt_list_iter(rt_list *l) { rt_iter it = iter_blank(RT_IT_LIST); it.u.l = l; return it; }
 rt_iter rt_tuple_iter(rt_tuple *t) { rt_iter it = iter_blank(RT_IT_TUPLE); it.u.t = t; return it; }
 rt_iter rt_str_iter(rt_str s) { rt_iter it = iter_blank(RT_IT_STR); it.u.s = s; return it; }
 

@@ -114,7 +114,6 @@ static inline rt_int rt_mul(rt_int a, rt_int b)
 }
 /* A 128-bit two's complement integer hi:lo, the plain C11 stand-in for the 128-bit integer type some compilers add. */
 typedef struct { uint64_t lo, hi; } rt_wide;
-rt_wide rt_wide_mul_u64(uint64_t a, uint64_t b);                /* the exact product */
 rt_wide rt_wide_mul_i64(rt_int a, rt_int b);
 double rt_wide_to_double(rt_wide w);                            /* rounded to nearest even, like CPython's int -> float */
 static inline void rt_wide_add_i64(rt_wide *w, rt_int v)
@@ -847,7 +846,6 @@ typedef struct {
     int active;
 } rt_gc_wb_cfg;
 extern rt_gc_wb_cfg rt_gc_wb_st;
-extern int rt_gc_gen_active;
 void rt_gc_wb_slow(const void *addr);
 void rt_gc_wb_range_slow(const void *addr, size_t nbytes);
 static inline void rt_gc_wb(const void *addr)
@@ -921,7 +919,6 @@ static inline void rt_gc_class_wb(rt_class *c)
         rt_gc_wb(c);
     }
 }
-void rt_gc_set_stack_base(const void *p);                               /* stack base for conservative scanning (called at main entry) */
 void rt_run_main(void (*fn)(int, char **), int argc, char **argv);      /* run main body in a child stack frame below stack_base */
 void rt_gc_add_root(const void *addr, size_t size);                     /* register static/global memory range as GC root (always scanned) */
 void rt_gc_collect(void);                                               /* run a full conservative mark-sweep cycle */
@@ -1259,7 +1256,7 @@ rt_val rt_dict_keys(rt_dict *d);  rt_val rt_dict_values(rt_dict *d);  rt_val rt_
 /* ---------- iteration: rt_iter it = rt_val_iter(x); rt_val v; while (rt_iter_next(&it, &v)) { ... } ---------- */
 rt_iter rt_val_iter(rt_val x);                                           /* TypeError: 'int' object is not iterable */
 rt_bool rt_iter_next(rt_iter *it, rt_val *out);                          /* list: live; dict: RuntimeError: dictionary changed size during iteration */
-rt_iter rt_list_iter(rt_list *l);  rt_iter rt_tuple_iter(rt_tuple *t);  rt_iter rt_dict_iter(rt_dict *d);   /* dict: keys */
+rt_iter rt_tuple_iter(rt_tuple *t);  rt_iter rt_dict_iter(rt_dict *d);   /* dict: keys */
 rt_iter rt_str_iter(rt_str s);                                           /* yields one-character strs */
 rt_iter rt_range_iter(rt_int start, rt_int stop, rt_int step);
 rt_bool rt_iter_next_ext(rt_iter *it, rt_val *out);                      /* the enumerate / zip / reversed kinds (rt_iterfn.inc); rt_iter_next calls it */
@@ -1388,7 +1385,6 @@ typedef struct {
     int phase;
 } rt_sum_acc;
 void rt_sum_init(rt_sum_acc *a);
-void rt_sum_init_start(rt_sum_acc *a, rt_val start);
 void rt_sum_slow(rt_sum_acc *a, rt_val x);
 rt_val rt_sum_done(rt_sum_acc *a);                                       /* OverflowError when an all-int sum does not fit in 64 bits */
 static inline void rt_sum_step(rt_sum_acc *a, rt_val x)
@@ -1469,8 +1465,6 @@ extern uint64_t rt_mro_epoch;                                            /* glob
 rt_obj *rt_obj_new(rt_class *c, size_t size);                            /* zeroed, arena allocated, hdr.cls = c, size at least sizeof(rt_obj) */
 void rt_class_define(rt_class *c, const char *const *method_names, rt_val *funcs, int64_t n);   /* sets slots[name].fn = funcs[k], set = 1 for each of the n methods (the class statement) */
 rt_slot *rt_class_slot(rt_class *c, const rt_name *name);               /* the slot of a method name, NULL when the class has none (also resolves the name ids) */
-rt_field *rt_class_field(rt_class *c, const rt_name *name);             /* NULL when not a field */
-rt_cattr *rt_class_cattr(rt_class *c, const rt_name *name);             /* NULL when not a class attribute */
 rt_bool rt_val_isinstance_class(rt_val v, rt_class *c);                 /* v is an instance of exactly c (no inheritance) */
 rt_bool rt_class_is_subclass(rt_class *c, rt_class *base);              /* base is in c's mro (a class is a subclass of itself) */
 _Noreturn void rt_attr_fail_obj(const rt_class *c, const char *name);   /* AttributeError: 'Point' object has no attribute 'z' */
@@ -1564,7 +1558,6 @@ rt_func *rt_func_new_sig(rt_val (*fn)(rt_val *args, int64_t nargs), const char *
 rt_val rt_call_ex(rt_val f, rt_list *pos, rt_dict *kw);                 /* f(*xs, **d): pos is the evaluated positional list, kw the keyword dict (NULL: none) */
 void rt_star_extend(rt_list *l, rt_val x);                               /* the `*x` of a call: TypeError: Value after * must be an iterable, not int */
 void rt_dict_update_map(rt_dict *d, rt_val m);                           /* the `**m` of a dict display: a dict's entries in order, or m.keys() and m[key] of an instance; else TypeError: 'int' object is not a mapping */
-void rt_print_list(rt_list *l, rt_str sep, rt_str end);                  /* print(*xs): the items of l written with sep between them, then end */
 void rt_print_file(rt_list *l, rt_str sep, rt_str end, rt_val file, rt_bool flush); /* print(*xs, file=f, flush=b): file None is stdout, else f.write(str) */
 void rt_flush_stdout(void);
 void rt_kwargs_merge(rt_dict *d, rt_val m, rt_val callee);              /* the `**m` of a call: TypeError: Value after ** must be a mapping, not int / keywords must be strings */

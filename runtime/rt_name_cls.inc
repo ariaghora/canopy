@@ -553,14 +553,14 @@ rt_slot *rt_class_slot(rt_class *c, const rt_name *n)
     return NULL;
 }
 
-rt_field *rt_class_field(rt_class *c, const rt_name *n)
+static rt_field *rt_class_field(rt_class *c, const rt_name *n)
 {
     class_ready(c);
     for (int32_t i = 0; i < c->nfields; i++) if (c->fields[i].id == n) return &c->fields[i];
     return NULL;
 }
 
-rt_cattr *rt_class_cattr(rt_class *c, const rt_name *n)
+static rt_cattr *rt_class_cattr(rt_class *c, const rt_name *n)
 {
     class_ready(c);
     for (int32_t i = 0; i < c->ncattrs; i++) if (c->cattrs[i].id == n) return &c->cattrs[i];

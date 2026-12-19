@@ -1484,7 +1484,7 @@ void rt_sum_init(rt_sum_acc *a)
     a->phase = 0;
 }
 
-void rt_sum_init_start(rt_sum_acc *a, rt_val start)
+static void rt_sum_init_start(rt_sum_acc *a, rt_val start)
 {
     if (rt_val_is_str(start)) rt_fail("TypeError", "sum() can't sum strings [use ''.join(seq) instead]");
     if (rt_val_is_bytes(start)) rt_fail("TypeError", "sum() can't sum bytes [use b''.join(seq) instead]");

@@ -144,7 +144,6 @@ typedef struct rt_rlock {
 #endif
 
 extern rt_thread_state *rt_threads_head;
-extern rt_rlock rt_io_lock;
 extern rt_rlock rt_name_lock;
 extern rt_rlock rt_shape_lock;
 extern rt_rlock rt_mro_lock;
@@ -403,14 +402,11 @@ rt_pint rt_str_to_pint_base(rt_str orig, int base, int is_bytes);
 int64_t mix64(uint64_t x);
 uint64_t val_ident(rt_val v);
 int64_t val_hash(rt_val v, const char **bad);
-void dict_alloc(rt_dict *d, int64_t sz);
 int64_t dict_find(rt_dict *d, rt_val key, int64_t h, int64_t *pslot);
-int64_t dict_find_name(rt_dict *d, const rt_name *n, int64_t *pslot);
 rt_bool dict_lookup_name(rt_dict *d, const rt_name *n, rt_val *out);
 void dict_set_name(rt_dict *d, const rt_name *n, rt_val v);
 rt_bool dict_delete_name(rt_dict *d, const rt_name *n);
 void dict_set_raw(rt_dict *d, rt_val key, rt_val v);
-void dict_delete_raw(rt_dict *d, rt_val key);
 rt_iter iter_blank(int kind);
 uint64_t siphash13(const unsigned char *src, size_t n);
 size_t set_u8_decode(const unsigned char *p, size_t avail, uint32_t *out);
@@ -555,7 +551,6 @@ extern rt_func rt_code_fn_replace;
 ntab_ent *ntab_find(const ntab *t, const rt_name *n);
 void ntab_put(ntab **tp, const rt_name *n, rt_val v);
 void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v);
-bool rt_obj_extra_del(rt_obj *o, const rt_name *name);
 rt_str rt_obj_extra_ns_repr(const rt_obj *o);
 void class_ready(rt_class *c);
 static inline void rt_class_ready_inline(rt_class *c) { if (!(c->ready & RT_CLS_READY)) (class_ready)(c); }
@@ -564,7 +559,6 @@ bool mro_method(rt_class *c, const rt_name *n, rt_val *fn);
 rt_val call_self(rt_val fn, rt_val self, rt_val *args, int64_t nargs);
 rt_val rt_call_special_kw(rt_val o, rt_class *c, rt_val fn, rt_val *args, int64_t nargs, const char *const *kn, rt_val *kv, int64_t nkw);
 extern rt_class rt_type_getset_descriptor, rt_type_member_descriptor;
-extern rt_func func_fn_get;
 rt_val class_construct(rt_class *c, rt_val *args, int64_t nargs);
 rt_val class_construct_plain(rt_class *c, rt_val *args, int64_t nargs);
 bool obj_dunder(rt_val o, const char *name, rt_val *args, int64_t nargs, rt_val *out);

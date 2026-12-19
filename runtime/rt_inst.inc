@@ -704,7 +704,7 @@ static rt_val func_dunder_get(rt_val *a, int64_t n)
     if (rt_val_is_none(a[1])) return a[0];
     return rt_bound_new(a[1], a[0]);
 }
-rt_func func_fn_get = { .fn = func_dunder_get, .name = "function.__get__", .nparams = -1 };
+static rt_func func_fn_get = { .fn = func_dunder_get, .name = "function.__get__", .nparams = -1 };
 
 static bool func_find(const rt_func *f, const rt_name *n, rt_val *out)
 {

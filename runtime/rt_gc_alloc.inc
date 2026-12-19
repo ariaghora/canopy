@@ -241,7 +241,7 @@ static size_t gc_threshold = GC_MIN_THRESHOLD;
 static size_t gc_major_threshold = GC_MAJOR_MIN_THRESHOLD;
 static unsigned gc_minor_count;
 rt_gc_wb_cfg rt_gc_wb_st;
-int rt_gc_gen_active;
+static int rt_gc_gen_active;
 static int gc_collecting;
 static int gc_in_finalizer;
 static rt_atomic_int gc_imm_depth;
