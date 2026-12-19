@@ -429,13 +429,13 @@ def build_rt(ctx: Ctx) -> str:
 
 
 EXT_UNITS = {
-    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "sqlite3", ["-lsqlite3"], ""),
-    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "expat", ["-lexpat"], ""),
-    "rt_core_zlib": ("rt_reg_mod_zlib(", "zlib", ["-lz"], ""),
-    "rt_core_bz2": ("rt_reg_mod__bz2(", "bzip2", ["-lbz2"], ""),
-    "rt_core_lzma": ("rt_reg_mod__lzma(", "liblzma", ["-llzma"], "xz"),
-    "rt_core_ssl": ("rt_reg_mod__ssl(", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
-    "rt_core_hashlib": ("rt_reg_mod__hashlib(", "libcrypto", ["-lcrypto"], "openssl@3"),
+    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"], ""),
+    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"], ""),
+    "rt_core_zlib": ("rt_reg_mod_zlib(", "CANOPY_WITH_ZLIB", "zlib", ["-lz"], ""),
+    "rt_core_bz2": ("rt_reg_mod__bz2(", "CANOPY_WITH_BZ2", "bzip2", ["-lbz2"], ""),
+    "rt_core_lzma": ("rt_reg_mod__lzma(", "CANOPY_WITH_LZMA", "liblzma", ["-llzma"], "xz"),
+    "rt_core_ssl": ("rt_reg_mod__ssl(", "CANOPY_WITH_SSL", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
+    "rt_core_hashlib": ("rt_reg_mod__hashlib(", "CANOPY_WITH_HASHLIB", "libcrypto", ["-lcrypto"], "openssl@3"),
 }
 _EXT_LOCK = threading.Lock()
 _EXT_OBJS: dict[tuple[Path, str], tuple[Path | None, list[str], str]] = {}
@@ -472,7 +472,7 @@ def ext_link_args(ctx: Ctx, c_text: str) -> tuple[list[str], list[str], str]:
     """Compile on-demand external native units referenced by `c_text`; returns (extra_objs, extra_libs, err)."""
     extra_objs: list[str] = []
     extra_libs: list[str] = []
-    for stem, (marker, pkg, fb, hb) in EXT_UNITS.items():
+    for stem, (marker, macro, pkg, fb, hb) in EXT_UNITS.items():
         if marker not in c_text:
             continue
         key = (ctx.work, stem)
@@ -482,7 +482,7 @@ def ext_link_args(ctx: Ctx, c_text: str) -> tuple[list[str], list[str], str]:
                 cflags, libs = _resolve_ext_pkg(pkg, fb, hb)
                 obj = ctx.work / f"{stem}.o"
                 src = ctx.runtime / f"{stem}.c"
-                p = sh([ctx.cc, *CFLAGS, *cflags, f"-I{ctx.runtime}", "-c", str(src), "-o", str(obj)], 120)
+                p = sh([ctx.cc, *CFLAGS, f"-D{macro}", *cflags, f"-I{ctx.runtime}", "-c", str(src), "-o", str(obj)], 120)
                 if p.rc != 0:
                     cached = (None, [], f"runtime/{stem}.c failed to compile ({describe_rc(p)}):\n{tail(p.err, 25)}")
                 else:
@@ -493,7 +493,9 @@ def ext_link_args(ctx: Ctx, c_text: str) -> tuple[list[str], list[str], str]:
             return [], [], err
         assert obj is not None
         extra_objs.append(str(obj))
-        extra_libs.extend(libs)
+        for lib in libs:
+            if lib not in extra_libs:
+                extra_libs.append(lib)
     return extra_objs, extra_libs, ""
 
 
