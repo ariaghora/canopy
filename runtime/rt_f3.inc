@@ -22,6 +22,8 @@ rt_val rt_f3_callable(rt_val *a, int64_t n)
     case RT_T_OBJ:
         if (descr_live && descr_kind(x) == 3) return rt_val_bool(1);          /* a staticmethod object is callable */
         return rt_val_bool(mro_method(rt_val_obj_ptr(x)->cls, rt_name_c("__call__"), &fn));
+    case RT_T_PYOBJ:
+        return rt_val_bool(rt_pybridge_ops ? rt_pybridge_ops->callable(x) : 0);
     default: return rt_val_bool(0);
     }
 }
@@ -55,6 +57,7 @@ rt_val rt_f3_divmod(rt_val *a, int64_t n)
 {
     (void)n;
     rt_val x = a[0], y = a[1], out;
+    if ((rt_val_is_pyobj(x) || rt_val_is_pyobj(y)) && rt_pybridge_ops) return rt_pybridge_ops->divmod(x, y);
     if (rt_val_is_obj(x) || rt_val_is_obj(y)) {
         if (rt_obj_binop_nm(rt_wk(RT_WK_DIVMOD), rt_wk(RT_WK_RDIVMOD), x, y, &out)) return out;
     } else if ((f3_int(x) || rt_val_is_float(x)) && (f3_int(y) || rt_val_is_float(y))) {
@@ -192,6 +195,8 @@ rt_val rt_f3_round(rt_val *a, int64_t n)
     if (n > 2) rt_fail_fmt("TypeError", "round() takes at most 2 arguments (%lld given)", (long long)n);
     rt_val x = a[0], out;
     bool has_nd = n >= 2 && !rt_val_is_none(a[1]);
+    if ((rt_val_is_pyobj(x) || (has_nd && rt_val_is_pyobj(a[1]))) && rt_pybridge_ops)
+        return rt_pybridge_ops->round_val(a, n);
     if (rt_val_is_obj(x)) {
         if (rt_obj_special(x, "__round__", a + 1, n - 1, &out)) return out;
         rt_val pv = rt_cls_ops ? rt_cls_ops->pl_self(x) : x;      /* an instance of a class deriving from int or float rounds as its value */
@@ -225,6 +230,7 @@ rt_val rt_f3_round(rt_val *a, int64_t n)
 static rt_val f3_radix(rt_val x, const char *spec)
 {
     rt_val out;
+    if (rt_val_is_pyobj(x) && rt_pybridge_ops) x = rt_pybridge_ops->to_index(x);
     if (rt_val_is_obj(x) && rt_obj_special(x, "__index__", NULL, 0, &out)) {
         if (!f3_int(out)) rt_fail_fmt("TypeError", "__index__ returned non-int (type %s)", tag_name(out));
         x = out;

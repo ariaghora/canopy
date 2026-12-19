@@ -159,6 +159,7 @@ _Noreturn void expected(const char *what, rt_val v) { rt_fail_fmt("TypeError", "
 /* a Value used as an index (range(x), chr(x), ...): CPython's __index__ text */
 rt_int rt_val_as_int(rt_val v)
 {
+    if (rt_val_is_pyobj(v) && rt_pybridge_ops) v = rt_pybridge_ops->to_index(v);
     if (rt_val_is_obj(v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
     if (rt_val_is_int(v)) return rt_val_i48(v);
     if (rt_val_is_big(v)) {
@@ -171,6 +172,7 @@ rt_int rt_val_as_int(rt_val v)
 /* a Value used as a repeat count (`xs * v`, `xs *= v`): an int or a bool, else CPython's TypeError */
 rt_int rt_val_count(rt_val v)
 {
+    if (rt_val_is_pyobj(v) && rt_pybridge_ops) v = rt_pybridge_ops->to_index(v);
     if (rt_val_is_obj(v)) {
         if (rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
         if (rt_val_is_obj(v)) {
@@ -196,6 +198,7 @@ rt_int rt_val_count(rt_val v)
 }
 rt_pint rt_val_as_pint(rt_val v)    /* a Value that must be an int (enumerate's start, an int slot): the text of __index__ */
 {
+    if (rt_val_is_pyobj(v) && rt_pybridge_ops) v = rt_pybridge_ops->to_index(v);
     if (rt_val_is_obj(v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
     if (!rt_val_is_int(v) && !rt_val_is_big(v)) rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(v));
     return rt_val_to_pint(v);
@@ -842,6 +845,7 @@ rt_int rt_val_len(rt_val a)
 /* the index `i` that is not an int: an instance of an int subclass indexes as its value, anything else is the TypeError */
 static rt_val index_coerce(const char *what, rt_val i)
 {
+    if (rt_val_is_pyobj(i) && rt_pybridge_ops) return rt_pybridge_ops->to_index(i);
     if (rt_val_is_obj(i) && rt_cls_ops && rt_cls_ops->pl_unwrap_tag(&i, RT_T_INT)) return i;
     index_type_error(what, i);
 }
@@ -1596,6 +1600,9 @@ rt_val rt_val_to_int(rt_val a)
         rt_str bs = { (const char *)rt_val_bytes_ptr(a)->p, rt_val_bytes_ptr(a)->len };
         return rt_pint_to_val(rt_str_to_pint_base(bs, 10, 1));
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->to_int(a);
+        rt_fail("RuntimeError", "pybridge not initialized");
     case RT_T_OBJ: {
         rt_val r;
         if (obj_dunder_nm(a, rt_wk(RT_WK_INT), NULL, 0, &r)) {
@@ -1624,6 +1631,9 @@ rt_val rt_val_to_float(rt_val a)
     case RT_T_BIG: return rt_val_float(rt_big_to_double(a));
     case RT_T_STR:
         return rt_val_float(rt_str_to_float(*rt_val_str_ptr(a)));
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->to_float(a);
+        rt_fail("RuntimeError", "pybridge not initialized");
     case RT_T_OBJ: {
         rt_val r;
         if (obj_dunder_nm(a, rt_wk(RT_WK_FLOAT), NULL, 0, &r)) {

@@ -1619,6 +1619,97 @@ static rt_val pyb_dir_list(rt_val v)
     return out;
 }
 
+static rt_val pyb_to_int(rt_val v)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    PyObject *res = PyNumber_Long(obj);
+    if (!res) pyb_raise_from_pyerr(gstate);
+    rt_val out = pyb_pylong_to_rt(res);
+    Py_DECREF(res);
+    PyGILState_Release(gstate);
+    return out;
+}
+
+static rt_val pyb_to_float(rt_val v)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    PyObject *res = PyNumber_Float(obj);
+    if (!res) pyb_raise_from_pyerr(gstate);
+    double d = PyFloat_AsDouble(res);
+    Py_DECREF(res);
+    if (d == -1.0 && PyErr_Occurred()) pyb_raise_from_pyerr(gstate);
+    PyGILState_Release(gstate);
+    return rt_val_float(d);
+}
+
+static rt_val pyb_to_index(rt_val v)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    PyObject *res = PyNumber_Index(obj);
+    if (!res) pyb_raise_from_pyerr(gstate);
+    rt_val out = pyb_pylong_to_rt(res);
+    Py_DECREF(res);
+    PyGILState_Release(gstate);
+    return out;
+}
+
+static rt_bool pyb_callable(rt_val v)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    int r = obj ? PyCallable_Check(obj) : 0;
+    PyGILState_Release(gstate);
+    return r != 0;
+}
+
+static rt_val pyb_divmod(rt_val a, rt_val b)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *pa = pyb_rt_to_py(a, 0);
+    PyObject *pb = pa ? pyb_rt_to_py(b, 0) : NULL;
+    if (!pa || !pb) { Py_XDECREF(pa); Py_XDECREF(pb); pyb_raise_from_pyerr(gstate); }
+    PyObject *res = PyNumber_Divmod(pa, pb);
+    Py_DECREF(pa);
+    Py_DECREF(pb);
+    if (!res) pyb_raise_from_pyerr(gstate);
+    rt_val out = pyb_py_to_rt(res, 0);
+    Py_DECREF(res);
+    PyGILState_Release(gstate);
+    return out;
+}
+
+static rt_val pyb_round_val(rt_val *args, int64_t nargs)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *builtins = PyEval_GetBuiltins();
+    PyObject *rfn = builtins ? PyDict_GetItemString(builtins, "round") : NULL;
+    if (!rfn) {
+        PyGILState_Release(gstate);
+        rt_fail("RuntimeError", "cannot locate builtins.round");
+    }
+    return pyb_call_impl(rfn, args, nargs, NULL, NULL, 0, gstate);
+}
+
+static rt_iter pyb_reversed_iter(rt_val v)
+{
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *builtins = PyEval_GetBuiltins();
+    PyObject *rfn = builtins ? PyDict_GetItemString(builtins, "reversed") : NULL;
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    PyObject *pit = (rfn && obj) ? PyObject_CallOneArg(rfn, obj) : NULL;
+    if (!pit) pyb_raise_from_pyerr(gstate);
+    rt_val wrapped = pyb_wrap_steal(pit);
+    PyGILState_Release(gstate);
+    rt_iter it;
+    memset(&it, 0, sizeof it);
+    it.kind = RT_IT_PYOBJ;
+    it.u.py = rt_val_pyobj_ptr(wrapped);
+    return it;
+}
+
 static const rt_pybridge_ops_t pyb_ops_table = {
     .type_name = pyb_type_name,
     .type_obj = pyb_type_obj,
@@ -1657,6 +1748,13 @@ static const rt_pybridge_ops_t pyb_ops_table = {
     .issubclass = pyb_issubclass,
     .exc_match = pyb_exc_match,
     .dir_list = pyb_dir_list,
+    .to_int = pyb_to_int,
+    .to_float = pyb_to_float,
+    .to_index = pyb_to_index,
+    .callable = pyb_callable,
+    .divmod = pyb_divmod,
+    .round_val = pyb_round_val,
+    .reversed_iter = pyb_reversed_iter,
     .drain_dead = pyb_drain_dead,
     .shutdown = pyb_shutdown,
 };

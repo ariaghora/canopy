@@ -99,6 +99,9 @@ rt_iter rt_iter_reversed(rt_val x)
         if (obj_dunder_nm(x, rt_wk(RT_WK_REVERSED), NULL, 0, &rev)) return rt_val_iter(rev);
         rt_fail_fmt("TypeError", "'%s' object is not reversible", tag_name(x));
     }
+    case RT_T_PYOBJ:
+        if (rt_pybridge_ops) return rt_pybridge_ops->reversed_iter(x);
+        rt_fail("RuntimeError", "pybridge not initialized");
     default:
         rt_fail_fmt("TypeError", "'%s' object is not reversible", tag_name(x));
     }

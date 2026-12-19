@@ -300,6 +300,13 @@ typedef struct {
     rt_bool (*issubclass)(rt_val c, rt_val spec);
     rt_bool (*exc_match)(rt_val exc, rt_val spec);
     rt_val (*dir_list)(rt_val v);
+    rt_val (*to_int)(rt_val v);
+    rt_val (*to_float)(rt_val v);
+    rt_val (*to_index)(rt_val v);
+    rt_bool (*callable)(rt_val v);
+    rt_val (*divmod)(rt_val a, rt_val b);
+    rt_val (*round_val)(rt_val *args, int64_t nargs);
+    rt_iter (*reversed_iter)(rt_val v);
     void (*drain_dead)(void);
     void (*shutdown)(void);
 } rt_pybridge_ops_t;
