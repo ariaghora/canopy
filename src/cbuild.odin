@@ -364,7 +364,7 @@ queue_runtime_jobs :: proc(
 		args := make([dynamic]string)
 		append(&args, ..RT_CC_FLAGS[:])
 		for ext in active_ext {
-			ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs)
+			ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
 			append(&args, strings.concatenate({"-D", ext.define}))
 			append(&args, ..ef.cflags)
 			append(&ext_libs, ..ef.libs)
@@ -422,10 +422,13 @@ queue_runtime_jobs :: proc(
 	}
 	for ext in active_ext {
 		u := ext.unit
-		ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs)
+		ef := ext_resolve_pkg_flags(ext.pkg_name, ext.fallback_libs, ext.homebrew_pkg)
 		append(&ext_libs, ..ef.libs)
 		cc_flags := make([dynamic]string)
 		append(&cc_flags, ..RT_CC_FLAGS[:])
+		if ext.define != "" {
+			append(&cc_flags, strings.concatenate({"-D", ext.define}))
+		}
 		append(&cc_flags, ..ef.cflags)
 		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
 		append(&rt_objects, obj)

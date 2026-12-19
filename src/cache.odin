@@ -127,6 +127,7 @@ Ext_Rt_Unit :: struct {
 	define:        string,
 	pkg_name:      string,
 	fallback_libs: []string,
+	homebrew_pkg:  string,
 }
 
 EXT_RT_UNITS := [?]Ext_Rt_Unit {
@@ -144,6 +145,28 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		pkg_name      = "expat",
 		fallback_libs = {"-lexpat"},
 	},
+	{
+		unit          = {"rt_core_zlib", "rt_core_zlib.c", {"rt_core_zlib.c", "rt_core_zlib.inc"}},
+		native_mod    = "zlib",
+		define        = "CANOPY_WITH_ZLIB",
+		pkg_name      = "zlib",
+		fallback_libs = {"-lz"},
+	},
+	{
+		unit          = {"rt_core_bz2", "rt_core_bz2.c", {"rt_core_bz2.c", "rt_core_bz2.inc"}},
+		native_mod    = "_bz2",
+		define        = "CANOPY_WITH_BZ2",
+		pkg_name      = "bzip2",
+		fallback_libs = {"-lbz2"},
+	},
+	{
+		unit          = {"rt_core_lzma", "rt_core_lzma.c", {"rt_core_lzma.c", "rt_core_lzma.inc"}},
+		native_mod    = "_lzma",
+		define        = "CANOPY_WITH_LZMA",
+		pkg_name      = "liblzma",
+		fallback_libs = {"-llzma"},
+		homebrew_pkg  = "xz",
+	},
 }
 
 Ext_Lib_Flags :: struct {
@@ -151,8 +174,8 @@ Ext_Lib_Flags :: struct {
 	libs:   []string,
 }
 
-// Resolve compile and link flags for `pkg_name` via `pkg-config`, falling back to `fallback_libs`.
-ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string) -> Ext_Lib_Flags {
+// Resolve compile and link flags for `pkg_name` via `pkg-config`, falling back to Homebrew opt prefixes and `fallback_libs`.
+ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string, homebrew_pkg := "") -> Ext_Lib_Flags {
 	res := Ext_Lib_Flags{}
 	if state, out, _, err := os.process_exec(os.Process_Desc{command = {"pkg-config", "--cflags", pkg_name}}, context.allocator); err == nil && state.exit_code == 0 {
 		text := strings.trim_space(string(out))
@@ -167,7 +190,30 @@ ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string) -> Ext_
 		}
 	}
 	if len(res.libs) == 0 {
-		res.libs = fallback_libs
+		cflags := make([dynamic]string)
+		append(&cflags, ..res.cflags)
+		libs := make([dynamic]string)
+		if homebrew_pkg != "" {
+			prefixes := [?]string{"/opt/homebrew/opt", "/usr/local/opt"}
+			for pfx in prefixes {
+				inc := fmt.aprintf("%s/%s/include", pfx, homebrew_pkg)
+				lib := fmt.aprintf("%s/%s/lib", pfx, homebrew_pkg)
+				has_inc := os.is_dir(inc)
+				has_lib := os.is_dir(lib)
+				if has_inc && len(cflags) == 0 {
+					append(&cflags, strings.concatenate({"-I", inc}))
+				}
+				if has_lib {
+					append(&libs, strings.concatenate({"-L", lib}))
+				}
+				if has_inc || has_lib {
+					break
+				}
+			}
+		}
+		append(&libs, ..fallback_libs)
+		res.cflags = cflags[:]
+		res.libs = libs[:]
 	}
 	return res
 }

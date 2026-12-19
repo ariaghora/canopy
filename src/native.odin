@@ -622,6 +622,46 @@ NATIVE_MODULES := [?]Native_Module {
 			"code", "lineno", "offset", "codes", "messages",
 		},
 	},
+	{
+		name = "zlib",
+		exports = []string{
+			"DEFLATED", "DEF_BUF_SIZE", "DEF_MEM_LEVEL", "MAX_WBITS",
+			"ZLIB_RUNTIME_VERSION", "ZLIB_VERSION",
+			"Z_BEST_COMPRESSION", "Z_BEST_SPEED", "Z_BLOCK", "Z_DEFAULT_COMPRESSION",
+			"Z_DEFAULT_STRATEGY", "Z_FILTERED", "Z_FINISH", "Z_FIXED", "Z_FULL_FLUSH",
+			"Z_HUFFMAN_ONLY", "Z_NO_COMPRESSION", "Z_NO_FLUSH", "Z_PARTIAL_FLUSH",
+			"Z_RLE", "Z_SYNC_FLUSH", "Z_TREES",
+			"adler32", "adler32_combine", "compress", "compressobj",
+			"crc32", "crc32_combine", "decompress", "decompressobj", "error",
+		},
+		methods = []string{
+			"compress", "flush", "copy", "decompress",
+			"unused_data", "unconsumed_tail", "eof", "needs_input",
+		},
+		hidden = []string{"_ZlibDecompressor", "__doc__"},
+	},
+	{
+		name = "_bz2",
+		exports = []string{"BZ2Compressor", "BZ2Decompressor"},
+		methods = []string{"compress", "flush", "decompress", "eof", "needs_input", "unused_data"},
+		hidden = []string{"__doc__"},
+	},
+	{
+		name = "_lzma",
+		exports = []string{
+			"CHECK_CRC32", "CHECK_CRC64", "CHECK_ID_MAX", "CHECK_NONE", "CHECK_SHA256", "CHECK_UNKNOWN",
+			"FILTER_ARM", "FILTER_ARMTHUMB", "FILTER_DELTA", "FILTER_IA64",
+			"FILTER_LZMA1", "FILTER_LZMA2", "FILTER_POWERPC", "FILTER_SPARC", "FILTER_X86",
+			"FORMAT_ALONE", "FORMAT_AUTO", "FORMAT_RAW", "FORMAT_XZ",
+			"LZMACompressor", "LZMADecompressor", "LZMAError",
+			"MF_BT2", "MF_BT3", "MF_BT4", "MF_HC3", "MF_HC4",
+			"MODE_FAST", "MODE_NORMAL",
+			"PRESET_DEFAULT", "PRESET_EXTREME",
+			"is_check_supported",
+		},
+		methods = []string{"compress", "flush", "decompress", "check", "eof", "needs_input", "unused_data"},
+		hidden = []string{"_encode_filter_properties", "_decode_filter_properties", "__doc__"},
+	},
 }
 
 // A native class a program class may derive from: the C descriptor and the C struct whose bytes follow rt_obj in an instance.
