@@ -276,7 +276,7 @@ em_dir_zero :: proc(n: Node) -> string {
 	})
 	l := em_temp(TY_LIST, "rt_list_new()")
 	for e in entries {
-		lit := fmt.tprintf("rt_val_str(%s)", em_str_lit(intern(e.py_name)))
+		lit := fmt.tprintf("rt_val_str(%s)", em_str_lit_text(e.py_name))
 		if e.cond != "" {
 			em_ln("if (", e.cond, ") rt_list_append(", l, ", ", lit, ");")
 		} else {

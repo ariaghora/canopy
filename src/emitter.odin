@@ -17,31 +17,33 @@ import "core:strings"
 // skipped. Scratch strings live in context.temp_allocator, freed after each C function
 // (and after each module-level statement).
 
-em_out: strings.Builder
-em_ind: int
-em_tmp: int // temp counter of the C function being emitted
-em_comp_iter: bool // opening the loop of a comprehension clause: CPython evaluates a set display there as an ordinary display (not as a frozenset constant)
-em_append_aug: bool // lowering `x += v`: a `+` of strings or Values grows its left operand in place (rt_str_append / rt_val_append)
-em_append_target: string // C name of x while the value of `x = x + a + ...` is lowered, else ""
-em_append_last: string // the temp that holds the result of the last append of that chain, the left operand of the next `+`
-em_ret: Type_Id // return type of the C function being emitted
-em_cur_func: u32 // Func_Def node currently being emitted (0 at module level)
-em_ctx: [dynamic]Em_Ctx // the loops and `try` regions around the statement being emitted, innermost last
-em_sig_volatile: bool // em_signature declares the parameters volatile (the function has a `try`, so it calls setjmp)
-em_vol_temps: bool // the temporaries of the code being emitted are volatile too (a function or `main` with a `try`): GCC's -Wclobbered reports every non-volatile local that is live across setjmp
+@(thread_local) em_out: strings.Builder
+@(thread_local) em_ind: int
+@(thread_local) em_tmp: int // temp counter of the C function being emitted
+@(thread_local) em_comp_iter: bool // opening the loop of a comprehension clause: CPython evaluates a set display there as an ordinary display (not as a frozenset constant)
+@(thread_local) em_append_aug: bool // lowering `x += v`: a `+` of strings or Values grows its left operand in place (rt_str_append / rt_val_append)
+@(thread_local) em_append_target: string // C name of x while the value of `x = x + a + ...` is lowered, else ""
+@(thread_local) em_append_last: string // the temp that holds the result of the last append of that chain, the left operand of the next `+`
+@(thread_local) em_ret: Type_Id // return type of the C function being emitted
+@(thread_local) em_cur_func: u32 // Func_Def node currently being emitted (0 at module level)
+@(thread_local) em_ctx: [dynamic]Em_Ctx // the loops and `try` regions around the statement being emitted, innermost last
+@(thread_local) em_sig_volatile: bool // em_signature declares the parameters volatile (the function has a `try`, so it calls setjmp)
+@(thread_local) em_vol_temps: bool // the temporaries of the code being emitted are volatile too (a function or `main` with a `try`): GCC's -Wclobbered reports every non-volatile local that is live across setjmp
 
 // Set when a Value is stored into a number slot that allows only some tags: the prelude then defines em_check_num.
-em_need_check_num: bool
-em_cast_used: [dynamic]u32 // the classes whose cls_<C>_cast helper the code calls: emit_c defines exactly those (an unused static function is a -Wunused-function error under clang)
-em_cached_names: map[u32]int // interned attr name id -> index in canopy_nm[]
-em_cached_order: [dynamic]u32 // deterministic emission order of cached attr name slots
-em_aic_count: int // per-callsite attribute-load inline cache count (canopy_aic[])
-em_sic_count: int // per-callsite attribute-store inline cache count (canopy_sic[])
-em_cic_count: int // per-callsite method-call inline cache count (canopy_cic[])
-em_sbox_map: map[string]int // C literal body (inside RT_STR(...)) -> index in canopy_sbox[]
-em_sbox_order: [dynamic]string // deterministic emission order of canopy_sbox[] literals
-em_native_mods: map[string]bool // native core modules referenced by this program; main() registers only these
-em_mod_roots_owners: map[int]struct{} // module owners whose canopy_m<T>_roots is defined
+@(thread_local) em_need_check_num: bool
+@(thread_local) em_cast_used: [dynamic]u32 // the classes whose cls_<C>_cast helper the code calls: emit_c defines exactly those (an unused static function is a -Wunused-function error under clang)
+@(thread_local) em_cached_names: map[u32]int // interned attr name id -> index in canopy_nm[]
+@(thread_local) em_cached_order: [dynamic]u32 // deterministic emission order of cached attr name slots
+@(thread_local) em_aic_count: int // per-callsite attribute-load inline cache count (canopy_aic[])
+@(thread_local) em_sic_count: int // per-callsite attribute-store inline cache count (canopy_sic[])
+@(thread_local) em_cic_count: int // per-callsite method-call inline cache count (canopy_cic[])
+@(thread_local) em_sbox_map: map[string]int // C literal body (inside RT_STR(...)) -> index in canopy_sbox[]
+@(thread_local) em_sbox_order: [dynamic]string // deterministic emission order of canopy_sbox[] literals
+@(thread_local) em_native_mods: map[string]bool // native core modules referenced by this program; main() registers only these
+@(thread_local) em_mod_roots_owners: map[int]struct{} // module owners whose canopy_m<T>_roots is defined
+em_id_aiter: u32
+em_id_anext: u32
 em_progress_done: int
 em_progress_total: int
 
@@ -142,10 +144,7 @@ emit_c :: proc() -> string {
 			}
 		}
 	}
-	emf_bodies(stmts)
-	emf_thunks()
-	emc_bodies()
-	emc_thunks()
+	em_emit_bodies_and_thunks(stmts)
 
 	em_ret = TY_INVALID
 	em_init_reset()
@@ -488,6 +487,22 @@ emf_prepare :: proc() {
 	for inst in ck_insts {
 		if strings.has_prefix(inst.cname, "py_") {
 			em_sym_names[inst.cname[3:]] = {}
+		}
+	}
+	// Pre-populate read-only lookup caches before parallel emission starts.
+	em_id_aiter = intern("__aiter__")
+	em_id_anext = intern("__anext__")
+	for sym, sid in symbols {
+		if sym.kind == .Global || sym.kind == .Local || sym.kind == .Param {
+			_ = em_flag_name(u32(sid))
+		}
+	}
+	for mi in 0 ..< len(ld_modules) {
+		_ = ld_tag(mi)
+	}
+	if source_is_combined {
+		for u in source_units {
+			_ = ld_pos_is_lib_or_tp(u.base)
 		}
 	}
 }
@@ -1285,7 +1300,10 @@ em_float_lit :: proc(pos: u32, f: f64) -> string {
 // A constant of more than 3000 bytes is cut at code point boundaries into chunks joined by rt_str_concat: ISO C requires only
 // 4095 bytes of a string literal and -pedantic-errors -Woverlength-strings rejects a longer one (heapq's module docstring).
 em_str_lit :: proc(id: u32) -> string {
-	text := intern_get(id)
+	return em_str_lit_text(intern_get(id))
+}
+
+em_str_lit_text :: proc(text: string) -> string {
 	chunks: [dynamic]string
 	chunks.allocator = context.temp_allocator
 	sb: strings.Builder
@@ -1811,7 +1829,7 @@ em_function :: proc(fn: u32, cname := "") {
 	em_ln()
 }
 
-em_cbody_ns_sym: u32
+@(thread_local) em_cbody_ns_sym: u32
 
 Em_Dflt_Link :: struct {
 	cname: string,
@@ -2355,7 +2373,7 @@ Em_Range_Loop :: struct {
 	has_inner: bool, // another range loop opened inside this one
 }
 
-em_range_loops: [dynamic]Em_Range_Loop
+@(thread_local) em_range_loops: [dynamic]Em_Range_Loop
 
 // Loops whose text is at most this many bytes get the two copies of em_version_range_loop; a bigger body spends so long per item that the tag test does not matter.
 EM_RANGE_VERSION_MAX :: 3000
@@ -3721,13 +3739,13 @@ em_call :: proc(n: Node) -> string {
 		return "0"
 	case .Aiter:
 		a0 := em_box(em_lower(args[0]), nodes[args[0]].type)
-		return em_temp(TY_VALUE, fmt.tprintf("rt_val_call_method_nm(%s, %s, NULL, 0)", a0, emc_name(intern("__aiter__"))))
+		return em_temp(TY_VALUE, fmt.tprintf("rt_val_call_method_nm(%s, %s, NULL, 0)", a0, emc_name(em_id_aiter)))
 	case .Anext:
 		a0 := em_box(em_lower(args[0]), nodes[args[0]].type)
 		if len(args) == 2 {
 			_ = em_lower(args[1])
 		}
-		return em_temp(TY_VALUE, fmt.tprintf("rt_val_call_method_nm(%s, %s, NULL, 0)", a0, emc_name(intern("__anext__"))))
+		return em_temp(TY_VALUE, fmt.tprintf("rt_val_call_method_nm(%s, %s, NULL, 0)", a0, emc_name(em_id_anext)))
 	case .Cell_Del:
 		c := em_lower(args[0])
 		label := intern_get(nodes[args[1]].a)
@@ -5272,34 +5290,55 @@ emc_name :: proc(id: u32) -> string {
 		em_cached_names[id] = idx
 		append(&em_cached_order, id)
 	}
+	if em_par_mode {
+		em_par_has_patch = true
+		return fmt.tprintf("canopy_nm[\x01N%d\x02]", idx)
+	}
 	return fmt.tprintf("canopy_nm[%d]", idx)
 }
 
 em_alloc_aic :: proc() -> string {
 	idx := em_aic_count
 	em_aic_count += 1
+	if em_par_mode {
+		em_par_has_patch = true
+		return fmt.tprintf("&canopy_aic[\x01A%d\x02]", idx)
+	}
 	return fmt.tprintf("&canopy_aic[%d]", idx)
 }
 
 em_alloc_sic :: proc() -> string {
 	idx := em_sic_count
 	em_sic_count += 1
+	if em_par_mode {
+		em_par_has_patch = true
+		return fmt.tprintf("&canopy_sic[\x01I%d\x02]", idx)
+	}
 	return fmt.tprintf("&canopy_sic[%d]", idx)
 }
 
 em_alloc_cic :: proc() -> string {
 	idx := em_cic_count
 	em_cic_count += 1
+	if em_par_mode {
+		em_par_has_patch = true
+		return fmt.tprintf("&canopy_cic[\x01C%d\x02]", idx)
+	}
 	return fmt.tprintf("&canopy_cic[%d]", idx)
 }
 
 em_sbox_lit :: proc(lit: string) -> string {
 	idx, ok := em_sbox_map[lit]
 	if !ok {
-		owned := strings.clone(lit, vmem.arena_allocator(&c_arena))
+		alloc := context.allocator if em_par_mode else vmem.arena_allocator(&c_arena)
+		owned := strings.clone(lit, alloc)
 		idx = len(em_sbox_order)
 		em_sbox_map[owned] = idx
 		append(&em_sbox_order, owned)
+	}
+	if em_par_mode {
+		em_par_has_patch = true
+		return fmt.tprintf("rt_val_str_box(&canopy_sbox[\x01S%d\x02])", idx)
 	}
 	return fmt.tprintf("rt_val_str_box(&canopy_sbox[%d])", idx)
 }

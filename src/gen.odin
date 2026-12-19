@@ -31,7 +31,7 @@ Em_Gen :: struct {
 	restores: map[string]string, // and the statements that read them back at the resume label
 }
 
-em_gen: Em_Gen
+@(thread_local) em_gen: Em_Gen
 
 // The names (interned) of the generator defs that hold a parenthesised yield (set by the parser; a def is keyed by its name because the
 // checker copies a def per argument type, so node ids differ; a same-named def only costs frame temporaries). Their temporaries live in the
