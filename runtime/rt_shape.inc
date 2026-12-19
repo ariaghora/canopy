@@ -39,7 +39,7 @@ struct rt_shape {
     uint32_t nslots;
     int32_t slot_idx;
     uint8_t is_dict_mode;
-    uint8_t idx_state;         /* 0..3: lookup counter before building idx; 0xFF: idx built */
+    atomic_uchar idx_state;    /* 0..3: lookup counter before building idx; 0xFF: idx built */
     uint16_t edge_len;
     uint16_t edge_cap;
     uint16_t idx_cap;
@@ -105,13 +105,16 @@ static void shape_build_idx(rt_shape *sh)
     }
     sh->idx = tab;
     sh->idx_cap = cap;
-    sh->idx_state = 0xFFu;
+    RT_ATOMIC_STORE_REL(&sh->idx_state, (unsigned char)0xFFu);
 }
 
 static inline int32_t rt_shape_find(rt_shape *sh, const rt_name *name)
 {
     if (!sh || sh->nslots == 0u) return -1;
-    if (sh->idx_state == 0xFFu) {
+    unsigned char st = rt_mt_is_active()
+        ? (unsigned char)RT_ATOMIC_LOAD_ACQ(&sh->idx_state)
+        : (unsigned char)RT_ATOMIC_LOAD_RELAXED(&sh->idx_state);
+    if (st == 0xFFu) {
         uint64_t mask = (uint64_t)sh->idx_cap - 1u;
         uint64_t i = ntab_hash(name) & mask;
         for (;;) {
@@ -122,17 +125,37 @@ static inline int32_t rt_shape_find(rt_shape *sh, const rt_name *name)
         }
     }
     if (sh->nslots > 8u) {
-        if (++sh->idx_state >= 4u) {
-            shape_build_idx(sh);
-            if (sh->idx_state == 0xFFu) {
-                uint64_t mask = (uint64_t)sh->idx_cap - 1u;
-                uint64_t i = ntab_hash(name) & mask;
-                for (;;) {
-                    const rt_shape_idx_ent *e = &sh->idx[i];
-                    if (!e->name) return -1;
-                    if (e->name == name) return e->slot_idx;
-                    i = (i + 1u) & mask;
+        bool built = false;
+        if (rt_mt_is_active()) {
+            rt_lock_acquire(&rt_shape_lock);
+            unsigned char cur = (unsigned char)RT_ATOMIC_LOAD_RELAXED(&sh->idx_state);
+            if (cur == 0xFFu) {
+                built = true;
+            } else {
+                cur++;
+                RT_ATOMIC_STORE_RELAXED(&sh->idx_state, cur);
+                if (cur >= 4u) {
+                    shape_build_idx(sh);
+                    built = ((unsigned char)RT_ATOMIC_LOAD_RELAXED(&sh->idx_state) == 0xFFu);
                 }
+            }
+            rt_lock_release(&rt_shape_lock);
+        } else {
+            unsigned char cur = (unsigned char)(st + 1u);
+            RT_ATOMIC_STORE_RELAXED(&sh->idx_state, cur);
+            if (cur >= 4u) {
+                shape_build_idx(sh);
+                built = ((unsigned char)RT_ATOMIC_LOAD_RELAXED(&sh->idx_state) == 0xFFu);
+            }
+        }
+        if (built) {
+            uint64_t mask = (uint64_t)sh->idx_cap - 1u;
+            uint64_t i = ntab_hash(name) & mask;
+            for (;;) {
+                const rt_shape_idx_ent *e = &sh->idx[i];
+                if (!e->name) return -1;
+                if (e->name == name) return e->slot_idx;
+                i = (i + 1u) & mask;
             }
         }
     }
@@ -164,12 +187,19 @@ static rt_shape *rt_shape_transition(rt_shape *from, const rt_name *name)
 {
     if (!from) from = &rt_shape_root;
     if (from->is_dict_mode || from->nslots >= RT_SHAPE_MAX_SLOTS) return NULL;
-    if (from->child0_name == name) return from->child0;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&rt_shape_lock);
+    if (from->child0_name == name) {
+        rt_shape *r = from->child0;
+        if (mt) rt_lock_release(&rt_shape_lock);
+        return r;
+    }
     if (!from->child0) {
         rt_shape *child = shape_alloc_node(from, name);
-        if (!child) return NULL;
+        if (!child) { if (mt) rt_lock_release(&rt_shape_lock); return NULL; }
         from->child0_name = name;
         from->child0 = child;
+        if (mt) rt_lock_release(&rt_shape_lock);
         return child;
     }
     if (from->edge_cap) {
@@ -177,23 +207,28 @@ static rt_shape *rt_shape_transition(rt_shape *from, const rt_name *name)
         uint64_t i = ntab_hash(name) & mask;
         for (;;) {
             if (!from->edges[i].name) break;
-            if (from->edges[i].name == name) return from->edges[i].child;
+            if (from->edges[i].name == name) {
+                rt_shape *r = from->edges[i].child;
+                if (mt) rt_lock_release(&rt_shape_lock);
+                return r;
+            }
             i = (i + 1u) & mask;
         }
     }
     uint32_t max_br = (from == &rt_shape_root) ? RT_SHAPE_ROOT_MAX_BRANCH : RT_SHAPE_MAX_BRANCH;
-    if ((uint32_t)from->edge_len >= max_br) return NULL;
+    if ((uint32_t)from->edge_len >= max_br) { if (mt) rt_lock_release(&rt_shape_lock); return NULL; }
     if ((uint32_t)(from->edge_len + 1u) * 3u > (uint32_t)from->edge_cap * 2u) {
-        if (!shape_edges_grow(from)) return NULL;
+        if (!shape_edges_grow(from)) { if (mt) rt_lock_release(&rt_shape_lock); return NULL; }
     }
     rt_shape *child = shape_alloc_node(from, name);
-    if (!child) return NULL;
+    if (!child) { if (mt) rt_lock_release(&rt_shape_lock); return NULL; }
     uint64_t mask = (uint64_t)from->edge_cap - 1u;
     uint64_t i = ntab_hash(name) & mask;
     while (from->edges[i].name) i = (i + 1u) & mask;
     from->edges[i].name = name;
     from->edges[i].child = child;
     from->edge_len++;
+    if (mt) rt_lock_release(&rt_shape_lock);
     return child;
 }
 
@@ -255,8 +290,14 @@ static rt_shape_bag *rt_shape_bag_grow_put(rt_obj *ob, rt_shape_bag *old_bag, rt
 
 static rt_dict *shape_bag_to_dict(rt_obj *ob)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(ob);
     rt_shape_bag *bag = (rt_shape_bag *)ob->extra;
-    if (bag && shape_bag_is_dict(bag)) return shape_bag_dict(bag);
+    if (bag && shape_bag_is_dict(bag)) {
+        rt_dict *d = shape_bag_dict(bag);
+        if (mt) rt_obj_unlock(ob);
+        return d;
+    }
     rt_dict *d = rt_dict_new();
     if (bag && bag->shape->nslots > 0u) {
         const rt_name *names[RT_SHAPE_MAX_SLOTS];
@@ -268,33 +309,42 @@ static rt_dict *shape_bag_to_dict(rt_obj *ob)
     }
     ob->extra = shape_bag_new_dict(d);
     rt_gc_wb(ob);
+    if (mt) rt_obj_unlock(ob);
     return d;
 }
 
 rt_bool rt_obj_extra_get(const rt_obj *o, const rt_name *name, rt_val *out)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(o);
     const rt_shape_bag *bag = (const rt_shape_bag *)o->extra;
-    if (!bag) return false;
+    if (!bag) { if (mt) rt_obj_unlock(o); return false; }
     if (shape_bag_is_dict(bag)) {
+        rt_dict *d = shape_bag_dict(bag);
+        if (mt) rt_obj_unlock(o);
         rt_val tmp;
-        if (!dict_lookup_name(shape_bag_dict(bag), name, &tmp)) return false;
+        if (!dict_lookup_name(d, name, &tmp)) return false;
         if (out) *out = tmp;
         return true;
     }
     int32_t idx = rt_shape_find(bag->shape, name);
-    if (idx < 0) return false;
+    if (idx < 0) { if (mt) rt_obj_unlock(o); return false; }
     if (out) *out = bag->slots[idx];
+    if (mt) rt_obj_unlock(o);
     return true;
 }
 
 void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(o);
     rt_shape_bag *bag = (rt_shape_bag *)o->extra;
     if (!bag) {
         if (!(o->cls->ready & RT_CLS_MODULE)) {
             rt_shape *next = rt_shape_transition(&rt_shape_root, name);
             if (next) {
                 rt_shape_bag_grow_put(o, NULL, next, next->slot_idx, v);
+                if (mt) rt_obj_unlock(o);
                 return;
             }
         }
@@ -302,16 +352,20 @@ void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v)
         dict_set_name(d, name, v);
         o->extra = shape_bag_new_dict(d);
         rt_gc_wb(o);
+        if (mt) rt_obj_unlock(o);
         return;
     }
     if (shape_bag_is_dict(bag)) {
-        dict_set_name(shape_bag_dict(bag), name, v);
+        rt_dict *d = shape_bag_dict(bag);
+        if (mt) rt_obj_unlock(o);
+        dict_set_name(d, name, v);
         return;
     }
     int32_t idx = rt_shape_find(bag->shape, name);
     if (idx >= 0) {
         bag->slots[idx] = v;
         rt_gc_wb_val(bag, v);
+        if (mt) rt_obj_unlock(o);
         return;
     }
     rt_shape *next = rt_shape_transition(bag->shape, name);
@@ -321,36 +375,56 @@ void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v)
             bag->slots[nidx] = v;
             bag->shape = next;
             rt_gc_wb_val(bag, v);
+            if (mt) rt_obj_unlock(o);
             return;
         }
         rt_shape_bag_grow_put(o, bag, next, nidx, v);
+        if (mt) rt_obj_unlock(o);
         return;
     }
     rt_dict *d = shape_bag_to_dict(o);
+    if (mt) rt_obj_unlock(o);
     dict_set_name(d, name, v);
 }
 
 bool rt_obj_extra_del(rt_obj *o, const rt_name *name)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(o);
     rt_shape_bag *bag = (rt_shape_bag *)o->extra;
-    if (!bag) return false;
+    if (!bag) { if (mt) rt_obj_unlock(o); return false; }
     if (shape_bag_is_dict(bag)) {
-        return dict_delete_name(shape_bag_dict(bag), name);
+        rt_dict *d = shape_bag_dict(bag);
+        if (mt) rt_obj_unlock(o);
+        return dict_delete_name(d, name);
     }
-    if (rt_shape_find(bag->shape, name) < 0) return false;
+    if (rt_shape_find(bag->shape, name) < 0) { if (mt) rt_obj_unlock(o); return false; }
     rt_dict *d = shape_bag_to_dict(o);
+    if (mt) rt_obj_unlock(o);
     return dict_delete_name(d, name);
 }
 
 static void rt_obj_extra_copy(rt_obj *dst, const rt_obj *src)
 {
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(src);
     const rt_shape_bag *sbag = (const rt_shape_bag *)src->extra;
-    if (!sbag) return;
+    if (!sbag) { if (mt) rt_obj_unlock(src); return; }
     if (shape_bag_is_dict(sbag)) {
-        const rt_dict *sd = shape_bag_dict(sbag);
-        for (int64_t i = 0; i < sd->nent; i++) {
+        rt_dict *sd = shape_bag_dict(sbag);
+        if (mt) rt_obj_unlock(src);
+        if (mt) rt_obj_lock(sd);
+        int64_t n = sd->nent;
+        rt_val *ks = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+        rt_val *vs = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+        int64_t m = 0;
+        for (int64_t i = 0; i < n; i++) {
             rt_val k = sd->ent[i].key;
-            if (rt_val_is_str(k)) rt_obj_extra_put(dst, rt_name_intern(*rt_val_str_ptr(k)), sd->ent[i].value);
+            if (rt_val_is_str(k)) { ks[m] = k; vs[m] = sd->ent[i].value; m++; }
+        }
+        if (mt) rt_obj_unlock(sd);
+        for (int64_t i = 0; i < m; i++) {
+            rt_obj_extra_put(dst, rt_name_intern(*rt_val_str_ptr(ks[i])), vs[i]);
         }
         return;
     }
@@ -360,39 +434,72 @@ static void rt_obj_extra_copy(rt_obj *dst, const rt_obj *src)
     dbag->cap = cap;
     dbag->shape = sbag->shape;
     for (int64_t i = 0; i < cap; i++) dbag->slots[i] = sbag->slots[i];
+    if (mt) rt_obj_unlock(src);
+    if (mt) rt_obj_lock(dst);
     dst->extra = dbag;
     rt_gc_wb(dst);
+    if (mt) rt_obj_unlock(dst);
 }
 
 rt_str rt_obj_extra_ns_repr(const rt_obj *o)
 {
     rt_str out = rt_str_concat((rt_str){ o->cls->name, (int64_t)strlen(o->cls->name) }, RT_STR("("));
+    bool mt = rt_mt_is_active();
+    if (mt) rt_obj_lock(o);
     const rt_shape_bag *bag = (const rt_shape_bag *)o->extra;
     bool first = true;
     if (bag) {
         if (shape_bag_is_dict(bag)) {
-            const rt_dict *d = shape_bag_dict(bag);
-            for (int64_t i = 0; i < d->nent; i++) {
-                rt_val k = d->ent[i].key;
-                if (!rt_val_is_str(k)) continue;
-                if (!first) out = rt_str_concat(out, RT_STR(", "));
-                first = false;
-                out = rt_str_concat(out, *rt_val_str_ptr(k));
-                out = rt_str_concat(out, RT_STR("="));
-                out = rt_str_concat(out, rt_val_repr(d->ent[i].value));
+            rt_dict *d = shape_bag_dict(bag);
+            if (mt) rt_obj_unlock(o);
+            if (mt) {
+                rt_obj_lock(d);
+                int64_t n = d->nent;
+                rt_val *ks = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+                rt_val *vs = n > 0 ? rt_alloc_kind((size_t)n * sizeof(rt_val), RT_GCK_VALS) : NULL;
+                int64_t m = 0;
+                for (int64_t i = 0; i < n; i++) {
+                    rt_val k = d->ent[i].key;
+                    if (rt_val_is_str(k)) { ks[m] = k; vs[m] = d->ent[i].value; m++; }
+                }
+                rt_obj_unlock(d);
+                for (int64_t i = 0; i < m; i++) {
+                    if (!first) out = rt_str_concat(out, RT_STR(", "));
+                    first = false;
+                    out = rt_str_concat(out, *rt_val_str_ptr(ks[i]));
+                    out = rt_str_concat(out, RT_STR("="));
+                    out = rt_str_concat(out, rt_val_repr(vs[i]));
+                }
+            } else {
+                for (int64_t i = 0; i < d->nent; i++) {
+                    rt_val k = d->ent[i].key;
+                    if (!rt_val_is_str(k)) continue;
+                    if (!first) out = rt_str_concat(out, RT_STR(", "));
+                    first = false;
+                    out = rt_str_concat(out, *rt_val_str_ptr(k));
+                    out = rt_str_concat(out, RT_STR("="));
+                    out = rt_str_concat(out, rt_val_repr(d->ent[i].value));
+                }
             }
         } else if (bag->shape->nslots > 0u) {
             const rt_name *names[RT_SHAPE_MAX_SLOTS];
+            rt_val vals[RT_SHAPE_MAX_SLOTS];
             uint32_t n = bag->shape->nslots;
             shape_collect_names(bag->shape, names);
+            for (uint32_t i = 0; i < n; i++) vals[i] = bag->slots[i];
+            if (mt) rt_obj_unlock(o);
             for (uint32_t i = 0; i < n; i++) {
                 if (!first) out = rt_str_concat(out, RT_STR(", "));
                 first = false;
                 out = rt_str_concat(out, names[i]->s);
                 out = rt_str_concat(out, RT_STR("="));
-                out = rt_str_concat(out, rt_val_repr(bag->slots[i]));
+                out = rt_str_concat(out, rt_val_repr(vals[i]));
             }
+        } else {
+            if (mt) rt_obj_unlock(o);
         }
+    } else {
+        if (mt) rt_obj_unlock(o);
     }
     return rt_str_concat(out, RT_STR(")"));
 }

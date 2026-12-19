@@ -359,7 +359,10 @@ static void sock_parse_addr(int family, rt_val addr, struct sockaddr_storage *ou
             struct addrinfo *res = NULL;
             memset(&hints, 0, sizeof hints);
             hints.ai_family = AF_INET6;
+            rt_gc_detach_guard dg;
+            rt_gc_detach_enter(&dg);
             int rc = getaddrinfo(host, NULL, &hints, &res);
+            rt_gc_detach_leave(&dg);
             if (rc != 0) sock_raise_gaierror(rc);
             if (!res || res->ai_addrlen < (socklen_t)sizeof(struct sockaddr_in6)) {
                 if (res) freeaddrinfo(res);

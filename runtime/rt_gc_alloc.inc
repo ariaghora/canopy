@@ -475,15 +475,19 @@ static void (*gc_fin_runner)(rt_obj *o);
 void rt_gc_add_root_hook(void (*fn)(void))
 {
     if (!fn) return;
-    for (size_t i = 0; i < gc_nroot_hooks; i++) if (gc_root_hooks[i] == fn) return;
+    gc_lock();
+    for (size_t i = 0; i < gc_nroot_hooks; i++) if (gc_root_hooks[i] == fn) { gc_unlock(); return; }
     if (gc_nroot_hooks < GC_MAX_HOOKS) gc_root_hooks[gc_nroot_hooks++] = fn;
+    gc_unlock();
 }
 
 void rt_gc_add_sweep_hook(void (*fn)(void))
 {
     if (!fn) return;
-    for (size_t i = 0; i < gc_nsweep_hooks; i++) if (gc_sweep_hooks[i] == fn) return;
+    gc_lock();
+    for (size_t i = 0; i < gc_nsweep_hooks; i++) if (gc_sweep_hooks[i] == fn) { gc_unlock(); return; }
     if (gc_nsweep_hooks < GC_MAX_HOOKS) gc_sweep_hooks[gc_nsweep_hooks++] = fn;
+    gc_unlock();
 }
 
 void rt_gc_set_finalizer_runner(void (*fn)(rt_obj *o))
