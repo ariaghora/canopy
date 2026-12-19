@@ -1555,7 +1555,7 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     cache.mkdir(exist_ok=True)
     rt_copy = wd / "rt"
     shutil.copytree(ctx.runtime, rt_copy)
-    expected_units = len(list(rt_copy.glob("rt_*.c")))
+    expected_units = len([f for f in rt_copy.glob("rt_*.c") if f.stem not in EXT_UNITS and f.stem != "rt_pybridge"])
     exe = wd / "out.bin"
     cmd = ["env", f"CANOPY_CACHE_DIR={cache}", f"CANOPY_RUNTIME={rt_copy}", str(ctx.canopy), str(path), "-o", str(exe), "--cc", ctx.cc]
     # Cold build: compiles all split runtime TUs into cache.
