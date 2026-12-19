@@ -137,6 +137,16 @@ split_unstatic :: proc(line: string) -> string {
 	return line
 }
 
+split_is_droppable :: proc(it: Split_Item) -> bool {
+	if it.owner != 0 || it.kind == .Type || !strings.has_prefix(it.name, "py_") {
+		return false
+	}
+	return !strings.has_prefix(it.name, "py___canopy_") &&
+		!strings.has_prefix(it.name, "py___comp_") &&
+		!strings.has_prefix(it.name, "py___genexpr_") &&
+		!strings.has_prefix(it.name, "py___ge_")
+}
+
 split_add_decl :: proc(pool: ^[dynamic]Split_Decl, by_name: ^map[string][dynamic]int, seen: ^map[string]struct{}, name, text: string, droppable: bool) {
 	if text in seen^ {
 		return
@@ -441,8 +451,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 	owner_map := make(map[int][dynamic]int)
 	owner_map[0] = make([dynamic]int)
 	for it, idx in items {
-		droppable := it.owner == 0 && it.kind != .Type && strings.has_prefix(it.name, "py_") && !strings.has_prefix(it.name, "py___canopy_")
-		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, droppable)
+		split_add_decl(&pool, &by_name, &seen_decl, it.name, it.decl, split_is_droppable(it))
 		if it.kind == .Func || it.kind == .Var {
 			if it.owner not_in owner_map {
 				owner_map[it.owner] = make([dynamic]int)
