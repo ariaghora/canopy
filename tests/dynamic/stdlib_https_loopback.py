@@ -4,7 +4,6 @@ import os
 import socket
 import ssl
 import tempfile
-import threading
 import urllib.request
 
 CERT_PEM = """-----BEGIN CERTIFICATE-----
@@ -84,8 +83,13 @@ def main():
         srv.listen(8)
         port = srv.getsockname()[1]
 
-        th = threading.Thread(target=serve, args=(srv, sctx))
-        th.start()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                serve(srv, sctx)
+            finally:
+                os._exit(0)
+        srv.close()
 
         # 1. Direct ssl.SSLSocket loopback
         raw_cli = socket.create_connection(("127.0.0.1", port), timeout=5.0)
@@ -107,7 +111,8 @@ def main():
             ubody = uresp.read()
             print("urllib:", uresp.status, uresp.headers["X-Canopy-TLS"], ubody)
 
-        th.join(5.0)
+        _, status = os.waitpid(pid, 0)
+        assert status == 0
         print("OK")
     finally:
         for p in (cert_path, key_path):
