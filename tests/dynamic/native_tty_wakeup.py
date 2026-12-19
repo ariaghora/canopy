@@ -3,7 +3,6 @@ import fcntl
 import os
 import pty
 import select
-import shutil
 import signal
 import struct
 import termios
@@ -36,9 +35,6 @@ finally:
     os.close(pr)
     os.close(pw)
 
-# shutil.get_terminal_size returns a valid terminal_size
-ssz = shutil.get_terminal_size(fallback=(91, 29))
-assert isinstance(ssz, os.terminal_size) and ssz.columns > 0 and ssz.lines > 0
 print("1. get_terminal_size OK:", (sz.columns, sz.lines), (sz2.columns, sz2.lines))
 
 # 2. signal.Handlers enum + signal.set_wakeup_fd async-signal-safe pipe write

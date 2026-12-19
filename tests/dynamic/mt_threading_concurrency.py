@@ -88,7 +88,7 @@ cond_items = []
 
 def prim_worker(idx):
     tlocal.owner = f"t{idx}"
-    assert threading.current_thread() is not threading.main_thread()
+    assert threading.current_thread().ident != threading.main_thread().ident
     ev.wait(timeout=5.0)
     with sem:
         with rlk:
