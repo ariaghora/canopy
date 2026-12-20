@@ -4387,8 +4387,7 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 						ld_mod_computed_refl[cur] = true
 					} else {
 						ld_lib_computed_refl = true
-						is_self_or_cls := nodes[args[0]].kind == .Name && (intern_get(nodes[args[0]].a) == "self" || intern_get(nodes[args[0]].a) == "cls")
-						if ld_in_lib(ld_modules[cur].path) || is_self_or_cls {
+						if ld_in_lib(ld_modules[cur].path) {
 							ld_mod_computed_refl[cur] = true
 						}
 					}
@@ -4434,8 +4433,7 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				ld_mod_computed_refl[cur] = true
 			} else {
 				ld_lib_computed_refl = true
-				is_self_or_cls := nodes[nodes[callee.a].a].kind == .Name && (intern_get(nodes[nodes[callee.a].a].a) == "self" || intern_get(nodes[nodes[callee.a].a].a) == "cls")
-				if ld_in_lib(ld_modules[cur].path) || is_self_or_cls {
+				if ld_in_lib(ld_modules[cur].path) {
 					ld_mod_computed_refl[cur] = true
 				}
 			}
