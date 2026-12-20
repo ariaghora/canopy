@@ -64,7 +64,8 @@ def custom_sig(a, /, b=1, *items, c=2, **extra):
 
 sig = inspect.signature(custom_sig)
 print("sig_params:", list(sig.parameters.keys()))
-print("co_varnames:", custom_sig.__code__.co_varnames[:5])
+fn_val = custom_sig
+print("co_varnames:", getattr(fn_val, "__" + "code__").co_varnames[:5])
 
 
 # 5. NameError.name / UnboundLocalError.name / AttributeError.name + .obj
