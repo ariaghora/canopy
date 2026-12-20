@@ -66,6 +66,7 @@ Em_Saved_State :: struct {
 	append_last:      string,
 	ret:              Type_Id,
 	cur_func:         u32,
+	cur_func_leaf:    bool,
 	ctx:              [dynamic]Em_Ctx,
 	sig_volatile:     bool,
 	vol_temps:        bool,
@@ -98,6 +99,7 @@ em_save_state :: proc() -> Em_Saved_State {
 		append_last      = em_append_last,
 		ret              = em_ret,
 		cur_func         = em_cur_func,
+		cur_func_leaf    = em_cur_func_leaf,
 		ctx              = em_ctx,
 		sig_volatile     = em_sig_volatile,
 		vol_temps        = em_vol_temps,
@@ -130,6 +132,7 @@ em_restore_state :: proc(s: ^Em_Saved_State) {
 	em_append_last = s.append_last
 	em_ret = s.ret
 	em_cur_func = s.cur_func
+	em_cur_func_leaf = s.cur_func_leaf
 	em_ctx = s.ctx
 	em_sig_volatile = s.sig_volatile
 	em_vol_temps = s.vol_temps
@@ -205,6 +208,7 @@ em_par_emit_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 		em_append_last = ""
 		em_ret = TY_INVALID
 		em_cur_func = 0
+		em_cur_func_leaf = false
 		em_ctx = {}
 		em_sig_volatile = false
 		em_vol_temps = false

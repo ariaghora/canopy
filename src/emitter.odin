@@ -26,6 +26,7 @@ import "core:strings"
 @(thread_local) em_append_last: string // the temp that holds the result of the last append of that chain, the left operand of the next `+`
 @(thread_local) em_ret: Type_Id // return type of the C function being emitted
 @(thread_local) em_cur_func: u32 // Func_Def node currently being emitted (0 at module level)
+@(thread_local) em_cur_func_leaf: bool // true when em_cur_func is a provably non-recursive leaf (rt_enter/rt_leave elided)
 @(thread_local) em_ctx: [dynamic]Em_Ctx // the loops and `try` regions around the statement being emitted, innermost last
 @(thread_local) em_sig_volatile: bool // em_signature declares the parameters volatile (the function has a `try`, so it calls setjmp)
 @(thread_local) em_vol_temps: bool // the temporaries of the code being emitted are volatile too (a function or `main` with a `try`): GCC's -Wclobbered reports every non-volatile local that is live across setjmp
@@ -1900,6 +1901,45 @@ em_flag_name :: proc(symbol: u32) -> string {
 	}
 }
 
+// Whether `val` (of static type `vt`) is provably a non-GC-heap constant, so storing it into a module global
+// cannot create a root-to-GC-heap reference and needs no `rt_gc_mod_dirty*` write barrier.
+em_is_non_gc_val :: proc(val: string, vt: Type_Id) -> bool {
+	if vt != TY_INVALID {
+		#partial switch types[vt].kind {
+		case .None, .Bool, .Float:
+			return true
+		}
+	}
+	if val == "rt_val_none()" {
+		return true
+	}
+	if strings.has_prefix(val, "rt_val_str_box(&canopy_sbox[") {
+		return true
+	}
+	if strings.has_prefix(val, "rt_val_bool(") || strings.has_prefix(val, "rt_val_float(") || strings.has_prefix(val, "RT_STR(\"") || strings.has_prefix(val, "rt_pi(") {
+		return true
+	}
+	if strings.has_prefix(val, "rt_val_int(") && strings.has_suffix(val, ")") && len(val) <= 25 {
+		inner := val[len("rt_val_int("):len(val) - 1]
+		ok := len(inner) > 0
+		for k in 0 ..< len(inner) {
+			c := inner[k]
+			if k == 0 && c == '-' {
+				continue
+			}
+			if (c >= '0' && c <= '9') || c == 'L' {
+				continue
+			}
+			ok = false
+			break
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Assignment to a Name target; keeps the `py_x_set` flag of a variable that may be read unbound.
 em_store :: proc(target: u32, v: string, vt: Type_Id) {
 	tn := nodes[target]
@@ -1916,7 +1956,9 @@ em_store :: proc(target: u32, v: string, vt: Type_Id) {
 		#partial switch types[nt].kind {
 		case .None, .Bool, .Float:
 		case:
-			em_emit_mod_dirty(split_tag_owner(name), name, nt)
+			if !em_is_non_gc_val(val, vt) {
+				em_emit_mod_dirty(split_tag_owner(name), name, nt)
+			}
 		}
 	}
 	if tn.b != 0 {
@@ -2017,6 +2059,259 @@ em_signature :: proc(fn: u32, cname := "") -> string {
 	return strings.to_string(sb)
 }
 
+// Conservative allowlist proving a function body cannot re-enter Python code (directly, via dunders,
+// descriptors, iterators, or calls) and cannot overflow the C stack or delay MT GC safepoints.
+em_leaf_prim_type :: proc(t: Type_Id) -> bool {
+	if t == TY_INVALID {
+		return false
+	}
+	#partial switch types[t].kind {
+	case .None, .Bool, .Int, .Float, .Str, .Num:
+		return true
+	}
+	return false
+}
+
+em_leaf_truthy_type :: proc(t: Type_Id) -> bool {
+	if em_leaf_prim_type(t) {
+		return true
+	}
+	if t == TY_INVALID {
+		return false
+	}
+	#partial switch types[t].kind {
+	case .List, .Dict, .Tuple:
+		return true
+	}
+	return false
+}
+
+em_leaf_target :: proc(id: u32) -> bool {
+	nd := nodes[id]
+	#partial switch nd.kind {
+	case .Name:
+		return !(.Cls_Ns_Lookup in nd.flags) && nd.d != ATTR_MOD_GLOBAL
+	case .Tuple_Display, .List_Display:
+		for item in list_get(nd.a) {
+			if !em_leaf_target(item) {
+				return false
+			}
+		}
+		return true
+	case .Attribute:
+		return nd.d == ATTR_FIELD && em_is_leaf_node(nd.a)
+	}
+	return false
+}
+
+em_is_leaf_node :: proc(id: u32) -> bool {
+	if id == 0 {
+		return true
+	}
+	nd := nodes[id]
+	#partial switch nd.kind {
+	case .Pass, .Break, .Continue, .Import, .Import_From,
+	     .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
+		return true
+	case .Name:
+		return !(.Cls_Ns_Lookup in nd.flags) && nd.d != ATTR_MOD_GLOBAL
+	case .Expr_Stmt:
+		return em_is_leaf_node(nd.a)
+	case .Return:
+		return nd.a == 0 || em_is_leaf_node(nd.a)
+	case .Assign:
+		if !em_leaf_target(nd.a) || !em_is_leaf_node(nd.b) {
+			return false
+		}
+		if nd.c != 0 {
+			for t in list_get(nd.c) {
+				if !em_leaf_target(t) {
+					return false
+				}
+			}
+		}
+		return true
+	case .Ann_Assign:
+		return em_leaf_target(nd.a) && (nd.c == 0 || em_is_leaf_node(nd.c))
+	case .Unary:
+		if !em_is_leaf_node(nd.a) {
+			return false
+		}
+		if nd.op == .Not {
+			return em_leaf_truthy_type(nodes[nd.a].type)
+		}
+		return em_leaf_prim_type(nodes[nd.a].type) && types[nodes[nd.a].type].kind != .Str
+	case .Binary:
+		return em_leaf_prim_type(nodes[nd.a].type) && em_leaf_prim_type(nodes[nd.b].type) &&
+			em_is_leaf_node(nd.a) && em_is_leaf_node(nd.b)
+	case .Bool_Op:
+		for item in list_get(nd.a) {
+			if !em_leaf_truthy_type(nodes[item].type) || !em_is_leaf_node(item) {
+				return false
+			}
+		}
+		return true
+	case .Compare:
+		if !em_is_leaf_node(nd.a) {
+			return false
+		}
+		pairs := list_get(nd.b)
+		lhs_t := nodes[nd.a].type
+		for k := 0; k < len(pairs); k += 2 {
+			op := Op(pairs[k])
+			rhs := pairs[k + 1]
+			if !em_is_leaf_node(rhs) {
+				return false
+			}
+			if op != .Is && op != .Is_Not {
+				if !em_leaf_prim_type(lhs_t) || !em_leaf_prim_type(nodes[rhs].type) {
+					return false
+				}
+			}
+			lhs_t = nodes[rhs].type
+		}
+		return true
+	case .If_Exp:
+		return em_leaf_truthy_type(nodes[nd.a].type) &&
+			em_is_leaf_node(nd.a) && em_is_leaf_node(nd.b) && em_is_leaf_node(nd.c)
+	case .If:
+		if !em_leaf_truthy_type(nodes[nd.a].type) || !em_is_leaf_node(nd.a) {
+			return false
+		}
+		for s in list_get(nd.b) {
+			if !em_is_leaf_node(s) {
+				return false
+			}
+		}
+		for s in list_get(nd.c) {
+			if !em_is_leaf_node(s) {
+				return false
+			}
+		}
+		return true
+	case .While:
+		if native_thread_used || !em_leaf_truthy_type(nodes[nd.a].type) || !em_is_leaf_node(nd.a) {
+			return false
+		}
+		for s in list_get(nd.b) {
+			if !em_is_leaf_node(s) {
+				return false
+			}
+		}
+		for s in list_get(nd.c) {
+			if !em_is_leaf_node(s) {
+				return false
+			}
+		}
+		return true
+	case .List_Display, .Tuple_Display:
+		for item in list_get(nd.a) {
+			if nodes[item].kind == .Starred || !em_is_leaf_node(item) {
+				return false
+			}
+		}
+		return true
+	case .Dict_Display:
+		words := list_get(nd.a)
+		for k := 0; k < len(words); k += 2 {
+			if is_dict_unpack_key(words[k]) {
+				return false
+			}
+			if !em_leaf_prim_type(nodes[words[k]].type) {
+				return false
+			}
+			if !em_is_leaf_node(words[k]) || !em_is_leaf_node(words[k + 1]) {
+				return false
+			}
+		}
+		return true
+	case .Attribute:
+		return nd.d == ATTR_FIELD && em_is_leaf_node(nd.a)
+	case .Subscript:
+		if !em_is_leaf_node(nd.a) || !em_is_leaf_node(nd.b) {
+			return false
+		}
+		ot := nodes[nd.a].type
+		it := nodes[nd.b].type
+		if ot == TY_INVALID || it == TY_INVALID {
+			return false
+		}
+		#partial switch types[ot].kind {
+		case .Str, .List, .Tuple:
+			return types[it].kind == .Int || types[it].kind == .Bool
+		case .Dict:
+			return em_leaf_prim_type(it)
+		}
+		return false
+	case .Raise:
+		if nd.b != 0 {
+			return false
+		}
+		if nd.a == 0 {
+			return true
+		}
+		rn := nodes[nd.a]
+		return rn.kind == .Name && rn.b != 0 && symbols[rn.b].kind == .Builtin && symbols[rn.b].builtin == .Exc_Class
+	case .Call:
+		if .Bad_Arity in nd.flags || nd.c != 0 {
+			return false
+		}
+		args := list_get(nd.b)
+		for a in args {
+			if nodes[a].kind == .Starred || !em_is_leaf_node(a) {
+				return false
+			}
+		}
+		#partial switch nd.builtin {
+		case .Len:
+			if len(args) != 1 || nodes[args[0]].type == TY_INVALID {
+				return false
+			}
+			#partial switch types[nodes[args[0]].type].kind {
+			case .Str, .List, .Dict, .Tuple:
+				return true
+			}
+		case .Abs:
+			if len(args) == 1 && em_leaf_prim_type(nodes[args[0]].type) && types[nodes[args[0]].type].kind != .Str {
+				return true
+			}
+		case .Bool:
+			if len(args) == 0 || (len(args) == 1 && em_leaf_truthy_type(nodes[args[0]].type)) {
+				return true
+			}
+		case .Ord:
+			if len(args) == 1 && nodes[args[0]].type != TY_INVALID && types[nodes[args[0]].type].kind == .Str {
+				return true
+			}
+		case .Chr:
+			if len(args) == 1 && nodes[args[0]].type != TY_INVALID && (types[nodes[args[0]].type].kind == .Int || types[nodes[args[0]].type].kind == .Bool) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+em_is_leaf_func :: proc(fn: u32) -> bool {
+	n := nodes[fn]
+	if .Generator in n.flags || .Coroutine in n.flags || .Async_Gen in n.flags {
+		return false
+	}
+	if em_has_try(n.c) {
+		return false
+	}
+	if locals, ok := em_func_locals[fn]; ok && len(locals) > 32 {
+		return false
+	}
+	for s in list_get(n.c) {
+		if !em_is_leaf_node(s) {
+			return false
+		}
+	}
+	return true
+}
+
 em_function :: proc(fn: u32, cname := "") {
 	if .Generator in nodes[fn].flags {
 		emg_function(fn, cname)
@@ -2029,11 +2324,14 @@ em_function :: proc(fn: u32, cname := "") {
 	em_cur_func = fn
 	em_sig_volatile = em_has_try(n.c)
 	em_vol_temps = em_sig_volatile
+	em_cur_func_leaf = em_is_leaf_func(fn)
 	em_ln(em_signature(fn, cname), " {")
 	vol := "volatile " if em_sig_volatile else ""
 	em_sig_volatile = false
 	em_ind = 1
-	em_ln("rt_enter();")
+	if !em_cur_func_leaf {
+		em_ln("rt_enter();")
+	}
 	params := list_get(n.b)
 	em_cbody_ns_sym = 0
 	for p_idx in 0 ..< len(params) / 3 {
@@ -2082,14 +2380,19 @@ em_function :: proc(fn: u32, cname := "") {
 	em_vol_temps = false
 	#partial switch types[ft.a].kind {
 	case .None:
-		em_ln("rt_leave();")
+		if !em_cur_func_leaf {
+			em_ln("rt_leave();")
+		}
 	case .Value:
 		// a function returning a Value may fall off its end: that returns None
-		em_ln("rt_leave();")
+		if !em_cur_func_leaf {
+			em_ln("rt_leave();")
+		}
 		em_ln("return rt_val_none();")
 	case:
 		em_ln("rt_unreachable();")
 	}
+	em_cur_func_leaf = false
 	em_ind = 0
 	em_ln("}")
 	em_ln()
@@ -4579,7 +4882,9 @@ em_leave :: proc(action: Em_Action, rv: string) {
 		em_ln("return 0;")
 		return
 	}
-	em_ln("rt_leave();")
+	if !em_cur_func_leaf {
+		em_ln("rt_leave();")
+	}
 	if rv == "" {
 		em_ln("return;")
 	} else {
@@ -4946,7 +5251,9 @@ em_stmt :: proc(i: u32) {
 			return
 		}
 		if n.a == 0 {
-			em_ln("rt_leave();")
+			if !em_cur_func_leaf {
+				em_ln("rt_leave();")
+			}
 			if types[em_ret].kind == .Value {
 				em_ln("return rt_val_none();")
 			} else {
@@ -4956,7 +5263,9 @@ em_stmt :: proc(i: u32) {
 		}
 		v := em_lower(n.a)
 		vt := nodes[n.a].type
-		em_ln("rt_leave();")
+		if !em_cur_func_leaf {
+			em_ln("rt_leave();")
+		}
 		if types[vt].kind == .None && types[em_ret].kind == .None {
 			em_ln("return;")
 		} else {

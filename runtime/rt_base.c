@@ -686,6 +686,31 @@ void rt_recursion_fail(void)
 }
 
 void rt_unreachable(void) { rt_fail("SystemError", "reached unreachable code"); }
+
+void rt_enter_mt(void)
+{
+    char probe;
+    rt_thread_state *ts;
+    if (!RT_ATOMIC_LOAD_RELAXED(&rt_mt_active)) {
+        ts = &rt_main_tls;
+    } else {
+        if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow();
+        ts = rt_tls_slot;
+        if (!ts) ts = &rt_main_tls;
+    }
+    if (++ts->depth > RT_RECURSION_LIMIT) rt_recursion_fail();
+    if ((uintptr_t)&probe < ts->stack_floor) rt_recursion_fail();
+}
+
+void rt_leave_mt(void)
+{
+    if (!RT_ATOMIC_LOAD_RELAXED(&rt_mt_active)) {
+        --rt_main_tls.depth;
+        return;
+    }
+    rt_thread_state *ts = rt_tls_slot;
+    --(ts ? ts : &rt_main_tls)->depth;
+}
 void rt_assert_fail(void) { rt_fail("AssertionError", ""); }
 
 void rt_unbound(const char *name)

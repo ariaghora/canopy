@@ -463,27 +463,24 @@ static inline rt_val rt_active_exc(void)
     return rt_val_none();
 }
 
+void rt_enter_mt(void);
+void rt_leave_mt(void);
+#ifdef RT_SINGLE_THREADED
 static inline void rt_enter(void)
 {
     char probe;                                 /* the address of a local stands in for the stack pointer */
-    rt_thread_state *ts;
-    if (!rt_mt_is_active()) {
-        ts = &rt_main_tls;
-    } else {
-        if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_stw_req)) rt_gc_safepoint_slow();
-        ts = rt_tls_slot;
-        if (!ts) ts = &rt_main_tls;
-    }
-    if (++ts->depth > RT_RECURSION_LIMIT) rt_recursion_fail();
+    if (++rt_main_tls.depth > RT_RECURSION_LIMIT) rt_recursion_fail();
     /* a function with a huge frame must raise RecursionError, not overflow the C stack */
-    if ((uintptr_t)&probe < ts->stack_floor) rt_recursion_fail();
+    if ((uintptr_t)&probe < rt_main_tls.stack_floor) rt_recursion_fail();
 }
 static inline void rt_leave(void)
 {
-    if (!rt_mt_is_active()) { --rt_main_tls.depth; return; }
-    rt_thread_state *ts = rt_tls_slot;
-    --(ts ? ts : &rt_main_tls)->depth;
+    --rt_main_tls.depth;
 }
+#else
+static inline void rt_enter(void) { rt_enter_mt(); }
+static inline void rt_leave(void) { rt_leave_mt(); }
+#endif
 static inline void rt_nest_enter(void)
 {
     char probe;
