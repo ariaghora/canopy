@@ -2145,12 +2145,8 @@ em_is_leaf_node :: proc(id: u32) -> bool {
 		return em_leaf_prim_type(nodes[nd.a].type) && em_leaf_prim_type(nodes[nd.b].type) &&
 			em_is_leaf_node(nd.a) && em_is_leaf_node(nd.b)
 	case .Bool_Op:
-		for item in list_get(nd.a) {
-			if !em_leaf_truthy_type(nodes[item].type) || !em_is_leaf_node(item) {
-				return false
-			}
-		}
-		return true
+		return em_leaf_truthy_type(nodes[nd.a].type) && em_leaf_truthy_type(nodes[nd.b].type) &&
+			em_is_leaf_node(nd.a) && em_is_leaf_node(nd.b)
 	case .Compare:
 		if !em_is_leaf_node(nd.a) {
 			return false
@@ -2190,15 +2186,10 @@ em_is_leaf_node :: proc(id: u32) -> bool {
 		}
 		return true
 	case .While:
-		if native_thread_used || !em_leaf_truthy_type(nodes[nd.a].type) || !em_is_leaf_node(nd.a) {
+		if native_thread_used || nd.c != 0 || !em_leaf_truthy_type(nodes[nd.a].type) || !em_is_leaf_node(nd.a) {
 			return false
 		}
 		for s in list_get(nd.b) {
-			if !em_is_leaf_node(s) {
-				return false
-			}
-		}
-		for s in list_get(nd.c) {
 			if !em_is_leaf_node(s) {
 				return false
 			}
