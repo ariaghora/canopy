@@ -748,6 +748,12 @@ NATIVE_MODULES := [?]Native_Module {
 		exports = []string{},
 		hidden = []string{"_get_proxy_settings", "_get_proxies", "__doc__"},
 	},
+	{
+		name = "_functools",
+		exports = []string{"partial", "reduce", "cmp_to_key", "_lru_cache_wrapper", "Placeholder", "_PlaceholderType"},
+		methods = []string{"cache_info", "cache_clear", "cache_parameters", "func", "args", "keywords", "obj"},
+		hidden = []string{"__doc__"},
+	},
 }
 
 // A native class a program class may derive from: the C descriptor and the C struct whose bytes follow rt_obj in an instance.
@@ -770,6 +776,7 @@ NATIVE_BASES := [?]Native_Base {
 	{module = "_ast", name = "AST", c_class = "rt_nc__ast_AST", c_struct = ""},
 	{module = "_socket", name = "socket", c_class = "rt_nc__socket_socket", c_struct = "rt_socket_obj"},
 	{module = "_ssl", name = "_SSLContext", c_class = "rt_nc__ssl__SSLContext", c_struct = "rt_ssl_ctx_obj"},
+	{module = "_functools", name = "partial", c_class = "rt_nc__functools_partial", c_struct = "rt_partial_obj"},
 }
 
 native_hidden:  map[u32]u32 // hidden alias name -> interned module name (made by native_desugar_imports, installed again every checker round)
