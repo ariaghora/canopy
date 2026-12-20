@@ -44,15 +44,24 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
         gc_rem_large_len = 0;
         gc_rem_large_overflow = 0;
     }
-    gc_prepare_large_sorted(is_major);
+    gc_prepare_large_for_gc(is_major);
     if (is_major || !gc_flat_complete || gc_flat_need_rebuild) {
         gc_prepare_flat_map();
         gc_flat_need_rebuild = 0;
     }
+    uintptr_t ylmin = UINTPTR_MAX, ylmax = 0;
+    if (!is_major && gc_young_large_len > 0) {
+        ylmin = (uintptr_t)(gc_young_large[0] + 1);
+        for (size_t i = 0; i < gc_young_large_len; i++) {
+            gc_large *l = gc_young_large[i];
+            uintptr_t le = (uintptr_t)(l + 1) + l->h.size;
+            if (le > ylmax) ylmax = le;
+        }
+    }
     if (!is_major && gc_flat_complete && gc_minor_fbits) {
         size_t fwords = ((gc_flat_span >> GC_PAGE_SHIFT) + 63u) >> 6;
         for (size_t i = 0; i < fwords; i++) RT_ATOMIC_STORE_RELAXED(&gc_minor_fbits[i], 0ULL);
-        uintptr_t mmin = UINTPTR_MAX, mmax = 0;
+        uintptr_t mmin = ylmin, mmax = ylmax;
         if (gc_dirty_overflow) {
             for (gc_page *p = gc_all_pages; p; p = p->h.next_all) {
                 if (!p->h.alloc_dirty) continue;
@@ -70,46 +79,28 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
                 if ((uintptr_t)p->h.end > mmax) mmax = (uintptr_t)p->h.end;
             }
         }
-        uintptr_t lmin = UINTPTR_MAX, lmax = 0;
-        gc_young_large_len = 0;
-        for (size_t i = 0; i < gc_large_sorted_len; i++) {
-            gc_large *l = gc_large_sorted[i];
-            if (l->h.mark) continue;
-            if (gc_young_large_len == gc_young_large_cap) {
-                size_t nc = gc_young_large_cap ? gc_young_large_cap * 2 : 32;
-                gc_large **nr = realloc(gc_young_large, nc * sizeof *nr);
-                if (nr) { gc_young_large = nr; gc_young_large_cap = nc; }
-            }
-            if (gc_young_large_len < gc_young_large_cap) {
-                gc_young_large[gc_young_large_len++] = l;
-            }
-            uintptr_t lb = (uintptr_t)(l + 1);
-            uintptr_t le = lb + l->h.size;
-            if (lb < lmin) lmin = lb;
-            if (le > lmax) lmax = le;
-            if (lb < mmin) mmin = lb;
-            if (le > mmax) mmax = le;
-        }
         gc_mark_fbits = gc_minor_fbits;
         gc_mark_min = mmin;
         gc_mark_max = mmax;
-        gc_mark_lmin = lmin;
-        gc_mark_lmax = lmax;
-        if (gc_young_large_len == 0 || gc_young_large_len < gc_young_large_cap || gc_young_large_len == gc_large_sorted_len) {
-            gc_mark_large_arr = gc_young_large;
-            gc_mark_large_len = gc_young_large_len;
-        } else {
-            gc_mark_large_arr = gc_large_sorted;
-            gc_mark_large_len = gc_large_sorted_len;
-        }
+        gc_mark_lmin = ylmin;
+        gc_mark_lmax = ylmax;
+        gc_mark_large_arr = gc_young_large;
+        gc_mark_large_len = gc_young_large_len;
     } else {
         gc_mark_fbits = gc_flat_bits;
         gc_mark_min = gc_min_addr;
         gc_mark_max = gc_max_addr;
-        gc_mark_lmin = gc_large_min;
-        gc_mark_lmax = gc_large_max;
-        gc_mark_large_arr = gc_large_sorted;
-        gc_mark_large_len = gc_large_sorted_len;
+        if (is_major) {
+            gc_mark_lmin = gc_large_min;
+            gc_mark_lmax = gc_large_max;
+            gc_mark_large_arr = gc_old_large_sorted;
+            gc_mark_large_len = gc_old_large_len;
+        } else {
+            gc_mark_lmin = ylmin;
+            gc_mark_lmax = ylmax;
+            gc_mark_large_arr = gc_young_large;
+            gc_mark_large_len = gc_young_large_len;
+        }
     }
     gc_prepare_pq();
     gc_mark_overflow = 0;
@@ -119,7 +110,36 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     if (!is_major) {
         gc_scan_ctx rctx;
         gc_init_scan_ctx(&rctx);
-        if (rctx.span != 0u) gc_scan_remembered(&rctx);
+        if (rctx.span != 0u) {
+            gc_scan_remembered(&rctx);
+        } else {
+            for (size_t i = 0; i < gc_rem_pages_len; i++) {
+                gc_page *p = gc_rem_pages[i];
+                p->h.dirty_cards = 0;
+                RT_ATOMIC_STORE_RELAXED(&p->h.wb_skip, (p->h.pool == 0 && p->h.has_old) ? 0ULL : ~0ULL);
+                p->h.on_rem = 0;
+            }
+            gc_rem_pages_len = 0;
+            if (gc_rem_large_overflow) {
+                for (size_t i = 0; i < gc_old_large_len; i++) {
+                    gc_large *l = gc_old_large_sorted[i];
+                    if (l->h.wb.mark && !l->h.wb.atomic && l->h.wb.kind != RT_GCK_CONSERVATIVE) {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, 0ULL);
+                    }
+                    l->h.wb.on_rem = 0;
+                }
+                gc_rem_large_overflow = 0;
+            } else {
+                for (size_t i = 0; i < gc_rem_large_len; i++) {
+                    gc_large *l = gc_rem_large[i];
+                    if (l->h.wb.mark && !l->h.wb.atomic && l->h.wb.kind != RT_GCK_CONSERVATIVE) {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, 0ULL);
+                    }
+                    l->h.wb.on_rem = 0;
+                }
+            }
+            gc_rem_large_len = 0;
+        }
     }
     /* Mark from saved registers, caller stack (all live threads), and per-thread roots */
     rt_thread_state *self_ts = rt_tls_get();
@@ -195,7 +215,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
 
     /* Phase 4: sweep small pages and large objects */
     gc_cons_old_len = 0;
-    gc_cons_large_len = 0;
+    if (is_major) gc_cons_large_len = 0;
     gc_dirty_pages_len = 0;
     gc_dirty_overflow = 0;
     gc_page *high_tail[GC_NPOOLS][GC_NCLASSES];
@@ -299,39 +319,144 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     }
     if (freed_pages > 0 && !gc_flat_complete) gc_pdir_rebuild(64);
 
-    uintptr_t new_lmin = UINTPTR_MAX, new_lmax = 0;
-    uintptr_t new_old_lmin = UINTPTR_MAX, new_old_lmax = 0;
-    size_t freed_large = 0;
-    gc_large **lp = &gc_large_list;
-    while (*lp) {
-        gc_large *l = *lp;
-        if (!l->h.mark) {
-            *lp = l->h.next;
-            gc_nlarge--;
-            freed_large++;
-            free(l);
-        } else {
-            l->h.dirty_cards = 0;
-            uintptr_t base = (uintptr_t)(l + 1);
-            uintptr_t end = base + l->h.size;
-            if (!l->h.atomic) {
-                if (l->h.kind == RT_GCK_CONSERVATIVE) {
-                    gc_cons_large_push(l);
+    if (is_major) {
+        gc_old_large_bytes = 0;
+        gc_old_lmin = UINTPTR_MAX;
+        gc_old_lmax = 0;
+        gc_old_any_lmin = UINTPTR_MAX;
+        gc_old_any_lmax = 0;
+        memset(gc_old_lbits, 0, sizeof gc_old_lbits);
+        size_t keep = 0;
+        for (size_t i = 0; i < gc_old_large_len; i++) {
+            gc_large *l = gc_old_large_sorted[i];
+            if (!l->h.wb.mark) {
+                free(l);
+            } else {
+                gc_old_large_sorted[keep++] = l;
+                l->h.wb.on_rem = 0;
+                uintptr_t base = (uintptr_t)(l + 1);
+                uintptr_t end = base + l->h.size;
+                if (!l->h.wb.atomic) {
+                    if (l->h.wb.kind == RT_GCK_CONSERVATIVE) {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+                        gc_cons_large_push(l);
+                    } else {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, 0ULL);
+                        if (base < gc_old_lmin) gc_old_lmin = base;
+                        if (end > gc_old_lmax) gc_old_lmax = end;
+                        gc_old_lbits_add(base, l->h.size);
+                    }
                 } else {
-                    if (base < new_old_lmin) new_old_lmin = base;
-                    if (end > new_old_lmax) new_old_lmax = end;
+                    RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
                 }
+                gc_old_large_bytes += l->h.size;
+                if (base < gc_old_any_lmin) gc_old_any_lmin = base;
+                if (end > gc_old_any_lmax) gc_old_any_lmax = end;
             }
-            live_bytes += l->h.size;
-            if (base < new_lmin) new_lmin = base;
-            if (end > new_lmax) new_lmax = end;
-            if (base < new_min) new_min = base;
-            if (end > new_max) new_max = end;
-            lp = &l->h.next;
         }
+        gc_old_large_len = keep;
+        gc_large **lp = &gc_young_large_list;
+        while (*lp) {
+            gc_large *l = *lp;
+            if (!l->h.wb.mark) {
+                *lp = l->h.next;
+                gc_nyoung_large--;
+                free(l);
+            } else {
+                l->h.wb.on_rem = 0;
+                RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, (!l->h.wb.atomic && l->h.wb.kind != RT_GCK_CONSERVATIVE) ? 0ULL : ~0ULL);
+                uintptr_t base = (uintptr_t)(l + 1);
+                uintptr_t end = base + l->h.size;
+                if (!l->h.wb.atomic) {
+                    if (l->h.wb.kind == RT_GCK_CONSERVATIVE) gc_cons_large_push(l);
+                    else {
+                        if (base < gc_old_lmin) gc_old_lmin = base;
+                        if (end > gc_old_lmax) gc_old_lmax = end;
+                        gc_old_lbits_add(base, l->h.size);
+                    }
+                }
+                gc_old_large_bytes += l->h.size;
+                if (base < gc_old_any_lmin) gc_old_any_lmin = base;
+                if (end > gc_old_any_lmax) gc_old_any_lmax = end;
+                lp = &l->h.next;
+            }
+        }
+        gc_nlarge = gc_old_large_len + gc_nyoung_large;
+    } else if (gc_young_large_len == gc_nyoung_large) {
+        size_t promoted = 0;
+        for (size_t i = 0; i < gc_young_large_len; i++) {
+            gc_large *l = gc_young_large[i];
+            if (!l->h.wb.mark) {
+                free(l);
+            } else {
+                gc_young_large[promoted++] = l;
+                l->h.wb.on_rem = 0;
+                uintptr_t base = (uintptr_t)(l + 1);
+                uintptr_t end = base + l->h.size;
+                if (!l->h.wb.atomic) {
+                    if (l->h.wb.kind == RT_GCK_CONSERVATIVE) {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+                        gc_cons_large_push(l);
+                    } else {
+                        RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, 0ULL);
+                        if (base < gc_old_lmin) gc_old_lmin = base;
+                        if (end > gc_old_lmax) gc_old_lmax = end;
+                        gc_old_lbits_add(base, l->h.size);
+                    }
+                } else {
+                    RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+                }
+                gc_old_large_bytes += l->h.size;
+                if (base < gc_old_any_lmin) gc_old_any_lmin = base;
+                if (end > gc_old_any_lmax) gc_old_any_lmax = end;
+            }
+        }
+        gc_young_large_list = NULL;
+        gc_nyoung_large = 0;
+        gc_young_large_len = 0;
+        if (promoted > 0 && !gc_merge_large_into_old(gc_young_large, promoted)) {
+            for (size_t i = promoted; i > 0; i--) {
+                gc_young_large[i - 1u]->h.next = gc_young_large_list;
+                gc_young_large_list = gc_young_large[i - 1u];
+                gc_nyoung_large++;
+            }
+        }
+        gc_nlarge = gc_old_large_len + gc_nyoung_large;
+    } else {
+        gc_large **lp = &gc_young_large_list;
+        while (*lp) {
+            gc_large *l = *lp;
+            if (!l->h.wb.mark) {
+                *lp = l->h.next;
+                gc_nyoung_large--;
+                free(l);
+            } else {
+                l->h.wb.on_rem = 0;
+                RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, (!l->h.wb.atomic && l->h.wb.kind != RT_GCK_CONSERVATIVE) ? 0ULL : ~0ULL);
+                uintptr_t base = (uintptr_t)(l + 1);
+                uintptr_t end = base + l->h.size;
+                if (!l->h.wb.atomic) {
+                    if (l->h.wb.kind == RT_GCK_CONSERVATIVE) gc_cons_large_push(l);
+                    else {
+                        if (base < gc_old_lmin) gc_old_lmin = base;
+                        if (end > gc_old_lmax) gc_old_lmax = end;
+                        gc_old_lbits_add(base, l->h.size);
+                    }
+                }
+                gc_old_large_bytes += l->h.size;
+                if (base < gc_old_any_lmin) gc_old_any_lmin = base;
+                if (end > gc_old_any_lmax) gc_old_any_lmax = end;
+                lp = &l->h.next;
+            }
+        }
+        gc_young_large_len = 0;
+        gc_nlarge = gc_old_large_len + gc_nyoung_large;
     }
-    gc_large_min = new_lmin;
-    gc_large_max = new_lmax;
+    live_bytes += gc_old_large_bytes;
+    if (gc_old_any_lmin < new_min) new_min = gc_old_any_lmin;
+    if (gc_old_any_lmax > new_max) new_max = gc_old_any_lmax;
+    gc_large_min = gc_old_any_lmin;
+    gc_large_max = gc_old_any_lmax;
     gc_min_addr = new_min;
     gc_max_addr = new_max;
     gc_live_bytes = live_bytes;
@@ -348,22 +473,20 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     if (minor_th < GC_MINOR_MIN_THRESHOLD) minor_th = GC_MINOR_MIN_THRESHOLD;
     if (minor_th > GC_MINOR_MAX_THRESHOLD) minor_th = GC_MINOR_MAX_THRESHOLD;
     gc_threshold = minor_th;
-    if (freed_large > 0) {
-        gc_large_need_sort = 1;
-        gc_prepare_large_sorted(0);
-    }
     if (gc_flat_complete && gc_old_p0_fbits) {
         rt_gc_wb_st.flat_base = gc_flat_base;
         rt_gc_wb_st.flat_span = gc_flat_span;
         rt_gc_wb_st.old_p0_fbits = gc_old_p0_fbits;
         rt_gc_wb_st.all_fbits = gc_flat_bits;
-        rt_gc_wb_st.old_lmin = new_old_lmin;
-        rt_gc_wb_st.old_lspan = new_old_lmax > new_old_lmin ? new_old_lmax - new_old_lmin : 0u;
+        rt_gc_wb_st.old_lbits = gc_old_lbits;
+        rt_gc_wb_st.old_lmin = gc_old_lmin;
+        rt_gc_wb_st.old_lspan = gc_old_lmax > gc_old_lmin ? gc_old_lmax - gc_old_lmin : 0u;
     } else {
         rt_gc_wb_st.flat_base = 0;
         rt_gc_wb_st.flat_span = 0;
         rt_gc_wb_st.old_p0_fbits = NULL;
         rt_gc_wb_st.all_fbits = NULL;
+        rt_gc_wb_st.old_lbits = NULL;
         rt_gc_wb_st.old_lmin = 0;
         rt_gc_wb_st.old_lspan = UINTPTR_MAX;
     }

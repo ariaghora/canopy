@@ -92,9 +92,9 @@ static void gc_mark_large(uintptr_t addr)
         gc_large *l = arr[lo - 1];
         uintptr_t base = (uintptr_t)(l + 1);
         if (addr >= base && addr < base + l->h.size) {
-            if (!l->h.mark) {
-                l->h.mark = 1;
-                if (!l->h.atomic) gc_mark_push((const char *)base, l->h.size, l->h.kind);
+            if (!l->h.wb.mark) {
+                l->h.wb.mark = 1;
+                if (!l->h.wb.atomic) gc_mark_push((const char *)base, l->h.size, l->h.wb.kind);
             }
         }
     }
@@ -136,9 +136,27 @@ static void gc_mark_ptr(uintptr_t addr)
             i = (i + 1) & gc_pdir_mask;
         }
     }
-    if (gc_nlarge > 0 && addr >= gc_mark_lmin && addr < gc_mark_lmax) {
+    if (gc_mark_large_len > 0 && addr >= gc_mark_lmin && addr < gc_mark_lmax) {
         gc_mark_large(addr);
     }
+}
+
+static inline int gc_large_arr_is_marked(gc_large *const *arr, size_t n, uintptr_t addr)
+{
+    if (!arr || n == 0) return 0;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        uintptr_t base = (uintptr_t)(arr[mid] + 1);
+        if (base <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0) {
+        gc_large *l = arr[lo - 1];
+        uintptr_t base = (uintptr_t)(l + 1);
+        if (addr >= base && addr < base + l->h.size) return l->h.wb.mark != 0;
+    }
+    return 0;
 }
 
 int rt_gc_is_marked(const void *ptr)
@@ -177,18 +195,8 @@ int rt_gc_is_marked(const void *ptr)
         }
     }
     if (gc_nlarge > 0 && addr >= gc_large_min && addr < gc_large_max) {
-        size_t lo = 0, hi = gc_nlarge;
-        while (lo < hi) {
-            size_t mid = lo + ((hi - lo) >> 1);
-            uintptr_t base = (uintptr_t)(gc_large_sorted[mid] + 1);
-            if (base <= addr) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo > 0) {
-            gc_large *l = gc_large_sorted[lo - 1];
-            uintptr_t base = (uintptr_t)(l + 1);
-            if (addr >= base && addr < base + l->h.size) return l->h.mark != 0;
-        }
+        if (gc_large_arr_is_marked(gc_old_large_sorted, gc_old_large_len, addr)) return 1;
+        if (gc_large_arr_is_marked(gc_young_large, gc_young_large_len, addr)) return 1;
     }
     return 0;
 }
@@ -205,7 +213,7 @@ static void gc_scan_range(const void *base, size_t size)
         uintptr_t fspan = gc_flat_span;
         const rt_atomic_u64 *fbits = gc_mark_fbits;
         uintptr_t lmin = gc_mark_lmin;
-        uintptr_t lspan = (gc_nlarge > 0 && gc_mark_lmax > lmin) ? gc_mark_lmax - lmin : 0u;
+        uintptr_t lspan = (gc_mark_large_len > 0 && gc_mark_lmax > lmin) ? gc_mark_lmax - lmin : 0u;
         for (size_t i = 0; i < n; i++) {
             uintptr_t w;
             memcpy(&w, p + i * sizeof(uintptr_t), sizeof w);
@@ -257,7 +265,7 @@ static inline void gc_init_scan_ctx(gc_scan_ctx *c)
     c->fspan = gc_flat_span;
     c->fbits = gc_mark_fbits;
     c->lmin = gc_mark_lmin;
-    c->lspan = (gc_nlarge > 0 && gc_mark_lmax > gc_mark_lmin) ? gc_mark_lmax - gc_mark_lmin : 0u;
+    c->lspan = (gc_mark_large_len > 0 && gc_mark_lmax > gc_mark_lmin) ? gc_mark_lmax - gc_mark_lmin : 0u;
     c->flat = gc_flat_complete && gc_mark_fbits != NULL;
 }
 
@@ -453,8 +461,12 @@ static void gc_drain_marks(void)
             p->h.on_queue = 0;
             gc_scan_page_slots(&ctx, p);
         }
-        for (gc_large *l = gc_large_list; l; l = l->h.next) {
-            if (!l->h.atomic && l->h.mark) gc_scan_obj_exact(&ctx, (const char *)(l + 1), l->h.size, l->h.kind);
+        for (size_t i = 0; i < gc_old_large_len; i++) {
+            gc_large *l = gc_old_large_sorted[i];
+            if (!l->h.wb.atomic && l->h.wb.mark) gc_scan_obj_exact(&ctx, (const char *)(l + 1), l->h.size, l->h.wb.kind);
+        }
+        for (gc_large *l = gc_young_large_list; l; l = l->h.next) {
+            if (!l->h.wb.atomic && l->h.wb.mark) gc_scan_obj_exact(&ctx, (const char *)(l + 1), l->h.size, l->h.wb.kind);
         }
     }
 }
@@ -692,33 +704,118 @@ static void gc_mark_runtime_roots(int is_major)
     }
 }
 
-static int gc_cmp_large(const void *a, const void *b)
+static void gc_sort_large(gc_large **arr, size_t n)
 {
-    uintptr_t pa = (uintptr_t)(*(const gc_large *const *)a + 1);
-    uintptr_t pb = (uintptr_t)(*(const gc_large *const *)b + 1);
-    return pa < pb ? -1 : pa > pb ? 1 : 0;
+    if (n <= 1) return;
+    size_t sp = 0;
+    size_t slo[64], shi[64];
+    slo[0] = 0;
+    shi[0] = n;
+    sp = 1;
+    while (sp > 0) {
+        sp--;
+        size_t lo = slo[sp], hi = shi[sp];
+        while (hi - lo > 16u) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            uintptr_t a = (uintptr_t)arr[lo], b = (uintptr_t)arr[mid], c = (uintptr_t)arr[hi - 1u];
+            if (a > b) { gc_large *t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; uintptr_t u = a; a = b; b = u; }
+            if (b > c) { gc_large *t = arr[mid]; arr[mid] = arr[hi - 1u]; arr[hi - 1u] = t; b = c; if (a > b) { t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; b = a; } }
+            uintptr_t pivot = b;
+            size_t i = lo, j = hi - 1u;
+            for (;;) {
+                while ((uintptr_t)arr[i] < pivot) i++;
+                while ((uintptr_t)arr[j] > pivot) j--;
+                if (i >= j) break;
+                gc_large *t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+                i++;
+                j--;
+            }
+            size_t split = j + 1u;
+            if (split - lo < hi - split) {
+                if (sp < 64u) { slo[sp] = split; shi[sp] = hi; sp++; }
+                hi = split;
+            } else {
+                if (sp < 64u) { slo[sp] = lo; shi[sp] = split; sp++; }
+                lo = split;
+            }
+        }
+        for (size_t i = lo + 1u; i < hi; i++) {
+            gc_large *key = arr[i];
+            uintptr_t kv = (uintptr_t)key;
+            size_t j = i;
+            while (j > lo && (uintptr_t)arr[j - 1u] > kv) {
+                arr[j] = arr[j - 1u];
+                j--;
+            }
+            arr[j] = key;
+        }
+    }
 }
 
-static void gc_prepare_large_sorted(int clear_marks)
+static int gc_merge_large_into_old(gc_large *const *src, size_t n)
 {
-    if (gc_nlarge == 0) { gc_large_sorted_len = 0; gc_large_need_sort = 0; return; }
-    if (!clear_marks && !gc_large_need_sort && gc_large_sorted_len == gc_nlarge) return;
-    if (gc_nlarge > gc_large_sorted_cap) {
-        size_t nc = gc_large_sorted_cap ? gc_large_sorted_cap * 2 : 64;
-        while (nc < gc_nlarge) nc *= 2;
-        gc_large **ns = realloc(gc_large_sorted, nc * sizeof *ns);
-        if (!ns) { gc_large_sorted_len = 0; return; }
-        gc_large_sorted = ns;
-        gc_large_sorted_cap = nc;
+    if (n == 0) return 1;
+    size_t total = gc_old_large_len + n;
+    if (total > gc_old_large_cap) {
+        size_t nc = gc_old_large_cap ? gc_old_large_cap * 2 : 64;
+        while (nc < total) nc *= 2;
+        gc_large **ns = realloc(gc_old_large_sorted, nc * sizeof *ns);
+        if (!ns) return 0;
+        gc_old_large_sorted = ns;
+        gc_old_large_cap = nc;
     }
-    size_t k = 0;
-    for (gc_large *l = gc_large_list; l; l = l->h.next) {
-        if (clear_marks) { l->h.mark = 0; l->h.dirty_cards = 0; }
-        gc_large_sorted[k++] = l;
+    size_t i = gc_old_large_len;
+    size_t j = n;
+    size_t dst = total;
+    while (i > 0 && j > 0) {
+        if ((uintptr_t)gc_old_large_sorted[i - 1u] > (uintptr_t)src[j - 1u]) {
+            gc_old_large_sorted[--dst] = gc_old_large_sorted[--i];
+        } else {
+            gc_old_large_sorted[--dst] = src[--j];
+        }
     }
-    qsort(gc_large_sorted, gc_nlarge, sizeof(gc_large *), gc_cmp_large);
-    gc_large_sorted_len = gc_nlarge;
-    gc_large_need_sort = 0;
+    while (j > 0) gc_old_large_sorted[--dst] = src[--j];
+    gc_old_large_len = total;
+    return 1;
+}
+
+static void gc_prepare_large_for_gc(int is_major)
+{
+    gc_young_large_len = 0;
+    if (gc_nyoung_large > 0) {
+        if (gc_nyoung_large > gc_young_large_cap) {
+            size_t nc = gc_young_large_cap ? gc_young_large_cap * 2 : 64;
+            while (nc < gc_nyoung_large) nc *= 2;
+            gc_large **ny = realloc(gc_young_large, nc * sizeof *ny);
+            if (ny) { gc_young_large = ny; gc_young_large_cap = nc; }
+        }
+        if (gc_nyoung_large <= gc_young_large_cap) {
+            size_t k = 0;
+            for (gc_large *l = gc_young_large_list; l; l = l->h.next) {
+                gc_young_large[k++] = l;
+            }
+            gc_sort_large(gc_young_large, k);
+            gc_young_large_len = k;
+        }
+    }
+    if (is_major) {
+        if (gc_young_large_len > 0 && gc_merge_large_into_old(gc_young_large, gc_young_large_len)) {
+            gc_young_large_list = NULL;
+            gc_nyoung_large = 0;
+            gc_young_large_len = 0;
+        }
+        for (size_t i = 0; i < gc_old_large_len; i++) {
+            gc_large *l = gc_old_large_sorted[i];
+            l->h.wb.mark = 0;
+            l->h.wb.on_rem = 0;
+            RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+        }
+        for (gc_large *l = gc_young_large_list; l; l = l->h.next) {
+            l->h.wb.mark = 0;
+            l->h.wb.on_rem = 0;
+            RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+        }
+    }
 }
 
 static void gc_flush_bins(void)
@@ -775,12 +872,13 @@ static void gc_drain_finalizers(void)
 
 static void gc_scan_large_dirty_cards(const gc_scan_ctx *ctx, gc_large *l)
 {
-    uint64_t cards = l->h.dirty_cards;
-    l->h.dirty_cards = 0;
+    uint64_t cards = RT_ATOMIC_LOAD_RELAXED(&l->h.wb.wb_skip);
+    RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, 0ULL);
+    l->h.wb.on_rem = 0;
     if (!cards) return;
     const char *base = (const char *)(l + 1);
     size_t sz = l->h.size;
-    uint8_t kind = l->h.kind;
+    uint8_t kind = l->h.wb.kind;
     size_t esize;
     switch (kind) {
     case RT_GCK_DICT_ENT: esize = sizeof(rt_dict_entry); break;
@@ -794,7 +892,7 @@ static void gc_scan_large_dirty_cards(const gc_scan_ctx *ctx, gc_large *l)
     }
     size_t ne = sz / esize;
     if (ne == 0) return;
-    size_t cshift = l->h.cshift;
+    size_t cshift = l->h.wb.cshift;
     size_t csize = (size_t)1 << cshift;
     size_t last_idx = SIZE_MAX;
     while (cards) {
@@ -906,12 +1004,12 @@ static void gc_scan_remembered(const gc_scan_ctx *ctx)
 
     /* 3. Old large scannable objects that have dirty cards or are conservative */
     if (gc_rem_large_overflow) {
-        for (gc_large *l = gc_large_list; l; l = l->h.next) {
-            if (l->h.atomic || !l->h.mark) continue;
-            if (l->h.kind == RT_GCK_CONSERVATIVE) {
-                l->h.dirty_cards = 0;
+        for (size_t i = 0; i < gc_old_large_len; i++) {
+            gc_large *l = gc_old_large_sorted[i];
+            if (l->h.wb.atomic || !l->h.wb.mark) continue;
+            if (l->h.wb.kind == RT_GCK_CONSERVATIVE) {
                 gc_scan_range((const char *)(l + 1), l->h.size);
-            } else if (l->h.dirty_cards) {
+            } else if (RT_ATOMIC_LOAD_RELAXED(&l->h.wb.wb_skip)) {
                 gc_scan_large_dirty_cards(ctx, l);
             }
         }
@@ -919,13 +1017,16 @@ static void gc_scan_remembered(const gc_scan_ctx *ctx)
     } else {
         for (size_t i = 0; i < gc_rem_large_len; i++) {
             gc_large *l = gc_rem_large[i];
-            if (l->h.mark && !l->h.atomic && l->h.dirty_cards) {
+            if (l->h.wb.mark && !l->h.wb.atomic && l->h.wb.kind != RT_GCK_CONSERVATIVE &&
+                RT_ATOMIC_LOAD_RELAXED(&l->h.wb.wb_skip)) {
                 gc_scan_large_dirty_cards(ctx, l);
+            } else {
+                l->h.wb.on_rem = 0;
             }
         }
         for (size_t i = 0; i < gc_cons_large_len; i++) {
             gc_large *l = gc_cons_large[i];
-            if (l->h.mark && !l->h.atomic) {
+            if (l->h.wb.mark && !l->h.wb.atomic) {
                 gc_scan_range((const char *)(l + 1), l->h.size);
             }
         }

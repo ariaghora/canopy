@@ -858,17 +858,89 @@ void *rt_alloc_kind(size_t n, uint8_t kind);                            /* GC-ma
 void *rt_alloc_kind_uninit(size_t n, uint8_t kind);                     /* GC-managed, 16 byte aligned, uninitialized, exact-traced by RT_GCK_* kind */
 void *rt_alloc_atomic(size_t n);                                        /* GC-managed, 16 byte aligned, contents unspecified, pointer-free */
 typedef struct {
+    uint8_t atomic;
+    uint8_t mark;
+    uint8_t kind;
+    uint8_t cshift;
+    uint8_t on_rem;
+    uint8_t _pad[3];
+    rt_atomic_u64 wb_skip; /* ~0ULL on young/atomic/conservative large objects; dirty card bitmask on old exact large objects */
+} rt_gc_large_wb;
+typedef struct {
     uintptr_t flat_base;
     uintptr_t flat_span;
     const uint64_t *old_p0_fbits;
     const rt_atomic_u64 *all_fbits;
+    const uint64_t *old_lbits;
     uintptr_t old_lmin;
     uintptr_t old_lspan;
     int active;
 } rt_gc_wb_cfg;
 extern rt_gc_wb_cfg rt_gc_wb_st;
 void rt_gc_wb_slow(const void *addr);
+void rt_gc_wb_small_slow(const void *addr);
+void rt_gc_wb_large_slow(const void *base, const void *addr, size_t nbytes);
 void rt_gc_wb_range_slow(const void *addr, size_t nbytes);
+static inline void rt_gc_wb_small(const void *addr)
+{
+    if (!rt_gc_wb_st.active) return;
+    uintptr_t a = (uintptr_t)addr;
+    const rt_atomic_u64 *skip = (const rt_atomic_u64 *)(a & ~(uintptr_t)16383u);
+    if ((RT_ATOMIC_LOAD_RELAXED(skip) >> ((a & 16383u) >> 8)) & 1u) return;
+    rt_gc_wb_small_slow(addr);
+}
+static inline void rt_gc_wb_buf(const void *base, size_t buf_bytes, const void *addr)
+{
+    if (!rt_gc_wb_st.active) return;
+    uintptr_t a = (uintptr_t)addr;
+    if (buf_bytes <= 2048u) {
+        const rt_atomic_u64 *skip = (const rt_atomic_u64 *)(a & ~(uintptr_t)16383u);
+        if ((RT_ATOMIC_LOAD_RELAXED(skip) >> ((a & 16383u) >> 8)) & 1u) return;
+        rt_gc_wb_small_slow(addr);
+        return;
+    }
+    const rt_gc_large_wb *wb = ((const rt_gc_large_wb *)base) - 1;
+    uint64_t sk = RT_ATOMIC_LOAD_RELAXED(&wb->wb_skip);
+    if (sk == ~0ULL) return;
+    unsigned card = (unsigned)((a - (uintptr_t)base) >> wb->cshift);
+    if (card > 63u) card = 63u;
+    if ((sk >> card) & 1u) return;
+    rt_gc_wb_large_slow(base, addr, 1u);
+}
+static inline void rt_gc_wb_buf_val(const void *base, size_t buf_bytes, const void *addr, rt_val v)
+{
+    if (rt_gc_wb_st.active && rt_val_is_ptr(v))
+        rt_gc_wb_buf(base, buf_bytes, addr);
+}
+static inline void rt_gc_wb_buf_range(const void *base, size_t buf_bytes, const void *addr, size_t nbytes)
+{
+    if (!rt_gc_wb_st.active || !nbytes) return;
+    uintptr_t a = (uintptr_t)addr;
+    if (buf_bytes <= 2048u) {
+        const rt_atomic_u64 *skip = (const rt_atomic_u64 *)(a & ~(uintptr_t)16383u);
+        size_t p0 = (size_t)(a & 16383u);
+        size_t p1 = p0 + nbytes - 1u;
+        if (p1 >= 16384u) p1 = 16383u;
+        unsigned c0 = (unsigned)(p0 >> 8);
+        unsigned c1 = (unsigned)(p1 >> 8);
+        uint64_t mask = (~0ULL >> (63u - (c1 - c0))) << c0;
+        if ((RT_ATOMIC_LOAD_RELAXED(skip) & mask) == mask) return;
+        rt_gc_wb_range_slow(addr, nbytes);
+        return;
+    }
+    const rt_gc_large_wb *wb = ((const rt_gc_large_wb *)base) - 1;
+    uint64_t sk = RT_ATOMIC_LOAD_RELAXED(&wb->wb_skip);
+    if (sk == ~0ULL) return;
+    size_t off0 = (size_t)(a - (uintptr_t)base);
+    size_t off1 = off0 + nbytes - 1u;
+    unsigned c0 = (unsigned)(off0 >> wb->cshift);
+    unsigned c1 = (unsigned)(off1 >> wb->cshift);
+    if (c0 > 63u) c0 = 63u;
+    if (c1 > 63u) c1 = 63u;
+    uint64_t mask = (~0ULL >> (63u - (c1 - c0))) << c0;
+    if ((sk & mask) == mask) return;
+    rt_gc_wb_large_slow(base, addr, nbytes);
+}
 static inline void rt_gc_wb(const void *addr)
 {
     if (!rt_gc_wb_st.active) return;
@@ -886,7 +958,12 @@ static inline void rt_gc_wb(const void *addr)
         }
         if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_wb_st.all_fbits[wi]) & pb) return;
     }
-    if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) rt_gc_wb_slow(addr);
+    if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) {
+        if (!rt_gc_wb_st.old_lbits ||
+            ((rt_gc_wb_st.old_lbits[((a >> 14) & 4095u) >> 6] >> ((a >> 14) & 63u)) & 1u)) {
+            rt_gc_wb_slow(addr);
+        }
+    }
 }
 static inline void rt_gc_wb_val(const void *addr, rt_val v)
 {
@@ -908,7 +985,12 @@ static inline void rt_gc_wb_range(const void *addr, size_t nbytes)
         }
         if (RT_ATOMIC_LOAD_RELAXED(&rt_gc_wb_st.all_fbits[wi]) & pb) return;
     }
-    if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) rt_gc_wb_range_slow(addr, nbytes);
+    if (a - rt_gc_wb_st.old_lmin < rt_gc_wb_st.old_lspan) {
+        if (!rt_gc_wb_st.old_lbits || ((a >> 14) != ((a + nbytes - 1u) >> 14)) ||
+            ((rt_gc_wb_st.old_lbits[((a >> 14) & 4095u) >> 6] >> ((a >> 14) & 63u)) & 1u)) {
+            rt_gc_wb_range_slow(addr, nbytes);
+        }
+    }
 }
 typedef struct rt_gc_root_ent {
     const void *addr;
@@ -1183,7 +1265,7 @@ static inline void rt_list_append(rt_list *l, rt_val v)
         } else if (l->kind == RT_LIST_VAL) {
             rt_val *p = &l->u.v[l->len++];
             *p = v;
-            rt_gc_wb_val(p, v);
+            rt_gc_wb_buf_val(l->u.v, (size_t)l->cap * sizeof(rt_val), p, v);
             return;
         }
     }
@@ -1230,7 +1312,7 @@ static inline void rt_list_set(rt_list *l, rt_int i, rt_val v)           /* Inde
         } else if (l->kind == RT_LIST_VAL) {
             rt_val *p = &l->u.v[i];
             *p = v;
-            rt_gc_wb_val(p, v);
+            rt_gc_wb_buf_val(l->u.v, (size_t)l->cap * sizeof(rt_val), p, v);
             return;
         }
     }

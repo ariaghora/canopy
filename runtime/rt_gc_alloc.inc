@@ -141,15 +141,13 @@ typedef union gc_large {
     struct {
         union gc_large *next;
         size_t size;
-        uint64_t dirty_cards;
-        uint8_t atomic;
-        uint8_t mark;
-        uint8_t kind;
-        uint8_t cshift;
+        rt_gc_large_wb wb;
     } h;
     max_align_t align;
     char pad[32];
 } gc_large;
+_Static_assert(sizeof(gc_large) == 32, "gc_large must be 32 bytes");
+_Static_assert(offsetof(gc_large, h.wb) + sizeof(rt_gc_large_wb) == sizeof(gc_large), "rt_gc_large_wb must sit directly before payload");
 
 typedef struct {
     uintptr_t key;   /* (addr >> GC_PAGE_SHIFT) + 1, or 0 for empty */
@@ -214,17 +212,23 @@ static size_t gc_dirty_pages_len;
 static size_t gc_dirty_pages_cap;
 static int gc_dirty_overflow;
 
-static gc_large *gc_large_list;
+static gc_large *gc_young_large_list;
+static size_t gc_nyoung_large;
 static size_t gc_nlarge;
-static gc_large **gc_large_sorted;
-static size_t gc_large_sorted_len;
-static size_t gc_large_sorted_cap;
+static gc_large **gc_old_large_sorted;
+static size_t gc_old_large_len;
+static size_t gc_old_large_cap;
+static size_t gc_old_large_bytes;
+static uintptr_t gc_old_lmin = UINTPTR_MAX;
+static uintptr_t gc_old_lmax = 0;
+static uintptr_t gc_old_any_lmin = UINTPTR_MAX;
+static uintptr_t gc_old_any_lmax = 0;
+static uint64_t gc_old_lbits[64];
 static gc_large **gc_young_large;
 static size_t gc_young_large_len;
 static size_t gc_young_large_cap;
 static gc_large **gc_mark_large_arr;
 static size_t gc_mark_large_len;
-static int gc_large_need_sort;
 static uintptr_t gc_large_min = UINTPTR_MAX;
 static uintptr_t gc_large_max = 0;
 
@@ -567,32 +571,74 @@ static void gc_cons_large_push(gc_large *l)
     gc_cons_large[gc_cons_large_len++] = l;
 }
 
+static inline void gc_old_lbits_add(uintptr_t base, size_t size)
+{
+    if (size == 0) return;
+    uintptr_t p0 = base >> GC_PAGE_SHIFT;
+    uintptr_t p1 = (base + size - 1u) >> GC_PAGE_SHIFT;
+    if (p1 - p0 >= 4096u) {
+        memset(gc_old_lbits, 0xFF, sizeof gc_old_lbits);
+        return;
+    }
+    for (uintptr_t pg = p0; pg <= p1; pg++) {
+        size_t bit = (size_t)(pg & 4095u);
+        gc_old_lbits[bit >> 6] |= (uint64_t)1 << (bit & 63u);
+    }
+}
+
+static inline void gc_wb_mark_large_obj(gc_large *l, uintptr_t addr, size_t nbytes)
+{
+    if (l->h.wb.atomic || !l->h.wb.mark || l->h.wb.kind == RT_GCK_CONSERVATIVE) return;
+    uintptr_t base = (uintptr_t)(l + 1);
+    if (addr < base || addr >= base + l->h.size) return;
+    size_t off0 = (size_t)(addr - base);
+    size_t off1 = off0 + (nbytes > 0 ? nbytes - 1u : 0u);
+    if (off1 >= l->h.size) off1 = l->h.size - 1u;
+    unsigned c0 = (unsigned)(off0 >> l->h.wb.cshift);
+    unsigned c1 = (unsigned)(off1 >> l->h.wb.cshift);
+    if (c0 > 63u) c0 = 63u;
+    if (c1 > 63u) c1 = 63u;
+    uint64_t mask = (~0ULL >> (63u - (c1 - c0))) << c0;
+    if ((RT_ATOMIC_LOAD_RELAXED(&l->h.wb.wb_skip) & mask) == mask) return;
+    if (!l->h.wb.on_rem) {
+        l->h.wb.on_rem = 1;
+        gc_rem_large_push(l);
+    }
+    RT_ATOMIC_OR_RELAXED(&l->h.wb.wb_skip, mask);
+}
+
 static void gc_wb_mark_large(uintptr_t addr, size_t nbytes)
 {
-    if (gc_large_sorted_len == 0 || addr < gc_large_min || addr >= gc_large_max || !gc_large_sorted) return;
-    size_t lo = 0, hi = gc_large_sorted_len;
+    if (gc_old_large_len == 0 || addr < gc_old_lmin || addr >= gc_old_lmax || !gc_old_large_sorted) return;
+    size_t lo = 0, hi = gc_old_large_len;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) >> 1);
-        uintptr_t base = (uintptr_t)(gc_large_sorted[mid] + 1);
+        uintptr_t base = (uintptr_t)(gc_old_large_sorted[mid] + 1);
         if (base <= addr) lo = mid + 1;
         else hi = mid;
     }
     if (lo > 0) {
-        gc_large *l = gc_large_sorted[lo - 1];
-        uintptr_t base = (uintptr_t)(l + 1);
-        if (addr >= base && addr < base + l->h.size && !l->h.atomic && l->h.mark) {
-            if (l->h.kind == RT_GCK_CONSERVATIVE) return;
-            size_t off0 = (size_t)(addr - base);
-            size_t off1 = off0 + (nbytes > 0 ? nbytes - 1u : 0u);
-            if (off1 >= l->h.size) off1 = l->h.size - 1u;
-            unsigned c0 = (unsigned)(off0 >> l->h.cshift);
-            unsigned c1 = (unsigned)(off1 >> l->h.cshift);
-            if (c0 > 63u) c0 = 63u;
-            if (c1 > 63u) c1 = 63u;
-            if (!l->h.dirty_cards) gc_rem_large_push(l);
-            l->h.dirty_cards |= (~0ULL >> (63u - (c1 - c0))) << c0;
-        }
+        gc_wb_mark_large_obj(gc_old_large_sorted[lo - 1], addr, nbytes);
     }
+}
+
+static inline int gc_card_has_old(const gc_page *p, unsigned card)
+{
+    size_t card_lo = (size_t)card << 8;
+    size_t card_hi = card_lo + 256u;
+    if (card_hi <= GC_PAGE_BASE_OFF || card_lo >= p->h.end_off) return 0;
+    size_t eff_lo = card_lo > GC_PAGE_BASE_OFF ? card_lo : GC_PAGE_BASE_OFF;
+    size_t eff_hi = card_hi < p->h.end_off ? card_hi : p->h.end_off;
+    size_t s_lo = (size_t)(((uint64_t)((eff_lo - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
+    size_t s_hi = (size_t)(((uint64_t)(((eff_hi - 1u) - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
+    if (s_hi >= p->h.nslots) s_hi = p->h.nslots - 1u;
+    size_t w0 = s_lo >> 6, w1 = s_hi >> 6;
+    uint64_t m0 = ~0ULL << (s_lo & 63u);
+    uint64_t m1 = ~0ULL >> (63u - (s_hi & 63u));
+    if (w0 == w1) return (p->h.u.sc.scanned[w0] & (m0 & m1)) != 0;
+    if (p->h.u.sc.scanned[w0] & m0) return 1;
+    for (size_t w = w0 + 1u; w < w1; w++) if (p->h.u.sc.scanned[w]) return 1;
+    return (p->h.u.sc.scanned[w1] & m1) != 0;
 }
 
 static inline void gc_wb_mark_page(gc_page *p, uintptr_t addr)
@@ -602,12 +648,55 @@ static inline void gc_wb_mark_page(gc_page *p, uintptr_t addr)
     unsigned card = (unsigned)(poff >> 8);
     uint64_t bit = (uint64_t)1 << card;
     if (RT_ATOMIC_LOAD_RELAXED(&p->h.wb_skip) & bit) return;
-    size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
-    if (idx >= p->h.nslots) return;
-    if (!((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) return;
-    p->h.dirty_cards |= bit;
+    if (gc_card_has_old(p, card)) {
+        p->h.dirty_cards |= bit;
+        if (!p->h.on_rem) gc_rem_push_page(p);
+    }
     RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, bit);
-    if (!p->h.on_rem) gc_rem_push_page(p);
+}
+
+static inline void gc_wb_mark_page_range(gc_page *p, uintptr_t addr, size_t nbytes)
+{
+    size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
+    if (poff < GC_PAGE_BASE_OFF || poff >= p->h.end_off) return;
+    size_t pend = poff + nbytes - 1u;
+    if (pend >= p->h.end_off) pend = p->h.end_off - 1u;
+    unsigned c0 = (unsigned)(poff >> 8);
+    unsigned c1 = (unsigned)(pend >> 8);
+    uint64_t cmask = (~0ULL >> (63u - (c1 - c0))) << c0;
+    uint64_t todo = cmask & ~RT_ATOMIC_LOAD_RELAXED(&p->h.wb_skip);
+    if (!todo) return;
+    uint64_t dmask = 0;
+    uint64_t rem = todo;
+    while (rem) {
+        unsigned card = gc_ctz64(rem);
+        rem &= rem - 1u;
+        if (gc_card_has_old(p, card)) dmask |= (uint64_t)1 << card;
+    }
+    if (dmask) {
+        p->h.dirty_cards |= dmask;
+        if (!p->h.on_rem) gc_rem_push_page(p);
+    }
+    RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, todo);
+}
+
+void rt_gc_wb_small_slow(const void *ptr)
+{
+    if (gc_collecting) return;
+    gc_lock();
+    uintptr_t addr = (uintptr_t)ptr;
+    gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
+    if (p->h.pool == 0 && p->h.has_old) gc_wb_mark_page(p, addr);
+    gc_unlock();
+}
+
+void rt_gc_wb_large_slow(const void *base, const void *ptr, size_t nbytes)
+{
+    if (gc_collecting || !base || nbytes == 0) return;
+    gc_lock();
+    gc_large *l = ((gc_large *)base) - 1;
+    gc_wb_mark_large_obj(l, (uintptr_t)ptr, nbytes);
+    gc_unlock();
 }
 
 void rt_gc_wb_slow(const void *ptr)
@@ -660,20 +749,7 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
             size_t pg = (size_t)(foff >> GC_PAGE_SHIFT);
             if ((gc_old_p0_fbits[pg >> 6] >> (pg & 63u)) & 1u) {
                 gc_page *p = (gc_page *)(addr & ~(uintptr_t)(GC_PAGE_TOTAL - 1u));
-                size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
-                if (poff < GC_PAGE_BASE_OFF || poff >= p->h.end_off) { gc_unlock(); return; }
-                size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
-                if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) { gc_unlock(); return; }
-                size_t pend = poff + nbytes - 1u;
-                if (pend >= GC_PAGE_TOTAL) pend = GC_PAGE_TOTAL - 1u;
-                unsigned c0 = (unsigned)(poff >> 8);
-                unsigned c1 = (unsigned)(pend >> 8);
-                uint64_t cmask = (~0ULL >> (63u - (c1 - c0))) << c0;
-                if (cmask && (p->h.dirty_cards & cmask) != cmask) {
-                    p->h.dirty_cards |= cmask;
-                    RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, cmask);
-                    if (!p->h.on_rem) gc_rem_push_page(p);
-                }
+                gc_wb_mark_page_range(p, addr, nbytes);
                 gc_unlock();
                 return;
             }
@@ -688,19 +764,7 @@ void rt_gc_wb_range_slow(const void *ptr, size_t nbytes)
                 gc_page *p = e->p;
                 if (p && addr >= (uintptr_t)p->h.base && addr < (uintptr_t)p->h.end) {
                     if (p->h.pool != 0 || !p->h.has_old) { gc_unlock(); return; }
-                    size_t poff = (size_t)(addr & (GC_PAGE_TOTAL - 1u));
-                    size_t idx = (size_t)(((uint64_t)((poff - GC_PAGE_BASE_OFF) >> 3) * (uint64_t)p->h.inv_slot8) >> 24);
-                    if (idx >= p->h.nslots || !((p->h.u.sc.scanned[idx >> 6] >> (idx & 63u)) & 1u)) { gc_unlock(); return; }
-                    size_t pend = poff + nbytes - 1u;
-                    if (pend >= GC_PAGE_TOTAL) pend = GC_PAGE_TOTAL - 1u;
-                    unsigned c0 = (unsigned)(poff >> 8);
-                    unsigned c1 = (unsigned)(pend >> 8);
-                    uint64_t cmask = (~0ULL >> (63u - (c1 - c0))) << c0;
-                    if (cmask && (p->h.dirty_cards & cmask) != cmask) {
-                        p->h.dirty_cards |= cmask;
-                        RT_ATOMIC_OR_RELAXED(&p->h.wb_skip, cmask);
-                        if (!p->h.on_rem) gc_rem_push_page(p);
-                    }
+                    gc_wb_mark_page_range(p, addr, nbytes);
                     gc_unlock();
                     return;
                 }
@@ -748,7 +812,21 @@ static int gc_addr_in_heap(uintptr_t addr)
         }
     }
     if (gc_nlarge > 0 && addr >= gc_large_min && addr < gc_large_max) {
-        for (gc_large *l = gc_large_list; l; l = l->h.next) {
+        if (gc_old_large_len > 0 && gc_old_large_sorted) {
+            size_t lo = 0, hi = gc_old_large_len;
+            while (lo < hi) {
+                size_t mid = lo + ((hi - lo) >> 1);
+                uintptr_t base = (uintptr_t)(gc_old_large_sorted[mid] + 1);
+                if (base <= addr) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo > 0) {
+                gc_large *l = gc_old_large_sorted[lo - 1];
+                uintptr_t base = (uintptr_t)(l + 1);
+                if (addr >= base && addr < base + l->h.size) return 1;
+            }
+        }
+        for (gc_large *l = gc_young_large_list; l; l = l->h.next) {
             uintptr_t base = (uintptr_t)(l + 1);
             if (addr >= base && addr < base + l->h.size) return 1;
         }
@@ -1396,18 +1474,19 @@ static void *gc_alloc_large(size_t n, int atomic, uint8_t kind)
         if (!l) rt_fail("MemoryError", "");
     }
     gc_lock();
-    l->h.next = gc_large_list;
+    l->h.next = gc_young_large_list;
     l->h.size = alloc_n;
-    l->h.dirty_cards = 0;
-    l->h.atomic = (uint8_t)atomic;
-    l->h.mark = 0;
-    l->h.kind = kind;
+    l->h.wb.atomic = (uint8_t)atomic;
+    l->h.wb.mark = 0;
+    l->h.wb.kind = kind;
     uint8_t cshift = 8;
     while (cshift < 24 && alloc_n > ((size_t)64 << cshift)) cshift++;
-    l->h.cshift = cshift;
-    gc_large_list = l;
+    l->h.wb.cshift = cshift;
+    l->h.wb.on_rem = 0;
+    RT_ATOMIC_STORE_RELAXED(&l->h.wb.wb_skip, ~0ULL);
+    gc_young_large_list = l;
+    gc_nyoung_large++;
     gc_nlarge++;
-    gc_large_need_sort = 1;
     uintptr_t base = (uintptr_t)(l + 1);
     uintptr_t end = base + alloc_n;
     if (base < gc_large_min) gc_large_min = base;
