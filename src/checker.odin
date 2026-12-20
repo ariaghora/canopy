@@ -6917,7 +6917,7 @@ ck_dunder_class_store_ok :: proc(target: u32) -> bool {
 		return true
 	}
 	name := intern_get(tn.b)
-	return name == "__module__" || name == "__isabstractmethod__" || name == "__abstractmethods__" || name == "__doc__" || name == "__objclass__" || name == "__traceback__"
+	return name == "__module__" || name == "__isabstractmethod__" || name == "__abstractmethods__" || name == "__doc__" || name == "__objclass__" || name == "__traceback__" || name == "__annotate__" || name == "__annotations__"
 }
 
 // A statement of the program may reach a dunder store target before the value is evaluated.
