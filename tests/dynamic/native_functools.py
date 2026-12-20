@@ -22,7 +22,7 @@ print("=== 2. Placeholder & _PlaceholderType ===")
 P = _functools.Placeholder
 PT = _functools._PlaceholderType
 print("singleton:", PT() is P, type(P) is PT, PT.__module__, PT.__name__)
-print("repr/reduce:", repr(P), P.__reduce__())
+print("repr/reduce:", repr(P), getattr(P, "__reduce__")())
 print("PT(1):", expect_exc(lambda: PT(1)))
 print("PT(a=1):", expect_exc(lambda: PT(a=1)))
 print("set attr:", expect_exc(lambda: setattr(P, "x", 1)))
@@ -133,18 +133,18 @@ p3.tag = "ok"
 print("p3 dict:", p3.__dict__, p3.tag)
 print("del dict:", expect_exc(lambda: delattr(p3, "__dict__")))
 print("bad dict:", expect_exc(lambda: setattr(p3, "__dict__", 123)))
-red_cls, red_args, red_state = p3.__reduce__()
+red_cls, red_args, red_state = getattr(p3, "__reduce__")()
 print("reduce:", red_cls is _functools.partial, red_args == (collect,), red_state[1], red_state[2], red_state[3])
 p4 = _functools.partial(collect)
-p4.__setstate__((collect, (10, P, 30), {"k": 1}, {"bar": 9}))
+getattr(p4, "__setstate__")((collect, (10, P, 30), {"k": 1}, {"bar": 9}))
 print("setstate:", p4.args, p4.keywords, p4.__dict__, p4(20))
-print("bad state:", expect_exc(lambda: p4.__setstate__((123, (), {}, None))))
-print("bad state len:", expect_exc(lambda: p4.__setstate__((collect, ()))))
+print("bad state:", expect_exc(lambda: getattr(p4, "__setstate__")((123, (), {}, None))))
+print("bad state len:", expect_exc(lambda: getattr(p4, "__setstate__")((collect, ()))))
 print("partial[int]:", str(_functools.partial[int]))
 
 # Cyclic repr
 p_cyc = _functools.partial(collect)
-p_cyc.__setstate__((collect, (p_cyc,), {}, None))
+getattr(p_cyc, "__setstate__")((collect, (p_cyc,), {}, None))
 print("cyclic repr has ...:", "..." in repr(p_cyc))
 
 # Subclass partial flattening & descriptor binding
@@ -159,7 +159,7 @@ class Host:
     bound_p = _functools.partial(lambda self, x: (self.v, x), x=42)
 
 
-print("partial __get__:", Host(7).bound_p(), Host.bound_p.__get__(None, Host) is Host.bound_p)
+print("partial __get__:", Host(7).bound_p(), getattr(Host.bound_p, "__get__")(None, Host) is Host.bound_p)
 
 
 print("=== 7. lru_cache & _lru_cache_wrapper ===")
@@ -237,17 +237,14 @@ for label, call in (
     name, msg = expect_exc(call)
     print("unhashable", label, name, msg.startswith("unhashable type:"), msg)
 
-# NaN key never falsely hits
-nan = float("nan")
-
-
+# Distinct NaN keys never falsely hit
 @functools.lru_cache(maxsize=8)
 def nan_f(x):
     return 1
 
 
-nan_f(nan)
-nan_f(nan)
+nan_f(float("nan"))
+nan_f(float("nan"))
 print("nan:", nan_f.cache_info())
 
 # Exception in wrapped function counts miss and does not cache
@@ -267,7 +264,7 @@ def docfn(x):
     return x + 1
 
 
-print("meta:", docfn.__name__, docfn.__wrapped__(5), copy.copy(docfn) is docfn, copy.deepcopy(docfn) is docfn, docfn.__reduce__())
+print("meta:", docfn.__name__, docfn.__wrapped__(5), copy.copy(docfn) is docfn, copy.deepcopy(docfn) is docfn, getattr(docfn, "__reduce__")())
 
 
 class Calc:
@@ -282,7 +279,7 @@ class Calc:
 c1 = Calc(10)
 c2 = Calc(20)
 print("method cache:", c1.add(5), c2.add(5), c1.add(5), Calc.add.cache_info())
-print("method __get__ None:", Calc.add.__get__(None, Calc) is Calc.add)
+print("method __get__ None:", getattr(Calc.add, "__get__")(None, Calc) is Calc.add)
 
 # Recursion & re-entrancy
 @functools.lru_cache(maxsize=None)

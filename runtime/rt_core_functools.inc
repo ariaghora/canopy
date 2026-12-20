@@ -88,13 +88,13 @@ static rt_val ft_ph_reduce(rt_val *a, int64_t n)
 static rt_val ft_ph_setattr(rt_val *a, int64_t n)
 {
     const char *an = (n >= 2 && rt_val_is_str(a[1])) ? rt_val_str_ptr(a[1])->p : "?";
-    rt_fail_fmt("AttributeError", "'_PlaceholderType' object has no attribute '%s' and no __dict__ for setting new attributes", an);
+    rt_fail_fmt("AttributeError", "'functools._PlaceholderType' object has no attribute '%s' and no __dict__ for setting new attributes", an);
 }
 
 static rt_val ft_ph_delattr(rt_val *a, int64_t n)
 {
     const char *an = (n >= 2 && rt_val_is_str(a[1])) ? rt_val_str_ptr(a[1])->p : "?";
-    rt_fail_fmt("AttributeError", "'_PlaceholderType' object has no attribute '%s'", an);
+    rt_fail_fmt("AttributeError", "'functools._PlaceholderType' object has no attribute '%s' and no __dict__ for setting new attributes", an);
 }
 
 static const rt_sig ft_ph_new_sig = { .nposonly = 1, .nkwonly = 0, .varargs = 1, .varkw = 1, .bind = ft_ph_new_bind };
@@ -679,9 +679,9 @@ static rt_val ft_partial_setstate(rt_val *a, int64_t n)
     if (n != 2) rt_fail_fmt("TypeError", "__setstate__() takes exactly one argument (%lld given)", (long long)(n - 1));
     rt_partial_obj *p = ft_partial_self(a[0], "__setstate__");
     rt_val state = a[1];
-    if (!rt_val_is_tuple(state)) rt_fail("TypeError", "argument to __setstate__ must be a tuple");
+    if (!rt_val_is_tuple(state)) rt_fail("TypeError", "invalid partial state");
     rt_tuple *st = rt_val_tuple_ptr(state);
-    if (st->len != 4) rt_fail_fmt("TypeError", "expected 4 items in state, got %lld", (long long)st->len);
+    if (st->len != 4) rt_fail("TypeError", "invalid partial state");
     rt_val func = st->items[0];
     rt_val args = st->items[1];
     rt_val kwds = st->items[2];
