@@ -2560,7 +2560,7 @@ static rt_val cffi_lib_dir(rt_val *a, int64_t n)
     return rt_val_list(lst);
 }
 
-/* ---------- Declaration parser for `ffi.typeof("...")` / `ffi.new("...")` in API mode ---------- */
+/* ---------- Declaration parser for API-mode C type strings ---------- */
 
 static cffi_ctype *cffi_lookup_named_type(cffi_compiled_ffi *cffi, const char *name, int kind_hint)
 {
