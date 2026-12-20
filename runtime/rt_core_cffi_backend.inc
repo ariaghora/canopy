@@ -1576,7 +1576,20 @@ static rt_val cffi_cdata_repr(rt_val *a, int64_t n)
     (void)n;
     if (cd->ct->kind == CFFI_K_PRIMITIVE || cd->ct->kind == CFFI_K_ENUM) {
         rt_str rs = rt_val_repr(cffi_read_c_value(cd->ct, cd->data, rt_val_none()));
-        snprintf(buf, sizeof buf, "<cdata '%s' %.*s>", cd->ct->cname, (int)(rs.len > 200 ? 200 : rs.len), rs.p);
+        const char *ename = NULL;
+        if (cd->ct->kind == CFFI_K_ENUM) {
+            rt_val cur = cffi_read_c_value(cd->ct, cd->data, rt_val_none());
+            if (rt_val_is_int(cur) || rt_val_is_bool(cur)) {
+                for (int64_t ei = 0; ei < cd->ct->nenums; ei++) {
+                    if (cd->ct->enum_vals[ei] == cffi_to_i64(cur)) { ename = cd->ct->enum_names[ei]; break; }
+                }
+            }
+        }
+        if (ename != NULL) {
+            snprintf(buf, sizeof buf, "<cdata '%s' %.*s: %s>", cd->ct->cname, (int)(rs.len > 200 ? 200 : rs.len), rs.p, ename);
+        } else {
+            snprintf(buf, sizeof buf, "<cdata '%s' %.*s>", cd->ct->cname, (int)(rs.len > 200 ? 200 : rs.len), rs.p);
+        }
     } else if (cd->is_own) {
         snprintf(buf, sizeof buf, "<cdata '%s' owning %lld bytes>", cd->ct->cname, (long long)cd->own_size);
     } else if (cd->data == NULL && cffi_is_pointer_like(cd->ct)) {
