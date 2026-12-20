@@ -981,6 +981,9 @@ emf_def_stmt :: proc(s: u32) {
 	if t < 0 {
 		return
 	}
+	if !emf_needs_record(ck_tmpls[t]) {
+		return
+	}
 	em_fill_name_defaults(ck_tmpls[t])
 	if !ck_tmpls[t].slot {
 		return

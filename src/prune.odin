@@ -47,7 +47,11 @@ Prune_Rt_Class :: struct {
 	defines_init_subclass: bool,
 	in_lib_random:  bool,
 	opaque:         bool,
+	body_pure:      bool, // true if every non-method stmt in cbody is a pure ns store or pass
+	pure_prunable:  bool, // true if the entire class creation can be omitted when `!used`
+	site_scanned:   bool, // true once `site_stmts` have been scanned
 	used:           bool,
+	site_stmts:     [dynamic]u32, // creation stmts (`bases`, `prep`, `cbody()`, `[hidden]`, `K = ...`)
 	base_syms:      [dynamic]u32,
 	base_rts:       [dynamic]int,
 	sub_rts:        [dynamic]int,
@@ -81,6 +85,8 @@ Prune_Log :: struct {
 	rt_hier_opaque:         [dynamic]int,
 	rt_cls_attr_read:       [dynamic]int,
 	static_hier_slots:      [dynamic]int,
+	deferred_syms:          [dynamic]u32,
+	slot_tmpls:             [dynamic]int,
 	all_reflection:         bool,
 	computed_read_refl:     bool, // unconstrained getattr/hasattr/dir/__dict__ on unknown Value: only affects already-used/escaping classes
 	computed_set_refl:      bool, // unconstrained setattr/delattr on unknown Value: only affects @property / data descriptors of used classes
@@ -115,6 +121,12 @@ Prune_State :: struct {
 	rt_by_hidden:           map[u32]int,
 	rt_alias_stmt:          map[u32]int, // top-level `K = __canopy_clsN_K` stmt node -> rt_classes idx
 	rt_owner_of_inst:       map[int]int, // lifted method ck_insts idx -> owning rt_classes idx
+	rt_deferred_stmt:       map[u32]int, // creation stmt of pure_prunable rt_class -> rt_classes idx
+	slot_tmpls_of_sym:      map[u32][dynamic]int, // slot_sym -> ck_tmpls indices
+	deferred_closure_stmt:  map[u32]u32, // pure top-level `g = __canopy_closure(...)` stmt -> g_sym
+	deferred_by_sym:        map[u32][dynamic]u32, // g_sym -> deferred closure stmt nodes
+	deferred_sym_live:      map[u32]bool,
+	deferred_sym_scanned:   map[u32]bool,
 	changed:                bool,
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
@@ -682,9 +694,11 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 			ns_param      = ns_param,
 			in_lib_random = source_is_combined && ld_in_lib(p) && strings.has_suffix(p, "random.py"),
 			opaque        = .Decorated in nodes[orig_def].flags,
+			body_pure     = true,
 			skip_stmts    = make(map[int]bool, 8, context.temp_allocator),
 			skip_pairs    = make(map[int]bool, 8, context.temp_allocator),
 		}
+		rc.site_stmts.allocator = context.temp_allocator
 		rc.base_syms.allocator = context.temp_allocator
 		rc.base_rts.allocator = context.temp_allocator
 		rc.sub_rts.allocator = context.temp_allocator
@@ -762,8 +776,19 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 								rc.defines_init_subclass = true
 							}
 							si += 1
+							continue
 						}
 					}
+				}
+			}
+			// Check if non-skipped body statement is side-effect-free (pure ns store or pass).
+			if rc.body_pure {
+				if sn.kind == .Pass {
+					// pure
+				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && pr_is_pure_expr(rhs_p) {
+					// pure
+				} else {
+					rc.body_pure = false
 				}
 			}
 		}
@@ -798,6 +823,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 		skip_stmts    = make(map[int]bool, 8, context.temp_allocator),
 		skip_pairs    = make(map[int]bool, 8, context.temp_allocator),
 	}
+	rc.site_stmts.allocator = context.temp_allocator
 	rc.base_syms.allocator = context.temp_allocator
 	rc.base_rts.allocator = context.temp_allocator
 	rc.sub_rts.allocator = context.temp_allocator
@@ -1005,23 +1031,24 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	}
 
 	linked := make([]bool, len(st.rt_classes), context.temp_allocator)
+	in_cond_linked := make([]bool, len(st.rt_classes), context.temp_allocator)
 
-	scan_block :: proc(st: ^Prune_State, cbody_var_to_rc: ^map[u32]int, linked: []bool, block: []u32) {
+	scan_block :: proc(st: ^Prune_State, cbody_var_to_rc: ^map[u32]int, linked: []bool, in_cond_linked: []bool, block: []u32, in_cond: bool) {
 		for i := 0; i < len(block); i += 1 {
 			s := block[i]
 			nd := nodes[s]
 			if nd.kind == .If {
-				scan_block(st, cbody_var_to_rc, linked, list_get(nd.b))
-				scan_block(st, cbody_var_to_rc, linked, list_get(nd.c))
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.b), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.c), true)
 				continue
 			}
 			if nd.kind == .Try {
-				scan_block(st, cbody_var_to_rc, linked, list_get(nd.a))
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.a), true)
 				for h in list_get(nd.b) {
-					scan_block(st, cbody_var_to_rc, linked, list_get(nodes[h].c))
+					scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nodes[h].c), true)
 				}
-				scan_block(st, cbody_var_to_rc, linked, list_get(nd.c))
-				scan_block(st, cbody_var_to_rc, linked, list_get(nd.d))
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.c), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.d), true)
 				continue
 			}
 			// New PEP 3115 `__prepare__` pattern:
@@ -1043,6 +1070,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 							continue
 						}
 						linked[rc_idx] = true
+						in_cond_linked[rc_idx] = in_cond
 						rc := &st.rt_classes[rc_idx]
 						// Inspect metaclass argument `pargs[0]`.
 						if len(pargs) >= 1 {
@@ -1088,8 +1116,13 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 											}
 										} else if bsym.kind == .Global {
 											append(&rc.base_syms, bn.b)
-										} else if bsym.kind == .Builtin || bsym.kind == .Class {
-											// Builtin base (object, Exception, etc.) or static class: never custom meta
+										} else if bsym.kind == .Class {
+											// Static class base: never custom meta
+										} else if bsym.kind == .Builtin {
+											bt := pr_display_text(bn.a)
+											if bt != "object" && !ck_is_exc_name(bt) {
+												rc.has_unknown_base = true
+											}
 										} else {
 											rc.has_unknown_base = true
 										}
@@ -1109,6 +1142,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 							rc.has_unknown_base = true
 						}
 						// Link class binding statement(s) after `cbody(prep[1])`.
+						if bases_stmt_idx >= 0 {
+							append(&rc.site_stmts, block[bases_stmt_idx])
+						}
+						append(&rc.site_stmts, block[i - 1], s)
+						has_prep_kws := nodes[prev.b].c != 0
+						if has_prep_kws {
+							rc.has_unknown_base = true
+						}
 						if i + 1 < len(block) {
 							next1 := nodes[block[i + 1]]
 							if next1.kind == .Assign && next1.c == 0 && nodes[next1.a].kind == .Name && nodes[next1.a].b != 0 &&
@@ -1121,6 +1162,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 									   symbols[nodes[next2.a].b].kind == .Global {
 										rc.hidden_cls_sym = lhs1
 										rc.cls_sym = nodes[next2.a].b
+										append(&rc.site_stmts, block[i + 1], block[i + 2])
 										if nodes[next2.b].kind == .Name && nodes[next2.b].b == lhs1 {
 											st.rt_alias_stmt[block[i + 2]] = rc_idx
 										} else if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next2.b, block, prep_sym, lhs1) {
@@ -1129,6 +1171,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 									}
 								} else {
 									rc.cls_sym = lhs1
+									append(&rc.site_stmts, block[i + 1])
 									if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next1.b, block, prep_sym, 0) {
 										rc.opaque = false
 									}
@@ -1230,7 +1273,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 	}
 
-	scan_block(st, &cbody_var_to_rc, linked, stmts)
+	scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, stmts, false)
 	// Also link runtime classes defined inside dynamic module init functions (`__canopy_init_m*`).
 	for ii in 0 ..< len(ck_insts) {
 		if !st.inst_orig_used[ii] {
@@ -1238,7 +1281,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_block(st, &cbody_var_to_rc, linked, list_get(fn.c))
+			scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, list_get(fn.c), false)
 		}
 	}
 	// Any cbody not linked to a plain module-level assignment (e.g. local class in a function, decorated class)
@@ -1280,6 +1323,112 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 		if !prop {
 			break
+		}
+	}
+
+	// Identify side-effect-free runtime classes whose entire creation can be deferred and omitted if `!rc.used`.
+	has_init_sub_base := make([]bool, len(st.rt_classes), context.temp_allocator)
+	for i in 0 ..< len(st.rt_classes) {
+		if st.rt_classes[i].defines_init_subclass {
+			has_init_sub_base[i] = true
+		}
+	}
+	for {
+		prop := false
+		for i in 0 ..< len(st.rt_classes) {
+			if !has_init_sub_base[i] {
+				continue
+			}
+			for sub in st.rt_classes[i].sub_rts {
+				if !has_init_sub_base[sub] {
+					has_init_sub_base[sub] = true
+					prop = true
+				}
+			}
+		}
+		if !prop {
+			break
+		}
+	}
+	for i in 0 ..< len(st.rt_classes) {
+		rc := &st.rt_classes[i]
+		orig_def := ck_tmpls[ck_insts[rc.cbody_inst].tmpl].node
+		if linked[i] && !in_cond_linked[i] && !rc.used && rc.ns_param != 0 && rc.body_pure &&
+		   !rc.opaque && !rc.is_custom_meta && !rc.has_unknown_base &&
+		   !(.Decorated in nodes[orig_def].flags) && len(rc.site_stmts) >= 4 &&
+		   rc.cls_sym != 0 && symbols[rc.cls_sym].glob == 0 &&
+		   (rc.hidden_cls_sym == 0 || symbols[rc.hidden_cls_sym].glob == 0) {
+			base_has_hook := false
+			for b in rc.base_rts {
+				if has_init_sub_base[b] {
+					base_has_hook = true
+					break
+				}
+			}
+			if !base_has_hook {
+				rc.pure_prunable = true
+				for ss in rc.site_stmts {
+					st.rt_deferred_stmt[ss] = i
+				}
+			}
+		}
+	}
+
+	// Index pure top-level closure bindings `g = __canopy_closure(fn, pure_env, pure_dflt, pure_qual)`
+	// whose global symbol is not exposed via `globals()`.
+	index_pure_closures :: proc(st: ^Prune_State, block: []u32) {
+		for s in block {
+			if _, is_rt_s := st.rt_deferred_stmt[s]; is_rt_s {
+				continue
+			}
+			nd := nodes[s]
+			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
+				continue
+			}
+			gsym := nodes[nd.a].b
+			if symbols[gsym].kind != .Global || symbols[gsym].glob != 0 {
+				continue
+			}
+			if _, is_rt := st.rt_by_sym[gsym]; is_rt {
+				continue
+			}
+			if _, is_rh := st.rt_by_hidden[gsym]; is_rh {
+				continue
+			}
+			rhs := nodes[nd.b]
+			if rhs.kind != .Call || rhs.builtin != .Closure || rhs.c != 0 {
+				continue
+			}
+			cargs := list_get(rhs.b)
+			if len(cargs) != 4 || nodes[cargs[0]].kind != .Name || nodes[cargs[0]].b == 0 || symbols[nodes[cargs[0]].b].kind != .Func {
+				continue
+			}
+			if !pr_is_pure_expr(cargs[1]) || !pr_is_pure_expr(cargs[2]) || !pr_is_pure_expr(cargs[3]) {
+				continue
+			}
+			ti := emf_tmpl_of_sym(nodes[cargs[0]].b)
+			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 {
+				if _, is_cb := st.cbody_of_inst[ck_tmpls[ti].dyn_inst]; is_cb {
+					continue
+				}
+			}
+			st.deferred_closure_stmt[s] = gsym
+			lst := st.deferred_by_sym[gsym]
+			if lst.allocator.procedure == nil {
+				lst.allocator = context.temp_allocator
+			}
+			append(&lst, s)
+			st.deferred_by_sym[gsym] = lst
+		}
+	}
+	index_pure_closures(st, stmts)
+	for ii in 0 ..< len(ck_insts) {
+		if !st.inst_orig_used[ii] {
+			continue
+		}
+		fn := nodes[ck_insts[ii].node]
+		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+			index_pure_closures(st, list_get(fn.c))
 		}
 	}
 }
@@ -1594,6 +1743,17 @@ pr_mark_static_hierarchy_slots :: proc(st: ^Prune_State, cid: int) {
 	}
 }
 
+pr_mark_deferred_sym :: proc(st: ^Prune_State, sym: u32) {
+	if !st.deferred_sym_live[sym] {
+		if st.log != nil {
+			append(&st.log.deferred_syms, sym)
+			return
+		}
+		st.deferred_sym_live[sym] = true
+		st.changed = true
+	}
+}
+
 // Resolves whether expression `obj` is a receiver whose reflection can be soundly scoped
 // (returns true if handled without falling back to global `all_reflection`).
 pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool {
@@ -1783,17 +1943,19 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 	if s == 0 {
 		return
 	}
+	if _, is_rt_def := st.rt_deferred_stmt[s]; is_rt_def {
+		return
+	}
+	if _, is_cl_def := st.deferred_closure_stmt[s]; is_cl_def {
+		return
+	}
 	nd := nodes[s]
 	#partial switch nd.kind {
 	case .Pass, .Break, .Continue, .Import, .Import_From:
 		return
 	case .Func_Def:
-		// Top-level Func_Def: body is scanned only when an instance becomes live.
-		// Slot defs execute `py_f = rt_val_func(fn)` at top level unconditionally.
-		t := emf_tmpl_of_def(s)
-		if t >= 0 && ck_tmpls[t].slot {
-			pr_mark_tmpl_dyn(st, t, false)
-		}
+		// Top-level Func_Def (including non-glob slots): scanned only when read or exposed via globals().
+		return
 	case .Class_Def:
 		// Static Class_Def: methods are scanned only when live.
 		cid := int(nd.c)
@@ -2014,6 +2176,18 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 				}
 				if rc_idx, ok := st.rt_by_hidden[nd.b]; ok {
 					pr_mark_rt_used(st, rc_idx)
+				}
+				if tis, ok := st.slot_tmpls_of_sym[nd.b]; ok {
+					for ti in tis {
+						if st.log != nil {
+							append(&st.log.slot_tmpls, ti)
+						} else {
+							pr_mark_tmpl_dyn(st, ti, true)
+						}
+					}
+				}
+				if _, ok := st.deferred_by_sym[nd.b]; ok {
+					pr_mark_deferred_sym(st, nd.b)
 				}
 			case .Builtin:
 				if sym.builtin == .Eval || sym.builtin == .Exec {
@@ -2740,6 +2914,12 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		for cid in lg.static_hier_slots {
 			pr_mark_static_hierarchy_slots(st, cid)
 		}
+		for sym in lg.deferred_syms {
+			pr_mark_deferred_sym(st, sym)
+		}
+		for ti in lg.slot_tmpls {
+			pr_mark_tmpl_dyn(st, ti, true)
+		}
 	}
 }
 
@@ -2775,6 +2955,12 @@ prune_program :: proc() {
 		rt_by_hidden      = make(map[u32]int, 16, context.temp_allocator),
 		rt_alias_stmt     = make(map[u32]int, 16, context.temp_allocator),
 		rt_owner_of_inst  = make(map[int]int, 64, context.temp_allocator),
+		rt_deferred_stmt  = make(map[u32]int, 64, context.temp_allocator),
+		slot_tmpls_of_sym = make(map[u32][dynamic]int, 64, context.temp_allocator),
+		deferred_closure_stmt = make(map[u32]u32, 64, context.temp_allocator),
+		deferred_by_sym   = make(map[u32][dynamic]u32, 64, context.temp_allocator),
+		deferred_sym_live = make(map[u32]bool, 64, context.temp_allocator),
+		deferred_sym_scanned = make(map[u32]bool, 64, context.temp_allocator),
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
 		mro_loop_rc       = -1,
@@ -2800,6 +2986,17 @@ prune_program :: proc() {
 		st.inst_orig_used[i] = ck_insts[i].used
 		if ck_insts[i].used {
 			pr_index_rt_class(&st, i)
+		}
+	}
+	for ti in 0 ..< len(ck_tmpls) {
+		tm := ck_tmpls[ti]
+		if tm.slot && tm.slot_sym != 0 {
+			lst := st.slot_tmpls_of_sym[tm.slot_sym]
+			if lst.allocator.procedure == nil {
+				lst.allocator = context.temp_allocator
+			}
+			append(&lst, ti)
+			st.slot_tmpls_of_sym[tm.slot_sym] = lst
 		}
 	}
 
@@ -2871,6 +3068,32 @@ prune_program :: proc() {
 					pr_mark_rt_used(&st, i)
 				}
 			}
+		}
+
+		// Scan creation statements of any deferred pure runtime class that became used.
+		for i in 0 ..< len(st.rt_classes) {
+			rc := &st.rt_classes[i]
+			if rc.pure_prunable && rc.used && !rc.site_scanned {
+				rc.site_scanned = true
+				for ss in rc.site_stmts {
+					delete_key(&st.rt_deferred_stmt, ss)
+					pr_scan_stmt(&st, ss)
+				}
+				st.changed = true
+			}
+		}
+
+		// Scan RHS of any deferred pure top-level closure assignment whose symbol became live.
+		for gsym in st.deferred_sym_live {
+			if st.deferred_sym_scanned[gsym] {
+				continue
+			}
+			st.deferred_sym_scanned[gsym] = true
+			for ss in st.deferred_by_sym[gsym] {
+				delete_key(&st.deferred_closure_stmt, ss)
+				pr_scan_stmt(&st, ss)
+			}
+			st.changed = true
 		}
 
 		// Propagate global_dyn_attrs, all_reflection, and dunders to static class methods.
@@ -2985,6 +3208,21 @@ prune_program :: proc() {
 
 	// Rewrite pruned runtime class body functions before dropping unreachable instances.
 	pr_apply_rt_pruning(&st)
+
+	// Replace unreferenced side-effect-free runtime class creations and pure top-level closures with `pass`.
+	for i in 0 ..< len(st.rt_classes) {
+		rc := st.rt_classes[i]
+		if rc.pure_prunable && !rc.used {
+			for ss in rc.site_stmts {
+				nodes[ss] = Node{kind = .Pass, pos = nodes[ss].pos}
+			}
+		}
+	}
+	for ss, gsym in st.deferred_closure_stmt {
+		if !st.deferred_sym_live[gsym] {
+			nodes[ss] = Node{kind = .Pass, pos = nodes[ss].pos}
+		}
+	}
 
 	// Commit function/thunk instance pruning results.
 	for ii in 0 ..< n_insts {
