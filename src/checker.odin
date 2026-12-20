@@ -6030,6 +6030,13 @@ ck_method_call :: proc(n: u32) -> Type_Id {
 		ok = method == .Str_Upper || method == .Str_Lower
 	case .Value:
 		is_view := method == .Dict_Keys || method == .Dict_Values || method == .Dict_Items
+		if nodes[callee.a].kind == .Call && nodes[nodes[callee.a].a].kind == .Name {
+			recv_fn := intern_get(nodes[nodes[callee.a].a].a)
+			if strings.has_prefix(recv_fn, "__canopy_getmod_") || recv_fn == "__canopy_mkmod" {
+				user_result := ck_user_name_call(n)
+				return TY_VIEW if is_view && user_result != TY_INVALID else user_result
+			}
+		}
 		if ck_is_user_name(callee.b) {
 			if ck_unimpl_name(callee.b) && !ld_pos_is_lib_or_tp(nd.pos) {
 				fatal(nd.pos, "method '%s' of a builtin type is not supported: a value of unknown type could hold a str, float or dict view whose '%s' is not implemented, even though a class of this program also defines '%s'", text, text, text)
@@ -7131,7 +7138,7 @@ ck_is_user_name :: proc(name: u32) -> bool {
 	if ck_attr_names[name] {
 		return true
 	}
-	if len(classes) == 0 && !p_rtc_made && !ck_eval_used {
+	if len(classes) == 0 && !p_rtc_made && !ck_eval_used && !ld_has_dyn_attr_mods && !pybridge_used {
 		return false
 	}
 	text := intern_get(name)

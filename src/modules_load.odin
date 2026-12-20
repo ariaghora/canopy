@@ -192,6 +192,7 @@ ld_all_reachable: bool
 ld_attr_refs:     map[u32]bool // names read as `x.name` anywhere
 ld_mod_refs:      map[u64]bool // (module, name) read as a plain name inside that module (ld_ref_key)
 ld_globals_mods:  map[int]bool // modules that call globals(): all of their own functions are reachable (globals() reaches no other module)
+ld_has_dyn_attr_mods: bool // true if any loaded module dynamically adds/mutates attributes (has_dyn_attrs)
 ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name in __canopy_nsN["m"]
 ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getattr__ closure
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
@@ -8596,6 +8597,7 @@ ld_detect_dyn_attr_mods :: proc() {
 		}
 		ld_modules[target].has_dyn_attrs = true
 		ld_modules[target].sync_mod_obj = true
+		ld_has_dyn_attr_mods = true
 		if ld_globals_mods == nil {
 			ld_globals_mods = make(map[int]bool)
 		}
