@@ -642,6 +642,11 @@ static PyTypeObject CanopyMetaType = {
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
 };
 
+static PyGetSetDef pyb_inst_getset[2] = {
+    { "__dict__", NULL, NULL, NULL, NULL },
+    { NULL, NULL, NULL, NULL, NULL },
+};
+
 static PyTypeObject CanopyInstType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "canopy.ObjectProxy",
@@ -996,6 +1001,9 @@ static void pyb_ensure_init(void)
         if (PyType_Ready(&CanopyMetaType) < 0) {
             PyErr_Clear();
         }
+        pyb_inst_getset[0].get = PyObject_GenericGetDict;
+        pyb_inst_getset[0].set = PyObject_GenericSetDict;
+        CanopyInstType.tp_getset = pyb_inst_getset;
         CanopyInstType.tp_new = PyType_GenericNew;
         if (PyType_Ready(&CanopyInstType) < 0) {
             PyErr_Clear();
