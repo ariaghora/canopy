@@ -192,6 +192,7 @@ static const rt_name *cls_mangle_slot(const char *cname, rt_str s)
  * the first base has them or `__slots__` leaves them out), the member descriptors of `__slots__`, then `__doc__` as None. */
 static void cls_fill_namespace(rt_class *c, rt_val bases)
 {
+    (void)bases;
     ntab *nt = (ntab *)c->extra;
     const ntab_ent *se = ntab_find(nt, cls_nm("__slots__"));
     bool has_slots = se != NULL, slot_dict = false, slot_weak = false;
