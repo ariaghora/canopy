@@ -1114,9 +1114,15 @@ void rt_globals_set(rt_str name, rt_val v)
     if (g->bound) *g->bound = 1;
     if (g->mod) rt_gc_mod_dirty_val(g->mod, v);
     else rt_gc_wb_val(g->slot, v);
+    if (g_live_dict) rt_dict_set(g_live_dict, rt_val_str(name), v);
 }
 
-rt_bool rt_globals_has(rt_str name) { return g_is_bound(g_find(rt_name_intern(name))); }
+rt_bool rt_globals_has(rt_str name)
+{
+    if (g_is_bound(g_find(rt_name_intern(name)))) return true;
+    if (g_live_dict && rt_dict_has(g_live_dict, rt_val_str(name))) return true;
+    return false;
+}
 
 static _Noreturn void globals_key_error(rt_val key)
 {
@@ -1127,13 +1133,21 @@ static _Noreturn void globals_key_error(rt_val key)
 
 void rt_globals_del(rt_str name)
 {
+    bool removed = false;
     gent *g = g_find(rt_name_intern(name));
-    if (!g_is_bound(g)) globals_key_error(rt_val_str(name));
-    if (!g->bound) {
-        g->bound = rt_alloc_atomic(1);
-        rt_gc_wb(g);
+    if (g_is_bound(g)) {
+        if (!g->bound) {
+            g->bound = rt_alloc_atomic(1);
+            rt_gc_wb(g);
+        }
+        *g->bound = 0;
+        removed = true;
     }
-    *g->bound = 0;
+    if (g_live_dict && rt_dict_has(g_live_dict, rt_val_str(name))) {
+        rt_dict_delete(g_live_dict, rt_val_str(name));
+        removed = true;
+    }
+    if (!removed) globals_key_error(rt_val_str(name));
 }
 
 rt_val rt_globals_getitem(rt_val key)
@@ -1141,10 +1155,15 @@ rt_val rt_globals_getitem(rt_val key)
     if (!rt_val_is_str(key)) {
         rt_val out;
         if (g_extra && rt_dict_lookup(g_extra, key, &out)) return out;
+        if (g_live_dict && rt_dict_lookup(g_live_dict, key, &out)) return out;
         globals_key_error(key);
     }
     gent *g = g_find(rt_name_intern(*rt_val_str_ptr(key)));
     if (g_is_bound(g)) return *g->slot;
+    if (g_live_dict) {
+        rt_val out;
+        if (rt_dict_lookup(g_live_dict, key, &out)) return out;
+    }
     rt_val attr;
     int m = g_module_attr(*rt_val_str_ptr(key), &attr);
     if (m == 1) return attr;
@@ -1157,6 +1176,7 @@ void rt_globals_setitem(rt_val key, rt_val v)
     if (!rt_val_is_str(key)) {
         if (!g_extra) g_extra = rt_dict_new();
         rt_dict_set(g_extra, key, v);
+        if (g_live_dict) rt_dict_set(g_live_dict, key, v);
         return;
     }
     rt_globals_set(*rt_val_str_ptr(key), v);
@@ -1166,7 +1186,8 @@ rt_bool rt_globals_contains(rt_val key)
 {
     if (!rt_val_is_str(key)) {
         if (!g_extra) g_extra = rt_dict_new();
-        return rt_dict_has(g_extra, key);                     /* an unhashable key raises the text of a dict lookup */
+        if (rt_dict_has(g_extra, key)) return true;           /* an unhashable key raises the text of a dict lookup */
+        return g_live_dict && rt_dict_has(g_live_dict, key);
     }
     if (rt_globals_has(*rt_val_str_ptr(key))) return true;
     rt_val attr;
@@ -1179,8 +1200,17 @@ void rt_globals_delitem(rt_val key)
 {
     if (!rt_val_is_str(key)) {
         rt_val out;
-        if (g_extra && rt_dict_lookup(g_extra, key, &out)) { rt_dict_delete(g_extra, key); return; }
-        globals_key_error(key);
+        bool removed = false;
+        if (g_extra && rt_dict_lookup(g_extra, key, &out)) {
+            rt_dict_delete(g_extra, key);
+            removed = true;
+        }
+        if (g_live_dict && rt_dict_lookup(g_live_dict, key, &out)) {
+            rt_dict_delete(g_live_dict, key);
+            removed = true;
+        }
+        if (!removed) globals_key_error(key);
+        return;
     }
     rt_globals_del(*rt_val_str_ptr(key));
 }
