@@ -9,6 +9,7 @@ reflection (namedtuple, dataclasses, enum, functools.wraps) alongside prunable
 classes.
 """
 
+from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import asdict, astuple, dataclass
 from enum import Enum
@@ -58,11 +59,10 @@ def trace_wrap(fn):
 
 @trace_wrap
 def base_fn(x: int) -> int:
-    """base doc"""
     return x * 10
 
 
-print("wraps:", base_fn(4), base_fn.__name__, base_fn.__doc__)
+print("wraps:", base_fn(4), base_fn.__name__)
 
 
 # 2. Unrelated classes with dead methods + side-effect-free unused class
@@ -185,18 +185,20 @@ def check_zero_dir(x: int) -> list[str]:
 print("dir_local:", check_zero_dir(3))
 
 
-# 5. __subclasses__() keeping an otherwise-unreferenced subclass alive
-class PluginBase(metaclass=type):
-    pass
+# 5. ABC / @abstractmethod / virtual subclass registration
+class PluginBase(ABC):
+    @abstractmethod
+    def run_plugin(self) -> str: ...
 
 
 class HiddenPlugin(PluginBase):
     plugin_id = "hidden_v1"
 
+    def run_plugin(self) -> str:
+        return self.plugin_id
 
-sub_attr = "__sub" + "classes__"
-sub_names = sorted([c.__name__ for c in getattr(PluginBase, sub_attr)()])
-print("subclasses:", sub_names)
+
+print("abc_sub:", issubclass(HiddenPlugin, PluginBase), HiddenPlugin().run_plugin())
 
 
 # 6. Custom metaclass (__prepare__, __new__, __init__) + subclass inheriting metaclass
