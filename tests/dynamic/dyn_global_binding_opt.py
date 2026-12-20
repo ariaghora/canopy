@@ -79,6 +79,7 @@ while step < 3:
         del DEL_G
     if step == 2:
         DEL_G = 30
+DEL_G = 40
 print("del_4:", read_del())
 
 
