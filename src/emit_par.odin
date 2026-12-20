@@ -184,9 +184,19 @@ em_par_emit_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 	_ = worker_id
 	ctx := (^Em_Par_Emit_Ctx)(user_data)
 	em_par_mode = true
+	worker_out := strings.builder_make_len_cap(0, 16384, context.allocator)
+	worker_cached_names := make(map[u32]int, 32, context.allocator)
+	worker_sbox_map := make(map[string]int, 32, context.allocator)
+	worker_native_mods := make(map[string]bool, 8, context.allocator)
+	worker_mod_roots := make(map[int]struct{}, 8, context.allocator)
 	for i in start ..< end {
 		item := ctx.items[i]
-		em_out = strings.builder_make_len_cap(0, 512, context.allocator)
+		strings.builder_reset(&worker_out)
+		clear(&worker_cached_names)
+		clear(&worker_sbox_map)
+		clear(&worker_native_mods)
+		clear(&worker_mod_roots)
+		em_out = worker_out
 		em_ind = 0
 		em_tmp = 0
 		em_comp_iter = false
@@ -203,15 +213,15 @@ em_par_emit_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 		em_gen = {}
 		em_need_check_num = false
 		em_cast_used = {}
-		em_cached_names = make(map[u32]int, 8, context.temp_allocator)
+		em_cached_names = worker_cached_names
 		em_cached_order = {}
 		em_aic_count = 0
 		em_sic_count = 0
 		em_cic_count = 0
-		em_sbox_map = make(map[string]int, 8, context.temp_allocator)
+		em_sbox_map = worker_sbox_map
 		em_sbox_order = {}
-		em_native_mods = make(map[string]bool, 4, context.temp_allocator)
-		em_mod_roots_owners = make(map[int]struct{}, 4, context.temp_allocator)
+		em_native_mods = worker_native_mods
+		em_mod_roots_owners = worker_mod_roots
 		em_par_has_patch = false
 
 		switch item.kind {
@@ -226,9 +236,16 @@ em_par_emit_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 		case .Meth_Thunk:
 			em_emit_one_meth_thunk(u32(item.idx))
 		}
+		worker_out = em_out
+		worker_cached_names = em_cached_names
+		worker_sbox_map = em_sbox_map
+		worker_native_mods = em_native_mods
+		worker_mod_roots = em_mod_roots_owners
+		code_copy := make([]u8, len(em_out.buf), context.allocator)
+		copy(code_copy, em_out.buf[:])
 
 		res := Em_Par_Result {
-			code           = em_out.buf[:],
+			code           = code_copy,
 			has_patch      = em_par_has_patch,
 			need_check_num = em_need_check_num,
 			cast_used      = em_cast_used[:],

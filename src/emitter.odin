@@ -539,11 +539,27 @@ em_write_c_byte :: proc(sb: ^strings.Builder, c: byte) {
 
 // A C string literal with every byte but printable ASCII (and `"`, `\`, `?`) as a 3-digit octal escape.
 emf_c_lit :: proc(text: string) -> string {
-	sb: strings.Builder
-	strings.builder_init(&sb, context.temp_allocator)
+	sb := strings.builder_make_len_cap(0, len(text) + 2, context.temp_allocator)
 	strings.write_byte(&sb, '"')
-	for k in 0 ..< len(text) {
-		em_write_c_byte(&sb, text[k])
+	n := len(text)
+	k := 0
+	for k < n {
+		run := k
+		for k < n {
+			c := text[k]
+			if c >= 0x20 && c < 0x7f && c != '"' && c != '\\' && c != '?' {
+				k += 1
+			} else {
+				break
+			}
+		}
+		if k > run {
+			strings.write_string(&sb, text[run:k])
+		}
+		if k < n {
+			em_write_c_byte(&sb, text[k])
+			k += 1
+		}
 	}
 	strings.write_byte(&sb, '"')
 	return strings.to_string(sb)
@@ -1092,17 +1108,35 @@ em_internal :: proc(pos: u32, what: string) -> ! {
 	fatal(pos, "internal error in the emitter: %s", what)
 }
 
+EM_INDENT_SPACES :: "                                                                "
+
 // One indented line made of the parts. No parts: an empty line.
 em_ln :: proc(parts: ..string) {
 	if len(parts) > 0 {
-		for _ in 0 ..< em_ind {
-			strings.write_string(&em_out, "    ")
+		indent := EM_INDENT_SPACES
+		spaces := em_ind * 4
+		for spaces >= len(indent) {
+			strings.write_string(&em_out, indent)
+			spaces -= len(indent)
+		}
+		if spaces > 0 {
+			strings.write_string(&em_out, indent[:spaces])
 		}
 	}
 	for part in parts {
 		strings.write_string(&em_out, part)
 	}
 	strings.write_byte(&em_out, '\n')
+}
+
+// Fast temp-allocated string concatenation with one decimal integer (avoids fmt.tprintf overhead in hot loops).
+em_fmt_int :: proc(prefix: string, n: int, suffix: string = "") -> string {
+	num_buf: [24]u8
+	num := strconv.write_int(num_buf[:], i64(n), 10)
+	if len(suffix) == 0 {
+		return strings.concatenate({prefix, num}, context.temp_allocator)
+	}
+	return strings.concatenate({prefix, num, suffix}, context.temp_allocator)
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,9 +1177,9 @@ em_c_type :: proc(t: Type_Id) -> string {
 // A C declaration of `name` with the C type `ctype`: `rt_int x`, `rt_list *x`.
 em_cdecl :: proc(ctype: string, name: string) -> string {
 	if strings.has_suffix(ctype, "*") {
-		return fmt.tprintf("%s%s", ctype, name)
+		return strings.concatenate({ctype, name}, context.temp_allocator)
 	}
-	return fmt.tprintf("%s %s", ctype, name)
+	return strings.concatenate({ctype, " ", name}, context.temp_allocator)
 }
 
 // A static type whose C type is rt_val: Value, and every Num.
@@ -1398,10 +1432,14 @@ em_temp_c :: proc(ctype: string, expr: string) -> string {
 		}
 		return field
 	}
-	name := fmt.tprintf("t%d", em_tmp)
+	name := em_fmt_int("t", em_tmp)
 	// an iterator is passed by address, so it lives in memory and needs no volatile
-	decl := fmt.tprintf("volatile %s", name) if em_vol_temps && ctype != "rt_iter" else name
-	em_ln(em_cdecl(ctype, decl), " = ", expr, ";")
+	sep := "" if len(ctype) > 0 && ctype[len(ctype) - 1] == '*' else " "
+	if em_vol_temps && ctype != "rt_iter" {
+		em_ln(ctype, sep, "volatile ", name, " = ", expr, ";")
+	} else {
+		em_ln(ctype, sep, name, " = ", expr, ";")
+	}
 	if em_tmp > EM_INLINE_INT_TEMPS && em_tmp % 64 == 0 {
 		// a very long run of calls with no branch is one basic block, and the C compiler's instruction selection takes time that grows with
 		// the square of its size (8000 `x + x` terms: 7.7 s, against 0.7 s with a branch every 64 temps). The branch is never taken.
@@ -5359,9 +5397,9 @@ emc_name :: proc(id: u32) -> string {
 	}
 	if em_par_mode {
 		em_par_has_patch = true
-		return fmt.tprintf("canopy_nm[\x01N%d\x02]", idx)
+		return em_fmt_int("canopy_nm[\x01N", idx, "\x02]")
 	}
-	return fmt.tprintf("canopy_nm[%d]", idx)
+	return em_fmt_int("canopy_nm[", idx, "]")
 }
 
 em_alloc_aic :: proc() -> string {
@@ -5369,9 +5407,9 @@ em_alloc_aic :: proc() -> string {
 	em_aic_count += 1
 	if em_par_mode {
 		em_par_has_patch = true
-		return fmt.tprintf("&canopy_aic[\x01A%d\x02]", idx)
+		return em_fmt_int("&canopy_aic[\x01A", idx, "\x02]")
 	}
-	return fmt.tprintf("&canopy_aic[%d]", idx)
+	return em_fmt_int("&canopy_aic[", idx, "]")
 }
 
 em_alloc_sic :: proc() -> string {
@@ -5379,9 +5417,9 @@ em_alloc_sic :: proc() -> string {
 	em_sic_count += 1
 	if em_par_mode {
 		em_par_has_patch = true
-		return fmt.tprintf("&canopy_sic[\x01I%d\x02]", idx)
+		return em_fmt_int("&canopy_sic[\x01I", idx, "\x02]")
 	}
-	return fmt.tprintf("&canopy_sic[%d]", idx)
+	return em_fmt_int("&canopy_sic[", idx, "]")
 }
 
 em_alloc_cic :: proc() -> string {
@@ -5389,9 +5427,9 @@ em_alloc_cic :: proc() -> string {
 	em_cic_count += 1
 	if em_par_mode {
 		em_par_has_patch = true
-		return fmt.tprintf("&canopy_cic[\x01C%d\x02]", idx)
+		return em_fmt_int("&canopy_cic[\x01C", idx, "\x02]")
 	}
-	return fmt.tprintf("&canopy_cic[%d]", idx)
+	return em_fmt_int("&canopy_cic[", idx, "]")
 }
 
 em_sbox_lit :: proc(lit: string) -> string {
@@ -5405,9 +5443,9 @@ em_sbox_lit :: proc(lit: string) -> string {
 	}
 	if em_par_mode {
 		em_par_has_patch = true
-		return fmt.tprintf("rt_val_str_box(&canopy_sbox[\x01S%d\x02])", idx)
+		return em_fmt_int("rt_val_str_box(&canopy_sbox[\x01S", idx, "\x02])")
 	}
-	return fmt.tprintf("rt_val_str_box(&canopy_sbox[%d])", idx)
+	return em_fmt_int("rt_val_str_box(&canopy_sbox[", idx, "])")
 }
 
 emc_read_field :: proc(obj: string, cid: u32, f: Class_Field) -> string {
