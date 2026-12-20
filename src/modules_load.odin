@@ -6257,6 +6257,7 @@ rw_shadow:  [dynamic]u32
 rw_f:       Rw_Fscope
 rw_in_func: u32
 rw_cond:    int // how many if, loop or except blocks enclose the import statement being rewritten
+rw_in_ann:  int // > 0 while rewriting a type annotation (PEP 563 / PEP 649: not eagerly evaluated at def/class time)
 
 rw_is_shadow :: proc(name: u32) -> bool {
 	for s in rw_shadow {
@@ -6798,7 +6799,7 @@ rw_module_attr :: proc(n: u32, target: int) {
 		nodes[n] = nodes[read]
 		return
 	}
-	if (rw_in_func != 0 || rw_cond > 0) && ld_allows_c_fallback(rw_mi) {
+	if ((rw_in_func != 0 || rw_cond > 0) && ld_allows_c_fallback(rw_mi)) || rw_in_ann > 0 {
 		read := ld_unbound_read(nd.pos, fmt.aprintf("module '%s' has no attribute '%s'", ld_modules[target].name_text, intern_get(nd.b)))
 		nodes[n] = nodes[read]
 		return
@@ -7790,7 +7791,9 @@ rw_stmt :: proc(n: u32, in_class: bool, out: ^[dynamic]u32, depth: int, hoist: b
 			append(out, node_add(Node{kind = .Del, pos = nd.pos, a = list_add([]u32{del_name})}))
 		}
 	case .Ann_Assign:
+		rw_in_ann += 1
 		rw_expr(nd.b)
+		rw_in_ann -= 1
 		if nd.c != 0 {
 			rw_expr(nd.c)
 		}
@@ -7900,14 +7903,24 @@ rw_stmt :: proc(n: u32, in_class: bool, out: ^[dynamic]u32, depth: int, hoist: b
 			word := params[k + 1]
 			if word != 0 {
 				if nodes[word].kind == .Param_Default {
-					if nodes[word].a != 0 { rw_expr(nodes[word].a) }
+					if nodes[word].a != 0 {
+						rw_in_ann += 1
+						rw_expr(nodes[word].a)
+						rw_in_ann -= 1
+					}
 					if nodes[word].b != 0 { rw_expr(nodes[word].b) }
 				} else {
+					rw_in_ann += 1
 					rw_expr(word)
+					rw_in_ann -= 1
 				}
 			}
 		}
-		if nd.d != 0 { rw_expr(nd.d) }
+		if nd.d != 0 {
+			rw_in_ann += 1
+			rw_expr(nd.d)
+			rw_in_ann -= 1
+		}
 		if !in_class && rw_mi > 0 && !rw_f.on {
 			rw_bound_top[orig_fn] = true
 		}
