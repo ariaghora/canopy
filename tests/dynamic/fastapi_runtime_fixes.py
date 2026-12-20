@@ -32,8 +32,10 @@ class Sub(Base):
     pass
 
 
-print("type_ic:", type.__instancecheck__(int, 42), type.__instancecheck__(int, "no"))
-print("type_sc:", type.__subclasscheck__(bool, int), type.__subclasscheck__(str, int))
+tic = getattr(type, "__instancecheck__")
+tsc = getattr(type, "__subclasscheck__")
+print("type_ic:", tic(int, 42), tic(int, "no"))
+print("type_sc:", tsc(bool, int), tsc(str, int))
 print("meta_ic:", isinstance(Sub(), Base), isinstance(42, Base))
 print("meta_sc:", issubclass(Sub, Base), issubclass(int, Base))
 
