@@ -188,6 +188,35 @@ void rt_mod_register_lazy(rt_str name, void (*init_fn)(void))
     lazy_mod_count++;
 }
 
+void rt_mod_register_batch(const rt_mod_reg_desc *mods, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        rt_str s = { mods[i].name, (int64_t)strlen(mods[i].name) };
+        if (mods[i].init_fn) rt_mod_register_lazy(s, mods[i].init_fn);
+        else (void)rt_mod_register(s);
+    }
+}
+
+void rt_mod_export_apply(rt_val m, const rt_mod_export *exps, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (exps[i].flag && !*exps[i].flag) continue;
+        rt_val v;
+        switch (exps[i].kind) {
+        case 0: v = *(const rt_val *)exps[i].ptr; break;
+        case 1: v = rt_val_list(*(rt_list *const *)exps[i].ptr); break;
+        case 2: v = rt_val_dict(*(rt_dict *const *)exps[i].ptr); break;
+        case 3: v = rt_val_tuple(*(rt_tuple *const *)exps[i].ptr); break;
+        case 4: v = rt_val_str(*(const rt_str *)exps[i].ptr); break;
+        case 5: v = rt_pint_to_val(*(const rt_pint *)exps[i].ptr); break;
+        case 6: v = rt_val_float(*(const rt_float *)exps[i].ptr); break;
+        case 7: v = rt_val_bool(*(const rt_bool *)exps[i].ptr); break;
+        default: continue;
+        }
+        if (!rt_val_is_dummy(v)) rt_val_setattr(m, rt_name_c(exps[i].name), v);
+    }
+}
+
 bool rt_mod_run_lazy(rt_str name, rt_val *out)
 {
     for (size_t i = 0; i < lazy_mod_count; i++) {

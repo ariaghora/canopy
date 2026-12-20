@@ -1173,6 +1173,7 @@ void rt_list_box(rt_list *l);                                            /* prom
 extern rt_list *rt_argv;                                                 /* sys.argv, a list of str; only the forms the checker allows read it (never element 0) */
 rt_list *rt_list_from(int64_t n, const rt_val *items);                   /* copies */
 rt_list *rt_list_from_i64(int64_t n, const rt_int *items);               /* copies plain int64_t items as RT_LIST_INT */
+rt_list *rt_list_from_sbox(const rt_str_box *sbox, const uint32_t *idx, int64_t n);
 rt_list *rt_list_copy(const rt_list *l);
 static inline rt_int rt_list_len(const rt_list *l) { return l->len; }
 static inline rt_val rt_list_item(const rt_list *l, int64_t i) { return l->kind == RT_LIST_INT ? rt_val_int(l->u.i[i]) : l->u.v[i]; }
@@ -1254,6 +1255,7 @@ rt_bool rt_list_contains(rt_list *l, rt_val x);
 /* ---------- tuple ---------- */
 rt_tuple *rt_tuple_new(int64_t n);                                       /* n items, all None; fill with t->items[k] = ... */
 rt_tuple *rt_tuple_from(int64_t n, const rt_val *items);                 /* copies */
+rt_tuple *rt_tuple_from_sbox(const rt_str_box *sbox, const uint32_t *idx, int64_t n);
 rt_tuple *rt_tuple_from_list(const rt_list *l);
 rt_tuple *rt_tuple_empty(void);
 static inline rt_int rt_tuple_len(const rt_tuple *t) { return t->len; }
@@ -1264,6 +1266,7 @@ rt_bool rt_tuple_contains(rt_tuple *t, rt_val x);
 
 /* ---------- dict (insertion ordered; 1 == 1.0 == True are one key; unhashable key: TypeError: unhashable type: 'list') ---------- */
 rt_dict *rt_dict_new(void);  rt_dict *rt_dict_new_cap(int64_t n);
+rt_dict *rt_dict_from_sbox_pairs(const rt_str_box *sbox, const uint32_t *idx, int64_t npairs);
 static inline rt_int rt_dict_len(const rt_dict *d) { return d->len; }
 rt_bool rt_dict_lookup(rt_dict *d, rt_val key, rt_val *out);             /* false when absent (no error), *out untouched */
 rt_val rt_dict_get(rt_dict *d, rt_val key);                              /* KeyError: <repr of key> */
@@ -1821,6 +1824,10 @@ rt_val rt_mod_new(rt_str name);
 rt_val rt_mod_register(rt_str name);
 rt_val rt_mod_register_meta(rt_str name, rt_str origin, rt_str pkg_dir, rt_str pkg_name);
 void rt_mod_register_lazy(rt_str name, void (*init_fn)(void));
+typedef struct { const char *name; void (*init_fn)(void); } rt_mod_reg_desc;
+void rt_mod_register_batch(const rt_mod_reg_desc *mods, size_t n);
+typedef struct { const char *name; const void *ptr; const rt_bool *flag; uint8_t kind; } rt_mod_export;
+void rt_mod_export_apply(rt_val m, const rt_mod_export *exps, size_t n);
 bool rt_mod_run_lazy(rt_str name, rt_val *out);
 rt_val rt_native_module(const char *name);
 rt_val rt_native_attr(const char *module, const char *attr);

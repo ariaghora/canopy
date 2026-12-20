@@ -111,6 +111,15 @@ rt_list *rt_list_from_i64(int64_t n, const rt_int *items)
     return l;
 }
 
+rt_list *rt_list_from_sbox(const rt_str_box *sbox, const uint32_t *idx, int64_t n)
+{
+    if (n <= 0) return rt_list_new();
+    rt_list *l = rt_list_new_cap(n);
+    for (int64_t k = 0; k < n; k++) l->u.v[k] = rt_val_str_box(&sbox[idx[k]]);
+    l->len = n;
+    return l;
+}
+
 rt_list *rt_list_copy(const rt_list *l)
 {
     bool mt = rt_mt_is_active();
@@ -451,6 +460,14 @@ rt_tuple *rt_tuple_from(int64_t n, const rt_val *items)
     return t;
 }
 
+rt_tuple *rt_tuple_from_sbox(const rt_str_box *sbox, const uint32_t *idx, int64_t n)
+{
+    if (n <= 0) return rt_tuple_empty();
+    rt_tuple *t = tuple_alloc_uninit(n);
+    for (int64_t k = 0; k < n; k++) t->items[k] = rt_val_str_box(&sbox[idx[k]]);
+    return t;
+}
+
 rt_tuple *rt_tuple_from_list(const rt_list *l)
 {
     if (l->len <= 0) return rt_tuple_empty();
@@ -630,6 +647,15 @@ rt_dict *rt_dict_new_cap(int64_t n)
 }
 
 rt_dict *rt_dict_new(void) { return rt_dict_new_cap(0); }
+
+rt_dict *rt_dict_from_sbox_pairs(const rt_str_box *sbox, const uint32_t *idx, int64_t npairs)
+{
+    rt_dict *d = rt_dict_new_cap(npairs);
+    for (int64_t k = 0; k < npairs; k++) {
+        rt_dict_set(d, rt_val_str_box(&sbox[idx[2 * k]]), rt_val_str_box(&sbox[idx[2 * k + 1]]));
+    }
+    return d;
+}
 
 static void dict_place_raw(rt_dict *d, rt_val key, int64_t h, rt_val value)
 {

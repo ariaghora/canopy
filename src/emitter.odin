@@ -201,7 +201,12 @@ emit_c :: proc() -> string {
 		}
 	}
 	if native_sys_used && len(ld_modules) > 1 {
-		em_ln("rt_mod_register(RT_STR(\"__main__\"));")
+		Mod_Reg :: struct {
+			name:    string,
+			init_fn: string,
+		}
+		mregs := make([dynamic]Mod_Reg, 0, len(ld_modules), context.temp_allocator)
+		append(&mregs, Mod_Reg{name = "__main__", init_fn = "NULL"})
 		for mi in 1 ..< len(ld_modules) {
 			mn := ld_modules[mi].shown_name if ld_modules[mi].shown_name != "" else ld_modules[mi].name_text
 			if mn == "" {
@@ -211,15 +216,23 @@ emit_c :: proc() -> string {
 				if ld_modules[mi].dyn_name != 0 {
 					for inst in ck_insts {
 						if inst.used && nodes[inst.node].a == ld_modules[mi].dyn_name && len(list_get(nodes[inst.node].b)) == 0 && types[types[nodes[inst.node].type].a].kind == .None {
-							em_ln(fmt.tprintf("rt_mod_register_lazy(RT_STR(%s), %s);", emf_c_lit(mn), inst.cname))
+							append(&mregs, Mod_Reg{name = mn, init_fn = inst.cname})
 							break
 						}
 					}
 				}
 				continue
 			}
-			em_ln(fmt.tprintf("rt_mod_register(RT_STR(%s));", emf_c_lit(mn)))
+			append(&mregs, Mod_Reg{name = mn, init_fn = "NULL"})
 		}
+		em_ln(fmt.tprintf("static const rt_mod_reg_desc canopy_mregs[%d] = {{", len(mregs)))
+		em_ind += 1
+		for mr in mregs {
+			em_ln(fmt.tprintf("{{ %s, %s }},", emf_c_lit(mr.name), mr.init_fn))
+		}
+		em_ind -= 1
+		em_ln("};")
+		em_ln(fmt.tprintf("rt_mod_register_batch(canopy_mregs, %d);", len(mregs)))
 	}
 	for name in gc_root_calls {
 		em_ln(name, "();")
@@ -2392,6 +2405,12 @@ em_list_display :: proc(n: Node) -> string {
 	if len(items) == 0 {
 		return em_temp(TY_LIST, "rt_list_new()")
 	}
+	if len(items) >= 4 {
+		if idxs, ok := em_try_sbox_indices(items); ok {
+			arr := em_u32_table(idxs)
+			return em_temp(TY_LIST, fmt.tprintf("rt_list_from_sbox(canopy_sbox, %s, %d)", arr, len(items)))
+		}
+	}
 	atoms := em_elements(items)
 	arr := em_array(atoms)
 	return em_temp(TY_LIST, fmt.tprintf("rt_list_from(%d, %s)", len(items), arr))
@@ -2405,6 +2424,12 @@ em_tuple_display :: proc(n: Node) -> string {
 	}
 	if len(items) == 0 {
 		return em_temp(TY_TUPLE, "rt_tuple_empty()")
+	}
+	if len(items) >= 4 {
+		if idxs, ok := em_try_sbox_indices(items); ok {
+			arr := em_u32_table(idxs)
+			return em_temp(TY_TUPLE, fmt.tprintf("rt_tuple_from_sbox(canopy_sbox, %s, %d)", arr, len(items)))
+		}
 	}
 	atoms := em_elements(items)
 	arr := em_array(atoms)
@@ -2424,6 +2449,12 @@ em_dict_display :: proc(n: Node) -> string {
 		}
 	}
 	if !unpack {
+		if count >= 4 {
+			if idxs, ok := em_try_sbox_indices(words); ok {
+				arr := em_u32_table(idxs)
+				return em_temp(TY_DICT, fmt.tprintf("rt_dict_from_sbox_pairs(canopy_sbox, %s, %d)", arr, count))
+			}
+		}
 		atoms := em_elements(words)
 		d := em_temp(TY_DICT, fmt.tprintf("rt_dict_new_cap(%d)", count))
 		for k in 0 ..< count {
@@ -4745,9 +4776,101 @@ em_raise :: proc(n: Node) {
 // ---------------------------------------------------------------------------
 
 em_block :: proc(ref: u32) {
-	for s in list_get(ref) {
+	stmts := list_get(ref)
+	i := 0
+	for i < len(stmts) {
+		if batch_end := em_try_mod_set_batch(stmts, i); batch_end > i {
+			i = batch_end
+			continue
+		}
+		s := stmts[i]
 		em_stmt(s)
+		i += 1
 	}
+}
+
+// Batch consecutive `__canopy_mod_set(m, "name", global)` statements into one static const descriptor table
+// + `rt_mod_export_apply` call, shrinking py___canopy_getmod_* functions dramatically.
+em_try_mod_set_batch :: proc(stmts: []u32, start: int) -> int {
+	Mod_Exp :: struct {
+		key:  string,
+		ptr:  string,
+		flag: string,
+		kind: u8,
+	}
+	m_sym := u32(0)
+	m_node := u32(0)
+	exps := make([dynamic]Mod_Exp, 0, 16, context.temp_allocator)
+	j := start
+	for j < len(stmts) {
+		st := nodes[stmts[j]]
+		if st.kind != .Expr_Stmt {
+			break
+		}
+		call := nodes[st.a]
+		if call.kind != .Call || call.builtin != .Mod_Set {
+			break
+		}
+		args := list_get(call.b)
+		if len(args) != 3 {
+			break
+		}
+		mn := nodes[args[0]]
+		if mn.kind != .Name || mn.b == 0 || types[mn.type].kind != .Value || .Maybe_Unbound in mn.flags {
+			break
+		}
+		if m_sym == 0 {
+			m_sym = mn.b
+			m_node = args[0]
+		} else if mn.b != m_sym {
+			break
+		}
+		vn := nodes[args[2]]
+		if vn.kind == .Name && vn.d == ATTR_MOD_GLOBAL && vn.b == 0 {
+			j += 1
+			continue
+		}
+		if vn.kind != .Name || vn.b == 0 || symbols[vn.b].kind != .Global || vn.a == u32(Name_Id.Dunder_Name) {
+			break
+		}
+		kind: u8 = 255
+		#partial switch types[vn.type].kind {
+		case .Value, .Num: kind = 0
+		case .List:        kind = 1
+		case .Dict:        kind = 2
+		case .Tuple:       kind = 3
+		case .Str:         kind = 4
+		case .Int:         kind = 5
+		case .Float:       kind = 6
+		case .Bool:        kind = 7
+		}
+		if kind == 255 {
+			break
+		}
+		flag := fmt.tprintf("&%s", em_flag_name(vn.b)) if symbols[vn.b].needs_set_flag else "NULL"
+		append(&exps, Mod_Exp{
+			key  = intern_get(nodes[args[1]].a),
+			ptr  = fmt.tprintf("&py_%s", intern_get(vn.a)),
+			flag = flag,
+			kind = kind,
+		})
+		j += 1
+	}
+	if len(exps) < 2 {
+		return start
+	}
+	mv := em_name(nodes[m_node])
+	em_tmp += 1
+	tname := em_fmt_int("t", em_tmp)
+	em_ln(fmt.tprintf("static const rt_mod_export %s[%d] = {{", tname, len(exps)))
+	em_ind += 1
+	for e in exps {
+		em_ln(fmt.tprintf("{{ %s, %s, %s, %d }},", emf_c_lit(e.key), e.ptr, e.flag, e.kind))
+	}
+	em_ind -= 1
+	em_ln("};")
+	em_ln(fmt.tprintf("rt_mod_export_apply(%s, %s, %d);", mv, tname, len(exps)))
+	return j
 }
 
 em_stmt :: proc(i: u32) {
@@ -5650,6 +5773,73 @@ em_sbox_lit :: proc(lit: string) -> string {
 		return em_fmt_int("rt_val_str_box(&canopy_sbox[\x01S", idx, "\x02])")
 	}
 	return em_fmt_int("rt_val_str_box(&canopy_sbox[", idx, "])")
+}
+
+em_sbox_idx_token :: proc(lit: string) -> string {
+	idx, ok := em_sbox_map[lit]
+	if !ok {
+		alloc := context.allocator if em_par_mode else vmem.arena_allocator(&c_arena)
+		owned := strings.clone(lit, alloc)
+		idx = len(em_sbox_order)
+		em_sbox_map[owned] = idx
+		append(&em_sbox_order, owned)
+	}
+	if em_par_mode {
+		em_par_has_patch = true
+		return em_fmt_int("\x01S", idx, "\x02")
+	}
+	return em_fmt_int("", idx, "")
+}
+
+// If every AST node in `items` is a single-chunk string literal, register them in canopy_sbox
+// and return their index tokens for a static const uint32_t table.
+em_try_sbox_indices :: proc(items: []u32) -> ([]string, bool) {
+	lits := make([]string, len(items), context.temp_allocator)
+	for item, k in items {
+		nd := nodes[item]
+		if nd.kind != .Str_Lit || types[nd.type].kind != .Str {
+			return nil, false
+		}
+		v := em_str_lit(nd.a)
+		if !strings.has_prefix(v, "RT_STR(\"") || !strings.has_suffix(v, "\")") {
+			return nil, false
+		}
+		lit := v[7:len(v) - 1]
+		if strings.contains(lit, "RT_STR(") {
+			return nil, false
+		}
+		lits[k] = lit
+	}
+	out := make([]string, len(items), context.temp_allocator)
+	for lit, k in lits {
+		out[k] = em_sbox_idx_token(lit)
+	}
+	return out, true
+}
+
+// Emit `static const uint32_t tN[K] = { ... };` and return its name.
+em_u32_table :: proc(vals: []string) -> string {
+	em_tmp += 1
+	name := em_fmt_int("t", em_tmp)
+	em_ln(fmt.tprintf("static const uint32_t %s[%d] = {{", name, len(vals)))
+	em_ind += 1
+	for i := 0; i < len(vals); i += 16 {
+		em_write_indent()
+		end := min(i + 16, len(vals))
+		for k in i ..< end {
+			if k > i {
+				strings.write_byte(&em_out, ' ')
+			}
+			strings.write_string(&em_out, vals[k])
+			if k < len(vals) - 1 {
+				strings.write_byte(&em_out, ',')
+			}
+		}
+		strings.write_byte(&em_out, '\n')
+	}
+	em_ind -= 1
+	em_ln("};")
+	return name
 }
 
 emc_read_field :: proc(obj: string, cid: u32, f: Class_Field) -> string {
