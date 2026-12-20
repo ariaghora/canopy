@@ -287,7 +287,7 @@ ck_module_alias_of :: proc(n: u32) -> (Ck_Mod_Alias, bool) {
 		}
 	}
 	if ck_cur_func != 0 {
-		if _, is_local := ck_locals[name]; is_local {
+		if _, is_local := ck_local_get(name); is_local {
 			return {}, false
 		}
 	}

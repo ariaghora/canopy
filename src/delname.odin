@@ -31,9 +31,9 @@ ck_del_sym :: proc(target: u32) -> (sym: u32, ok: bool) {
 	}
 	name := nodes[target].a
 	if ck_cur_func != 0 {
-		return ck_locals[name]
+		return ck_local_get(name)
 	}
-	existing, found := ck_globals[name]
+	existing, found := ck_glob_get(name)
 	if !found || symbols[existing].kind != .Global {
 		return 0, false
 	}
@@ -99,12 +99,12 @@ ck_del_name :: proc(target: u32) {
 				nodes[target].b = 0
 				return
 			}
-			if _, is_global := ck_globals[nd.a]; is_global {
+			if _, is_global := ck_glob_get(nd.a); is_global {
 				fatal(nd.pos, "cannot delete '%s' in a function: it is a module variable ('del' would make it local to the function)", text)
 			}
 			fatal(nd.pos, "cannot delete '%s': it is not a variable assigned in this function", text)
 		}
-		if existing, found := ck_globals[nd.a]; found {
+		if existing, found := ck_glob_get(nd.a); found {
 			if symbols[existing].kind == .Func {
 				if ck_lib_del_ok(target) {
 					return

@@ -107,7 +107,7 @@ native_class_module :: proc(n: u32, depth: int) -> int {
 			return native_find(intern_get(alias.native))
 		}
 	case .Name:
-		if sym, found := ck_globals[nd.a]; found && symbols[sym].kind == .Global {
+		if sym, found := ck_glob_get(nd.a); found && symbols[sym].kind == .Global {
 			if value, ok := native_single_binding(nd.a); ok {
 				return native_class_module(value, depth + 1)
 			}
@@ -126,7 +126,7 @@ native_value_module :: proc(n: u32, depth: int) -> int {
 	case .Call:
 		return native_class_module(nd.a, depth + 1)
 	case .Name:
-		if sym, found := ck_globals[nd.a]; found && symbols[sym].kind == .Global {
+		if sym, found := ck_glob_get(nd.a); found && symbols[sym].kind == .Global {
 			if value, ok := native_single_binding(nd.a); ok {
 				return native_value_module(value, depth + 1)
 			}

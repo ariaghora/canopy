@@ -194,7 +194,7 @@ ck_resolve_param_defaults :: proc(fnode: u32) {
 		if d == 0 || nodes[d].kind != .Name || !name_is_hidden_default(nodes[d].a) {
 			continue
 		}
-		sym, found := ck_globals[nodes[d].a]
+		sym, found := ck_glob_get(nodes[d].a)
 		if !found {
 			fatal(nodes[d].pos, "internal error: the default value of parameter '%s' was never evaluated", intern_get(params[3 * i]))
 		}

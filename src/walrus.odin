@@ -198,7 +198,7 @@ ck_walrus :: proc(n: u32) -> Type_Id {
 		fatal(target.pos, "assignment expressions to the dunder name '%s' are not supported", intern_get(target.a))
 	}
 	if ck_cur_func != 0 {
-		if _, found := ck_locals[target.a]; !found && .Global_Target not_in target.flags {
+		if _, found := ck_local_get(target.a); !found && .Global_Target not_in target.flags {
 			fatal(nd.pos, "an assignment expression to '%s' is only supported in the body of a def, not here (a lambda, or a function with 'global' or 'nonlocal')", intern_get(target.a))
 		}
 	}

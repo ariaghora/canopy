@@ -107,7 +107,7 @@ ck_iter_call :: proc(it: u32) {
 	call := nodes[it]
 	b := ck_new_builtins[nodes[call.a].a]
 	name := intern_get(nodes[call.a].a)
-	nodes[call.a].b = ck_globals[nodes[call.a].a]
+	nodes[call.a].b, _ = ck_glob_get(nodes[call.a].a)
 	nodes[it].builtin = b
 	nodes[it].type = TY_INVALID
 	args := list_get(call.b)

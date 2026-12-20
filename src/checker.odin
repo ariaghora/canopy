@@ -430,6 +430,7 @@ Func_Template :: struct {
 	slot_sym:    u32, // Global symbol of the slot name (this round), 0 when not a slot
 	escapes:     bool, // used as a value (this round): rt_func record and thunk needed
 	dyn_inst:    int, // index in ck_insts of the instance the thunk calls, -1 when none
+	mono_inst:   int, // index in ck_insts of the single non-generic instance, -1 when none
 	sym:         u32, // the symbol ck_globals gives the name (template symbol, or the only instance symbol), this round
 	inst_count:  int, // number of instances created for this template
 	top_pos:     u32, // position of the module-level statement that holds the def / lambda (execution-order rule)
@@ -516,6 +517,7 @@ ck_new_tmpl :: proc(node: u32, lambda_node: u32) -> int {
 		top_order = ck_order_pos(nd.pos),
 		def_index = index,
 		dyn_inst = -1,
+		mono_inst = -1,
 	})
 	ck_tmpl_of_node[node] = ti
 	if lambda_node != 0 {
@@ -966,33 +968,47 @@ ck_count_bindings :: proc(ref: u32, counts: ^map[u32]int, defs: ^map[u32]int) {
 	}
 }
 
+// Cache of module-level binding counts & defs (invariant across checker rounds).
+ck_base_bindings_ready: bool
+ck_base_counts:         map[u32]int
+ck_base_defs:           map[u32]int
+ck_base_def_pos:        map[u32]u32
+ck_lib_gt_nodes:        [dynamic]u32
+ck_lib_gt_scanned:      int
+
+ck_ensure_base_bindings :: proc() {
+	if ck_base_bindings_ready {
+		return
+	}
+	ck_base_counts = make(map[u32]int, 64)
+	ck_base_defs = make(map[u32]int, 64)
+	ck_base_def_pos = make(map[u32]u32, 64)
+	ck_count_bindings(nodes[module_root].a, &ck_base_counts, &ck_base_defs)
+	for i := 1; i < len(nodes); i += 1 {
+		nd := nodes[i]
+		if nd.kind == .Name && .Global_Target in nd.flags && ck_base_defs[nd.a] >= 1 {
+			ck_base_counts[nd.a] += 1
+		}
+	}
+	for stmt in list_get(nodes[module_root].a) {
+		if nodes[stmt].kind == .Func_Def {
+			ck_base_def_pos[nodes[stmt].a] = nodes[stmt].pos
+		}
+	}
+	ck_base_bindings_ready = true
+}
+
 // Fills ck_slot_names: the names with a def that are bound at least twice, or that globals()[...] may replace.
 ck_classify_slots :: proc() {
 	clear(&ck_slot_names)
-	counts := make(map[u32]int, 16, context.temp_allocator)
-	defs := make(map[u32]int, 16, context.temp_allocator)
-	ck_count_bindings(nodes[module_root].a, &counts, &defs)
-	for i := 1; i < len(nodes); i += 1 {
-		nd := nodes[i]
-		if nd.kind == .Name && .Global_Target in nd.flags && defs[nd.a] >= 1 {
-			counts[nd.a] += 1
-		}
-	}
-	def_pos := make(map[u32]u32, 16, context.temp_allocator)
-	if ck_eval_globals {
-		for stmt in list_get(nodes[module_root].a) {
-			if nodes[stmt].kind == .Func_Def {
-				def_pos[nodes[stmt].a] = nodes[stmt].pos
-			}
-		}
-	}
-	for name, def_count in defs {
+	ck_ensure_base_bindings()
+	for name, def_count in ck_base_defs {
 		eval_user := false
 		if ck_eval_globals && !ck_has_prefix(intern_get(name), "__canopy_") {
-			pos, has_pos := def_pos[name]
+			pos, has_pos := ck_base_def_pos[name]
 			eval_user = has_pos && !(source_is_combined && ld_in_lib(path_at(pos)))
 		}
-		if def_count >= 1 && (counts[name] >= 2 || ck_slot_forced_all || ck_slot_forced[name] || eval_user) {
+		if def_count >= 1 && (ck_base_counts[name] >= 2 || ck_slot_forced_all || ck_slot_forced[name] || eval_user) {
 			ck_slot_names[name] = true
 		}
 	}
@@ -1259,9 +1275,62 @@ CK_PY_BUILTINS := [?]string {
 	"vars", "zip", "exit", "quit",
 }
 
-ck_globals:     map[u32]u32 // module scope: name -> symbol (builtins, functions, globals); whole-run allocator
+// Module & function scopes stored as dense stamp-indexed arrays keyed by interned Name_Id (O(1), zero hashing).
+ck_glob_sym:     [dynamic]u32
+ck_glob_gen:     [dynamic]int
+ck_glob_cur_gen: int
+ck_glob_names:   [dynamic]u32 // distinct global names bound this round
+
+ck_local_sym:     [dynamic]u32
+ck_local_gen:     [dynamic]int
+ck_local_cur_gen: int
+ck_local_syms:    [dynamic]u32 // symbols bound in the current function (for dir())
+
+ck_glob_get :: #force_inline proc(name: u32) -> (u32, bool) {
+	idx := int(name)
+	if idx < len(ck_glob_gen) && ck_glob_gen[idx] == ck_glob_cur_gen {
+		return ck_glob_sym[idx], true
+	}
+	return 0, false
+}
+
+ck_glob_set :: #force_inline proc(name: u32, sym: u32) {
+	idx := int(name)
+	if idx >= len(ck_glob_gen) {
+		new_len := max(idx + 64, len(intern_names) + 64)
+		resize(&ck_glob_gen, new_len)
+		resize(&ck_glob_sym, new_len)
+	}
+	if ck_glob_gen[idx] != ck_glob_cur_gen {
+		ck_glob_gen[idx] = ck_glob_cur_gen
+		append(&ck_glob_names, name)
+	}
+	ck_glob_sym[idx] = sym
+}
+
+ck_local_get :: #force_inline proc(name: u32) -> (u32, bool) {
+	idx := int(name)
+	if idx < len(ck_local_gen) && ck_local_gen[idx] == ck_local_cur_gen {
+		return ck_local_sym[idx], true
+	}
+	return 0, false
+}
+
+ck_local_set :: #force_inline proc(name: u32, sym: u32) {
+	idx := int(name)
+	if idx >= len(ck_local_gen) {
+		new_len := max(idx + 64, len(intern_names) + 64)
+		resize(&ck_local_gen, new_len)
+		resize(&ck_local_sym, new_len)
+	}
+	if ck_local_gen[idx] != ck_local_cur_gen {
+		ck_local_gen[idx] = ck_local_cur_gen
+		append(&ck_local_syms, sym)
+	}
+	ck_local_sym[idx] = sym
+}
+
 ck_top_order:   map[u32]int // position of each top-level statement of the flattened module -> execution order index
-ck_locals:      map[u32]u32 // function scope: name -> symbol (params and locals); temp allocator
 ck_funcs:       [dynamic]Ck_Func
 ck_func_of:     map[u32]int // function symbol -> index in ck_funcs
 ck_sites:       [dynamic]Ck_Site
@@ -1384,7 +1453,14 @@ CK_EXC_NAMES :: [?]string {
 }
 
 ck_init :: proc() {
-	ck_globals = make(map[u32]u32)
+	n_names := len(intern_names) + 64
+	resize(&ck_glob_sym, n_names)
+	resize(&ck_glob_gen, n_names)
+	resize(&ck_local_sym, n_names)
+	resize(&ck_local_gen, n_names)
+	ck_base_bindings_ready = false
+	clear(&ck_lib_gt_nodes)
+	ck_lib_gt_scanned = 1
 	ck_func_of = make(map[u32]int)
 	ck_slot_masks = make(map[u64]u32)
 	ck_slot_of = make(map[u32]Ck_Slot)
@@ -1465,10 +1541,11 @@ ck_reset :: proc() {
 	ck_import_sym = 0
 	resize(&symbols, ck_sym_mark)
 	resize(&types, ck_types_mark)
-	clear(&ck_globals)
+	ck_glob_cur_gen += 1
+	clear(&ck_glob_names)
 	ck_imports_reset()
 	for entry in ck_builtin_ids {
-		ck_globals[entry[0]] = entry[1]
+		ck_glob_set(entry[0], entry[1])
 	}
 	clear(&ck_func_of)
 	clear(&ck_funcs)
@@ -1673,12 +1750,12 @@ ck_may_name :: proc(target: u32) {
 	sym: u32
 	if ck_cur_func != 0 {
 		found: bool
-		sym, found = ck_locals[name]
+		sym, found = ck_local_get(name)
 		if !found {
 			return
 		}
 	} else {
-		existing, found := ck_globals[name]
+		existing, found := ck_glob_get(name)
 		if !found || symbols[existing].kind != .Global {
 			return
 		}
@@ -1870,7 +1947,7 @@ ck_closure_walk :: proc(n: u32, bound: ^map[u32]bool) {
 		if !bound^[nd.a] {
 			captured := false
 			if ck_cur_func != 0 {
-				_, captured = ck_locals[nd.a]
+				_, captured = ck_local_get(nd.a)
 			}
 			for v in ck_comp_vars {
 				if v[0] == nd.a {
@@ -2530,7 +2607,7 @@ ck_annotation_sub :: proc(n: u32) -> Type_Id {
 		fatal(nd.pos, "unsupported type annotation '%s[...]': only int, float, bool, str, None, list, dict, tuple, Union[...], Optional[...] and X | Y are supported types", intern_get(obj.a))
 	}
 	nodes[nd.a].type = TY_INVALID
-	nodes[nd.a].b = ck_globals[obj.a]
+	nodes[nd.a].b, _ = ck_glob_get(obj.a)
 	for arg in args {
 		ck_annotation(arg)
 	}
@@ -2632,7 +2709,7 @@ ck_annotation :: proc(n: u32) -> Type_Id {
 	}
 	nodes[n].type = result
 	if nd.kind == .Name {
-		nodes[n].b = ck_globals[nd.a]
+		nodes[n].b, _ = ck_glob_get(nd.a)
 	}
 	return result
 }
@@ -2640,7 +2717,7 @@ ck_annotation :: proc(n: u32) -> Type_Id {
 ck_bind_from_import :: proc(name_id: u32, bound: u32, pos: u32) {
 	if cid, ok := math_const_from_name(name_id); ok {
 		sym := sym_add(Symbol{name = bound, kind = .Builtin, builtin = .Math_Const, node = u32(cid), type = TY_FLOAT})
-		ck_globals[bound] = sym
+		ck_glob_set(bound, sym)
 		if _, seen := ck_from_pos[bound]; !seen {
 			ck_from_pos[bound] = pos
 		}
@@ -2648,7 +2725,7 @@ ck_bind_from_import :: proc(name_id: u32, bound: u32, pos: u32) {
 	}
 	if fn, ok := math_fn_from_name(name_id); ok {
 		sym := sym_add(Symbol{name = bound, kind = .Builtin, builtin = .Math_Fn, node = u32(fn)})
-		ck_globals[bound] = sym
+		ck_glob_set(bound, sym)
 		if _, seen := ck_from_pos[bound]; !seen {
 			ck_from_pos[bound] = pos
 		}
@@ -2781,7 +2858,7 @@ ck_is_sys_name :: proc(n: u32) -> bool {
 		}
 	}
 	if ck_cur_func != 0 {
-		if _, is_local := ck_locals[ck_nm.sys]; is_local {
+		if _, is_local := ck_local_get(ck_nm.sys); is_local {
 			return false
 		}
 	}
@@ -2888,28 +2965,36 @@ ck_collect_funcs :: proc() {
 			ti = ck_new_tmpl(stmt, 0)
 		}
 		ck_tmpls[ti].slot = ck_slot_names[nd.a]
-		ck_check_params(stmt)
+		if !known {
+			ck_check_params(stmt)
+		}
 		if ck_slot_names[nd.a] {
 			// a name bound more than once: one Global slot symbol of type Value; every def assigns it
-			g, exists := ck_globals[nd.a]
+			g, exists := ck_glob_get(nd.a)
 			if !exists {
 				g = sym_add(Symbol{name = nd.a, kind = .Global, node = stmt, type = TY_VALUE})
-				ck_globals[nd.a] = g
+				ck_glob_set(nd.a, g)
 			}
 			ck_tmpls[ti].slot_sym = g
 			ck_tmpls[ti].sym = g
 			ck_tmpl_dyn_inst(ti)
 		} else if !ck_tmpls[ti].generic {
-			idx := ck_get_inst(ti, ck_filled_key(stmt, TY_INVALID))
+			idx := ck_tmpls[ti].mono_inst
+			if idx >= 0 {
+				ck_activate(idx)
+			} else {
+				idx = ck_get_inst(ti, ck_filled_key(stmt, TY_INVALID))
+				ck_tmpls[ti].mono_inst = idx
+			}
 			sym := ck_insts[idx].sym
 			ck_tmpls[ti].sym = sym
-			ck_globals[nd.a] = sym
+			ck_glob_set(nd.a, sym)
 		} else {
 			sym := sym_add(Symbol{name = nd.a, kind = .Func, node = stmt, type = TY_INVALID})
 			nodes[stmt].e = sym
 			ck_sym_tmpl[sym] = ti
 			ck_tmpls[ti].sym = sym
-			ck_globals[nd.a] = sym
+			ck_glob_set(nd.a, sym)
 		}
 	}
 }
@@ -2938,15 +3023,20 @@ ck_check_module :: proc() {
 // (e.g. Lib/_colorize.py's `set_theme` -> `global _theme; _theme = t`) without a top-level
 // assignment. Register those globals before Pass 3 so sibling functions can read them.
 ck_collect_lib_global_targets :: proc() {
-	for i := 1; i < len(nodes); i += 1 {
+	for i := ck_lib_gt_scanned; i < len(nodes); i += 1 {
 		nd := nodes[i]
 		if nd.kind == .Name && .Global_Target in nd.flags && ld_pos_is_lib_or_tp(nd.pos) {
-			if sym, found := ck_globals[nd.a]; !found {
-				nsym := sym_add(Symbol{name = nd.a, kind = .Global, node = u32(i), type = TY_VALUE, needs_set_flag = true})
-				ck_globals[nd.a] = nsym
-			} else if !ck_bound[sym] {
-				symbols[sym].needs_set_flag = true
-			}
+			append(&ck_lib_gt_nodes, u32(i))
+		}
+	}
+	ck_lib_gt_scanned = len(nodes)
+	for i in ck_lib_gt_nodes {
+		nd := nodes[i]
+		if sym, found := ck_glob_get(nd.a); !found {
+			nsym := sym_add(Symbol{name = nd.a, kind = .Global, node = i, type = TY_VALUE, needs_set_flag = true})
+			ck_glob_set(nd.a, nsym)
+		} else if !ck_bound[sym] {
+			symbols[sym].needs_set_flag = true
 		}
 	}
 }
@@ -2964,11 +3054,11 @@ ck_declare_local :: proc(target: u32, stmt: u32) {
 		return // `global x` in this function: the name is the module variable (closures.odin marks the targets)
 	}
 	ck_check_reserved(tn.a, tn.pos, "assign to")
-	if _, found := ck_locals[tn.a]; found {
+	if _, found := ck_local_get(tn.a); found {
 		return
 	}
 	seed := ck_var_types[ck_key(ck_cur_func, tn.a)]
-	ck_locals[tn.a] = sym_add(Symbol{name = tn.a, kind = .Local, func = ck_cur_func, node = stmt, type = seed})
+	ck_local_set(tn.a, sym_add(Symbol{name = tn.a, kind = .Local, func = ck_cur_func, node = stmt, type = seed}))
 }
 
 // A name assigned anywhere in a function body is local to the function.
@@ -3111,10 +3201,11 @@ ck_check_func :: proc(fi: int) {
 		ck_top_pos = ck_tmpls[ck_insts[fn.inst].tmpl].top_pos
 	}
 	ck_depth = 0
-	ck_locals = make(map[u32]u32, 16, context.temp_allocator)
+	ck_local_cur_gen += 1
+	clear(&ck_local_syms)
 	ck_flow = ck_flow_new(false)
-	ck_loops = make([dynamic]Ck_Loop, 0, 8, context.temp_allocator)
-	ck_nonneg = make([dynamic]u32, 0, 8, context.temp_allocator)
+	clear(&ck_loops)
+	clear(&ck_nonneg)
 	if .Generator in node.flags && fn.inferred {
 		ck_ret_note(TY_VALUE)
 	}
@@ -3126,7 +3217,7 @@ ck_check_func :: proc(fi: int) {
 		annotation, _ := param_split(params[3 * i + 1])
 		sym := sym_add(Symbol{name = pname, kind = .Param, type = Type_Id(ptypes[i]), func = fn.node, node = fn.node})
 		params[3 * i + 2] = sym
-		ck_locals[pname] = sym
+		ck_local_set(pname, sym)
 		if annotation != 0 || (fn.method != 0 && i == 0) {
 			ck_declared[sym] = true
 		}
@@ -3162,7 +3253,7 @@ ck_check_func :: proc(fi: int) {
 		}
 	}
 	if ck_dir_funcs[fn.node] {
-		for _, lsym in ck_locals {
+		for lsym in ck_local_syms {
 			if symbols[lsym].kind == .Local {
 				symbols[lsym].needs_set_flag = true
 			}
@@ -3769,11 +3860,11 @@ ck_lookup_opt :: proc(name: u32, allow_import: bool = false) -> (u32, bool) {
 		}
 	}
 	if ck_cur_func != 0 {
-		if sym, found := ck_locals[name]; found {
+		if sym, found := ck_local_get(name); found {
 			return sym, true
 		}
 	}
-	if sym, found := ck_globals[name]; found {
+	if sym, found := ck_glob_get(name); found {
 		return sym, true
 	}
 	if intern_get(name) == "object" {
@@ -3792,20 +3883,22 @@ ck_lookup :: proc(name: u32, pos: u32) -> u32 {
 		}
 	}
 	if ck_cur_func != 0 {
-		if sym, found := ck_locals[name]; found {
+		if sym, found := ck_local_get(name); found {
 			return sym
 		}
 	}
 	if ck_sys_imported && name == ck_nm.sys {
 		fatal(pos, "'sys' can only be used as sys.<name> or as a module value: it cannot be assigned, called or deleted")
 	}
-	if _, found := ck_mod_aliases[name]; found {
+	if len(ck_mod_aliases) > 0 && name in ck_mod_aliases {
 		fatal(pos, "'%s' is an imported module: use it as %s.<name>, it is not a value", intern_get(name), intern_get(name))
 	}
-	if imp_pos, found := ck_from_pos[name]; found && ck_cur_func == 0 && pos < imp_pos {
-		fatal(pos, "'%s' is used before its import", intern_get(name))
+	if ck_cur_func == 0 && len(ck_from_pos) > 0 {
+		if imp_pos, found := ck_from_pos[name]; found && pos < imp_pos {
+			fatal(pos, "'%s' is used before its import", intern_get(name))
+		}
 	}
-	if sym, found := ck_globals[name]; found {
+	if sym, found := ck_glob_get(name); found {
 		return sym
 	}
 	text := intern_get(name)
@@ -3864,7 +3957,7 @@ ck_check_assigned :: proc(n: u32, sym: u32) {
 		return
 	}
 	if ck_cur_func != 0 {
-		if gsym, is_global := ck_globals[nd.a]; is_global && symbols[gsym].kind == .Global {
+		if gsym, is_global := ck_glob_get(nd.a); is_global && symbols[gsym].kind == .Global {
 			fatal(nd.pos, "variable '%s' referenced before assignment (it is assigned in this function, so it is local here; 'global' is not supported)", intern_get(nd.a))
 		}
 	}
@@ -3910,30 +4003,67 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 				ns_name := symbols[ck_cbody_ns_sym].name
 				ns_ref := node_add(Node{kind = .Name, pos = nd.pos, a = ns_name, b = ck_cbody_ns_sym, type = symbols[ck_cbody_ns_sym].type})
 				key_lit := node_add(Node{kind = .Str_Lit, pos = nd.pos, a = nd.a, type = TY_STR})
-				callee_sym := ck_globals[intern("__canopy_ns_req")]
+				callee_sym, _ := ck_glob_get(intern("__canopy_ns_req"))
 				callee_ref := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_ns_req"), b = callee_sym})
 				nodes[n] = Node{kind = .Call, pos = nd.pos, a = callee_ref, b = list_add([]u32{ns_ref, key_lit}), builtin = .Cls_Ns_Req, type = TY_VALUE}
 				return TY_VALUE
 			}
 		}
 	}
-	if ld_pos_is_lib_or_tp(nd.pos) && !(ck_sys_imported && nd.a == ck_nm.sys) {
-		if _, is_mod := ck_mod_aliases[nd.a]; !is_mod {
-			if _, found := ck_lookup_opt(nd.a, true); !found {
-				if mod_name := ld_pos_mod_name(nd.pos); mod_name != "" {
-					nodes[n].b = 0
-					nodes[n].c = intern(mod_name)
-					nodes[n].d = ATTR_MOD_GLOBAL
-					return TY_VALUE
+	// Fast path: check comprehension vars and function locals before any global/lib checks.
+	sym: u32
+	resolved := false
+	for i := len(ck_comp_vars) - 1; i >= 0; i -= 1 {
+		if ck_comp_vars[i][0] == nd.a {
+			sym = ck_comp_vars[i][1]
+			resolved = true
+			break
+		}
+	}
+	if !resolved && ck_cur_func != 0 {
+		if lsym, found := ck_local_get(nd.a); found {
+			sym = lsym
+			resolved = true
+		}
+	}
+	if !resolved {
+		is_mod_alias := len(ck_mod_aliases) > 0 && nd.a in ck_mod_aliases
+		if !(ck_sys_imported && nd.a == ck_nm.sys) && !is_mod_alias {
+			if gsym, found := ck_glob_get(nd.a); found {
+				if ck_cur_func == 0 && len(ck_from_pos) > 0 {
+					if imp_pos, has_imp := ck_from_pos[nd.a]; has_imp && nd.pos < imp_pos {
+						fatal(nd.pos, "'%s' is used before its import", intern_get(nd.a))
+					}
 				}
-				text := intern_get(nd.a)
-				nodes[n].flags += {.Rt_Error}
-				ck_rt_errors[n] = Ck_Rt_Error{kind = "NameError", message = fmt.aprintf("name '%s' is not defined", text)}
-				return TY_VALUE
+				sym = gsym
+				resolved = true
 			}
 		}
 	}
-	sym := ck_lookup(nd.a, nd.pos)
+	if !resolved {
+		if ld_pos_is_lib_or_tp(nd.pos) && !(ck_sys_imported && nd.a == ck_nm.sys) {
+			if !(len(ck_mod_aliases) > 0 && nd.a in ck_mod_aliases) {
+				if lsym, found := ck_lookup_opt(nd.a, true); found {
+					sym = lsym
+					resolved = true
+				} else {
+					if mod_name := ld_pos_mod_name(nd.pos); mod_name != "" {
+						nodes[n].b = 0
+						nodes[n].c = intern(mod_name)
+						nodes[n].d = ATTR_MOD_GLOBAL
+						return TY_VALUE
+					}
+					text := intern_get(nd.a)
+					nodes[n].flags += {.Rt_Error}
+					ck_rt_errors[n] = Ck_Rt_Error{kind = "NameError", message = fmt.aprintf("name '%s' is not defined", text)}
+					return TY_VALUE
+				}
+			}
+		}
+		if !resolved {
+			sym = ck_lookup(nd.a, nd.pos)
+		}
+	}
 	s := symbols[sym]
 	nodes[n].flags -= {.Maybe_Unbound, .Cls_Ns_Lookup}
 	want_ns_try := in_cbody && sym != ck_cbody_ns_sym && !ck_has_prefix(intern_get(nd.a), "__canopy_") && nd.a != u32(Name_Id.Dunder_Name) && !(nd.a in ld_display_names)
@@ -4039,19 +4169,19 @@ ck_target :: proc(target: u32) -> u32 {
 	ck_check_reserved(nd.a, nd.pos, "assign to")
 	sym: u32
 	if ck_cur_func != 0 && .Global_Target in nd.flags {
-		existing, found := ck_globals[nd.a]
+		existing, found := ck_glob_get(nd.a)
 		if !found || symbols[existing].kind != .Global {
 			fatal(nd.pos, "'global %s': the module has no variable '%s' (a variable that a function declares global must also be assigned at module level)", intern_get(nd.a), intern_get(nd.a))
 		}
 		sym = existing
 	} else if ck_cur_func != 0 {
 		found: bool
-		sym, found = ck_locals[nd.a]
+		sym, found = ck_local_get(nd.a)
 		if !found {
 			fatal(nd.pos, "internal error: local '%s' was not collected", intern_get(nd.a))
 		}
 	} else {
-		existing, found := ck_globals[nd.a]
+		existing, found := ck_glob_get(nd.a)
 		if found {
 			if symbols[existing].kind == .Func {
 				fatal(nd.pos, "cannot assign to '%s': it is already defined as a function", intern_get(nd.a))
@@ -4061,13 +4191,13 @@ ck_target :: proc(target: u32) -> u32 {
 			}
 			if symbols[existing].kind == .Builtin {
 				sym = sym_add(Symbol{name = nd.a, kind = .Global, node = target, type = ck_var_types[ck_key(0, nd.a)]})
-				ck_globals[nd.a] = sym
+				ck_glob_set(nd.a, sym)
 			} else {
 				sym = existing
 			}
 		} else {
 			sym = sym_add(Symbol{name = nd.a, kind = .Global, node = target, type = ck_var_types[ck_key(0, nd.a)]})
-			ck_globals[nd.a] = sym
+			ck_glob_set(nd.a, sym)
 		}
 	}
 	nodes[target].b = sym
@@ -6316,19 +6446,19 @@ ck_methods_by_name: map[u32][dynamic]u32 // method name -> indices into cmethods
 ck_collect_class_syms :: proc() {
 	clear(&cmethods)
 	append(&cmethods, Class_Method{})
-	clear(&ck_methods_by_name)
-	defs := make(map[u32]int, 16, context.temp_allocator)
-	counts := make(map[u32]int, 16, context.temp_allocator)
-	ck_count_bindings(nodes[module_root].a, &counts, &defs)
+	for _, &list in ck_methods_by_name {
+		clear(&list)
+	}
+	ck_ensure_base_bindings()
 	for i in 0 ..< len(classes) {
 		cls := &classes[i]
 		nd := nodes[cls.node]
 		ck_check_reserved(nd.a, nd.pos, "define class")
-		if defs[nd.a] != 0 {
+		if ck_base_defs[nd.a] != 0 {
 			fatal(nd.pos, "class '%s' is already defined as a function: a name can only be bound once", intern_get(nd.a))
 		}
 		cls.sym = sym_add(Symbol{name = nd.a, kind = .Class, type = cls.cls_type, node = cls.node})
-		ck_globals[nd.a] = cls.sym
+		ck_glob_set(nd.a, cls.sym)
 		nodes[cls.node].d = cls.sym
 		clear(&cls.fields)
 		clear(&cls.cattrs)
@@ -7737,7 +7867,7 @@ ck_globals_subscript :: proc(n: u32, mode: Ck_Sub_Mode) -> Type_Id {
 	if nodes[nd.b].kind == .Str_Lit {
 		key := nodes[nd.b].a
 		nodes[n].d = key
-		if _, user := ck_globals[key]; store || !user {
+		if _, user := ck_glob_get(key); store || !user {
 			if r, handled := ck_globals_module_attr(n, key, store); handled {
 				return r
 			}
@@ -7745,10 +7875,10 @@ ck_globals_subscript :: proc(n: u32, mode: Ck_Sub_Mode) -> Type_Id {
 		if ck_sys_imported && key == ck_nm.sys {
 			fatal(nodes[nd.b].pos, "globals()['sys'] is not supported: the imported module 'sys' is not a value")
 		}
-		if found, exists := ck_globals[key]; exists && store && symbols[found].kind == .Class {
+		if found, exists := ck_glob_get(key); exists && store && symbols[found].kind == .Class {
 			fatal(nodes[nd.b].pos, "the class '%s' cannot be replaced through globals(): a class name cannot be rebound", intern_get(key))
 		}
-		if found, exists := ck_globals[key]; exists && (symbols[found].kind == .Global || symbols[found].kind == .Func) {
+		if found, exists := ck_glob_get(key); exists && (symbols[found].kind == .Global || symbols[found].kind == .Func) {
 			nodes[n].e = found
 		}
 		names := &ck_glob_read_names
@@ -7803,8 +7933,9 @@ ck_globals_subscript :: proc(n: u32, mode: Ck_Sub_Mode) -> Type_Id {
 // The end of a round: which module-level names globals()[...] can address, and the types that a store forces to Value.
 ck_class_finish :: proc() {
 	done := 0
-	total := len(ck_globals)
-	for name, sym in ck_globals {
+	total := len(ck_glob_names)
+	for name in ck_glob_names {
+		sym, _ := ck_glob_get(name)
 		done += 1
 		if (done & 63) == 0 && progress_stage_due() {
 			progress_stage_update("%s: globals (%d/%d)", ck_round_label(ck_progress_round), done, total)
@@ -8230,7 +8361,7 @@ ck_isa_bit :: proc(t: u32) -> u32 {
 		}
 		if bit != 0 {
 			nodes[t].type = TY_INVALID
-			nodes[t].b = ck_globals[tn.a]
+			nodes[t].b, _ = ck_glob_get(tn.a)
 			return bit
 		}
 		if class_id, class_sym := ck_name_class(t); class_id >= 0 {
@@ -9029,5 +9160,5 @@ ck_range_call :: proc(it: u32) {
 	}
 	nodes[it].builtin = .Range
 	nodes[it].type = TY_INVALID
-	nodes[call.a].b = ck_globals[u32(Name_Id.Range)]
+	nodes[call.a].b, _ = ck_glob_get(u32(Name_Id.Range))
 }
