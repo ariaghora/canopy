@@ -18,8 +18,10 @@ import argparse
 import concurrent.futures
 import shlex
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -117,10 +119,9 @@ def ensure_image(name: str, spec: dict[str, str]) -> str:
     if not spec["dockerfile"]:
         r = run(["docker", "pull", name], 900)
         return "" if r.rc == 0 else f"docker pull {name} failed: {r.err.decode('utf-8', 'replace')[-500:]}"
-    ctx = Path(tempfile.mkdtemp(prefix="canopy_img_"))
-    (ctx / "Dockerfile").write_text(spec["dockerfile"], encoding="utf-8")
-    r = run(["docker", "build", "-t", name, str(ctx)], 900)
-    shutil.rmtree(ctx, ignore_errors=True)
+    with rt.managed_work_dir(Path(tempfile.mkdtemp(prefix="canopy_img_")), keep=False) as ctx:
+        (ctx / "Dockerfile").write_text(spec["dockerfile"], encoding="utf-8")
+        r = run(["docker", "build", "-t", name, str(ctx)], 900)
     return "" if r.rc == 0 else f"docker build {name} failed: {r.err.decode('utf-8', 'replace')[-800:]}"
 
 
@@ -146,48 +147,100 @@ def main() -> int:
         return 2
     ver = run(["docker", "run", "--rm", spec["image"], spec["cc"], "-v" if args.compiler == "tcc" else "--version"], 120)
     print("compiler:", (ver.out + ver.err).decode("utf-8", "replace").strip().split("\n")[0])
+    stop_event = threading.Event()
     work = Path(args.keep).resolve() if args.keep else Path(tempfile.mkdtemp(prefix="portable_cc_"))
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with rt.managed_work_dir(work, keep=bool(args.keep), stop_event=stop_event):
+        work.mkdir(parents=True, exist_ok=True)
         items = collect(args.groups, args.k)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-            items = list(ex.map(lambda i: prepare(canopy, i, work), items))
-        ready = [i for i in items if i.dir is not None]
-        skipped = [i for i in items if i.dir is None]
-        batches = [ready[k:k + args.batch] for k in range(0, len(ready), args.batch)]
+        chunk_size = max(1, args.batch)
+        chunks = [items[k:k + chunk_size] for k in range(0, len(items), chunk_size)]
+        prep_workers = max(1, args.jobs if len(chunks) <= 1 else (args.jobs + 1) // 2)
 
-        def do_batch(n: int) -> None:
-            ids = [i.ident for i in batches[n]]
-            (work / f"batch_{n}.sh").write_text(
-                batch_script(spec["cc"], spec["flags"], spec["rt_defs"], spec["libs"], n, ids), encoding="utf-8")
-            run(["docker", "run", "--rm", "--memory=4g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
-                 "sh", f"/w/batch_{n}.sh"], 1800)
+        def do_chunk(n: int, chunk: list[Item]) -> tuple[list[Item], list[Item], int, int, list[str]]:
+            if stop_event.is_set():
+                return [], [], 0, 0, []
+            try:
+                def prep_one(it: Item) -> Item:
+                    if stop_event.is_set():
+                        return it
+                    return prepare(canopy, it, work)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            list(ex.map(do_batch, range(len(batches))))
+                pex = concurrent.futures.ThreadPoolExecutor(max_workers=prep_workers)
+                pfuts: list[concurrent.futures.Future[Item]] = []
+                try:
+                    pfuts = [pex.submit(prep_one, it) for it in chunk]
+                    prepped = [f.result() for f in pfuts]
+                except BaseException:
+                    pex.shutdown(wait=False, cancel_futures=True)
+                    raise
+                else:
+                    pex.shutdown(wait=True)
+                ready_chunk = [i for i in prepped if i.dir is not None]
+                skipped_chunk = [i for i in prepped if i.dir is None]
+                if not ready_chunk or stop_event.is_set():
+                    return ready_chunk, skipped_chunk, 0, 0, []
+                ids = [i.ident for i in ready_chunk]
+                (work / f"batch_{n}.sh").write_text(
+                    batch_script(spec["cc"], spec["flags"], spec["rt_defs"], spec["libs"], n, ids), encoding="utf-8")
+                run(["docker", "run", "--rm", "--memory=4g", "--pids-limit=256", "-v", f"{work}:/w", "-v", f"{ROOT / 'runtime'}:/rt:ro", spec["image"],
+                     "sh", f"/w/batch_{n}.sh"], 1800)
+                compiled_n = matched_n = 0
+                failures_n: list[str] = []
+                if (work / f"rt_{n}.fail").exists():
+                    failures_n.append(f"runtime/rt.c did not compile in batch {n}:\n" + (work / f"rt_{n}.err").read_text(errors="replace")[:1500])
+                    return ready_chunk, skipped_chunk, compiled_n, matched_n, failures_n
+                for it in ready_chunk:
+                    assert it.dir is not None
+                    if (it.dir / "cc.fail").exists():
+                        failures_n.append(f"COMPILE {it.ident}:\n" + (it.dir / "cc.err").read_text(errors="replace")[:600])
+                        continue
+                    compiled_n += 1
+                    rc_file = it.dir / "rc"
+                    got_rc = int(rc_file.read_text().strip()) if rc_file.exists() else None
+                    got_out = (it.dir / "out").read_bytes() if (it.dir / "out").exists() else b""
+                    got_err = (it.dir / "err").read_bytes() if (it.dir / "err").exists() else b""
+                    err_problem = rt.stderr_problem(it.exp_rc, it.exp_err, got_err)
+                    if got_rc == it.exp_rc and got_out == it.exp_out and not err_problem:
+                        matched_n += 1
+                    else:
+                        failures_n.append(
+                            f"DIFFERS {it.ident}: exit python3 {it.exp_rc}, binary {got_rc}; stdout {'equal' if got_out == it.exp_out else 'differs'}"
+                            + (f"; {err_problem}" if err_problem else "")
+                        )
+                return ready_chunk, skipped_chunk, compiled_n, matched_n, failures_n
+            finally:
+                if not args.keep:
+                    for it in chunk:
+                        shutil.rmtree(it.dir or (work / it.ident), ignore_errors=True)
+                    for fname in (f"batch_{n}.sh", f"rt_{n}.o", f"rt_{n}.err", f"rt_{n}.fail"):
+                        (work / fname).unlink(missing_ok=True)
 
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        futs: list[concurrent.futures.Future[tuple[list[Item], list[Item], int, int, list[str]]]] = []
+        try:
+            futs = [ex.submit(do_chunk, n, ch) for n, ch in enumerate(chunks)]
+            chunk_results = [f.result() for f in futs]
+        except BaseException:
+            stop_event.set()
+            ex.shutdown(wait=False, cancel_futures=True)
+            pending = [f for f in futs if not f.done()]
+            _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
+            if not not_done:
+                ex.shutdown(wait=True)
+            raise
+        else:
+            ex.shutdown(wait=True)
+
+        ready: list[Item] = []
+        skipped: list[Item] = []
         compiled = matched = 0
         failures: list[str] = []
-        for n, b in enumerate(batches):
-            if (work / f"rt_{n}.fail").exists():
-                failures.append(f"runtime/rt.c did not compile in batch {n}:\n" + (work / f"rt_{n}.err").read_text(errors="replace")[:1500])
-                continue
-            for it in b:
-                assert it.dir is not None
-                if (it.dir / "cc.fail").exists():
-                    failures.append(f"COMPILE {it.ident}:\n" + (it.dir / "cc.err").read_text(errors="replace")[:600])
-                    continue
-                compiled += 1
-                rc_file = it.dir / "rc"
-                got_rc = int(rc_file.read_text().strip()) if rc_file.exists() else None
-                got_out = (it.dir / "out").read_bytes() if (it.dir / "out").exists() else b""
-                got_err = (it.dir / "err").read_bytes() if (it.dir / "err").exists() else b""
-                err_problem = rt.stderr_problem(it.exp_rc, it.exp_err, got_err)
-                if got_rc == it.exp_rc and got_out == it.exp_out and not err_problem:
-                    matched += 1
-                else:
-                    failures.append(f"DIFFERS {it.ident}: exit python3 {it.exp_rc}, binary {got_rc}; stdout {'equal' if got_out == it.exp_out else 'differs'}"
-                                    + (f"; {err_problem}" if err_problem else ""))
+        for r_ch, s_ch, c_n, m_n, f_n in chunk_results:
+            ready.extend(r_ch)
+            skipped.extend(s_ch)
+            compiled += c_n
+            matched += m_n
+            failures.extend(f_n)
         for f in failures[:args.show]:
             print(f)
         print("=" * 60)
@@ -196,10 +249,10 @@ def main() -> int:
         for it in skipped[:5]:
             print(f"  skipped {it.ident}: {it.note}")
         return 0 if ready and matched == len(ready) else 1
-    finally:
-        if not args.keep:
-            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(128 + signal.SIGINT)

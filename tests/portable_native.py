@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,33 @@ def _write_strict_cc_wrapper(cc: str, work: Path) -> Path:
     return wrapper
 
 
+def _prune_split_cache(split_cache: Path, max_tu_bytes: int = 256 * 1024 * 1024) -> None:
+    """Keep all rt-*.o entries and cap tu-*.o total size (LRU by mtime) so peak disk stays bounded."""
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        for p in split_cache.glob("tu-*.o"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, p))
+            total += st.st_size
+        if total <= max_tu_bytes:
+            return
+        entries.sort()
+        for _, sz, p in entries:
+            if total <= max_tu_bytes:
+                break
+            try:
+                p.unlink()
+                total -= sz
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def build_and_run(
     cc: str,
     rt_obj: Path,
@@ -111,15 +139,21 @@ def build_and_run(
     compile_timeout: float = 300.0,
     max_mem_mb: int = 2048,
     large_sem: threading.Semaphore | None = None,
+    keep: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, bool]:
     """Return (error_line, used_split); empty error_line when compiled and matched python3."""
     assert it.dir is not None
+    if stop_event is not None and stop_event.is_set():
+        return "", False
     exe = it.dir / "bin"
     prog_c = it.dir / "prog.c"
     prog_size = prog_c.stat().st_size
     use_split = (not monolithic) and (strict_cc is not None) and (split_cache is not None) and (prog_size >= split_bytes)
     if use_split:
         assert strict_cc is not None and split_cache is not None
+        if not keep:
+            prog_c.unlink(missing_ok=True)
         rss = max(max_mem_mb, LARGE_RSS_MB)
         cmd = [
             "env",
@@ -137,8 +171,12 @@ def build_and_run(
         if large_sem is not None:
             with large_sem:
                 c = pc.run(cmd, compile_timeout, rss_mb=rss)
+                if not keep:
+                    _prune_split_cache(split_cache)
         else:
             c = pc.run(cmd, compile_timeout, rss_mb=rss)
+            if not keep:
+                _prune_split_cache(split_cache)
     else:
         prog_src = prog_c.read_text("utf-8", "replace")
         extra_libs: list[str] = []
@@ -155,6 +193,8 @@ def build_and_run(
             c = pc.run(cmd, compile_timeout, rss_mb=rss)
     if c.rc != 0:
         return f"COMPILE {it.ident}: {_format_failure(c)}", use_split
+    if stop_event is not None and stop_event.is_set():
+        return "", use_split
     r = pc.run([str(exe), *it.args], 60, cwd=it.dir, rss_mb=max_mem_mb)
     if r.rc is None:
         return f"DIFFERS {it.ident}: binary hit {_format_failure(r)}", use_split
@@ -192,9 +232,10 @@ def main() -> int:
         print(f"error: C compiler not found: {args.cc}")
         return 2
     print("compiler:", ver.out.decode("utf-8", "replace").strip().split("\n")[0], "|", "flags:", " ".join(FLAGS), "-lm")
+    stop_event = threading.Event()
     work = Path(args.keep).resolve() if args.keep else Path(tempfile.mkdtemp(prefix="portable_native_"))
-    work.mkdir(parents=True, exist_ok=True)
-    try:
+    with pc.rt.managed_work_dir(work, keep=bool(args.keep), stop_event=stop_event):
+        work.mkdir(parents=True, exist_ok=True)
         r = pc.run([args.cc, *FLAGS, f"-I{ROOT / 'runtime'}", "-fsyntax-only", str(ROOT / "runtime" / "rt.c")], args.timeout, rss_mb=args.max_mem_mb)
         if r.rc != 0:
             print("runtime/rt.c did not compile:\n" + _format_failure(r))
@@ -210,33 +251,56 @@ def main() -> int:
         rt_objs: list[Path] = []
         def compile_rt(src: Path) -> tuple[Path, pc.limits.Limited]:
             obj = work / (src.stem + ".o")
+            if stop_event.is_set():
+                return obj, pc.limits.Limited(0, b"", b"")
             cflags = ([f"-D{EXT_UNITS[src.stem][1]}"] + EXT_FLAGS[src.stem][0]) if src.stem in EXT_UNITS else []
             return obj, pc.run([args.cc, *FLAGS, *cflags, f"-I{ROOT / 'runtime'}", "-c", str(src), "-o", str(obj)], args.timeout, rss_mb=args.max_mem_mb)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-            for obj, res in ex.map(compile_rt, rt_srcs):
+        rt_ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs))
+        rt_futs: list[concurrent.futures.Future[tuple[Path, pc.limits.Limited]]] = []
+        try:
+            rt_futs = [rt_ex.submit(compile_rt, src) for src in rt_srcs]
+            for fut in rt_futs:
+                obj, res = fut.result()
                 if res.rc != 0:
                     print(f"{obj.stem}.c did not compile:\n" + _format_failure(res))
                     return 1
                 rt_objs.append(obj)
+        except BaseException:
+            stop_event.set()
+            rt_ex.shutdown(wait=False, cancel_futures=True)
+            pending = [f for f in rt_futs if not f.done()]
+            _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
+            if not not_done:
+                rt_ex.shutdown(wait=True)
+            raise
+        else:
+            rt_ex.shutdown(wait=True)
         rt_obj = work / "libcanopy_rt.a"
         ar = pc.run(["ar", "rcs", str(rt_obj), *(str(p) for p in rt_objs)], 120, rss_mb=args.max_mem_mb)
         if ar.rc != 0:
             print("ar rcs failed:\n" + _format_failure(ar))
             return 1
+        if not args.keep:
+            for obj in rt_objs:
+                obj.unlink(missing_ok=True)
         strict_cc = None if args.monolithic else _write_strict_cc_wrapper(args.cc, work)
         split_cache = None if args.monolithic else (work / "split_cache")
         large_sem = threading.Semaphore(1)
         split_bytes = max(0, args.split_kb) * 1024
         items = pc.collect(args.groups, args.k)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-            items = list(ex.map(lambda i: pc.prepare(canopy, i, work), items))
-            ready = [i for i in items if i.dir is not None]
-            skipped = [i for i in items if i.dir is None]
-            outcomes = list(ex.map(
-                lambda i: build_and_run(
+
+        def process_item(it: pc.Item) -> tuple[pc.Item, bool, str, bool]:
+            if stop_event.is_set():
+                return it, False, "", False
+            item_dir = work / it.ident
+            try:
+                it = pc.prepare(canopy, it, work)
+                if it.dir is None or stop_event.is_set():
+                    return it, False, "", False
+                err, used_split = build_and_run(
                     args.cc,
                     rt_obj,
-                    i,
+                    it,
                     canopy=canopy,
                     strict_cc=strict_cc,
                     split_cache=split_cache,
@@ -245,11 +309,34 @@ def main() -> int:
                     compile_timeout=args.timeout,
                     max_mem_mb=args.max_mem_mb,
                     large_sem=large_sem,
-                ),
-                ready,
-            ))
-        results = [err for err, _ in outcomes]
-        split_count = sum(1 for _, used in outcomes if used)
+                    keep=bool(args.keep),
+                    stop_event=stop_event,
+                )
+                return it, True, err, used_split
+            finally:
+                if not args.keep:
+                    shutil.rmtree(it.dir or item_dir, ignore_errors=True)
+
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs))
+        futs: list[concurrent.futures.Future[tuple[pc.Item, bool, str, bool]]] = []
+        try:
+            futs = [ex.submit(process_item, it) for it in items]
+            processed = [fut.result() for fut in futs]
+        except BaseException:
+            stop_event.set()
+            ex.shutdown(wait=False, cancel_futures=True)
+            pending = [f for f in futs if not f.done()]
+            _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
+            if not not_done:
+                ex.shutdown(wait=True)
+            raise
+        else:
+            ex.shutdown(wait=True)
+
+        ready = [it for it, is_ready, _, _ in processed if is_ready]
+        skipped = [it for it, is_ready, _, _ in processed if not is_ready]
+        results = [err for _, is_ready, err, _ in processed if is_ready]
+        split_count = sum(1 for _, is_ready, _, used in processed if is_ready and used)
         failures = [x for x in results if x]
         for f in failures[:args.show]:
             print(f)
@@ -269,10 +356,10 @@ def main() -> int:
         for it in skipped[:5]:
             print(f"  skipped {it.ident}: {it.note}")
         return 0 if ready and not failures else 1
-    finally:
-        if not args.keep:
-            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(128 + signal.SIGINT)
