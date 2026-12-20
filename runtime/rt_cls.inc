@@ -529,6 +529,21 @@ static rt_val cls_native_prepare(rt_val *a, int64_t n)
 }
 static rt_func cls_fn_prepare = { .fn = cls_native_prepare, .name = "type.__prepare__", .nparams = -1 };
 
+static rt_val cls_native_instancecheck(rt_val *a, int64_t n)
+{
+    if (n != 2 || !rt_val_is_class(a[0])) rt_fail("TypeError", "descriptor '__instancecheck__' for 'type' objects doesn't apply to this object");
+    return rt_val_bool(f3_isinstance_plain(a[1], rt_val_class_ptr(a[0])));
+}
+static rt_val cls_native_subclasscheck(rt_val *a, int64_t n)
+{
+    if (n != 2 || !rt_val_is_class(a[0])) rt_fail("TypeError", "descriptor '__subclasscheck__' for 'type' objects doesn't apply to this object");
+    if (rt_val_is_pyobj(a[1]) && rt_pybridge_ops) return rt_val_bool(rt_pybridge_ops->issubclass(a[1], a[0]));
+    if (!rt_val_is_class(a[1])) rt_fail("TypeError", "issubclass() arg 1 must be a class");
+    return rt_val_bool(rt_class_is_subclass(rt_val_class_ptr(a[1]), rt_val_class_ptr(a[0])));
+}
+static rt_func cls_fn_instancecheck = { .fn = cls_native_instancecheck, .name = "type.__instancecheck__", .nparams = 2 };
+static rt_func cls_fn_subclasscheck = { .fn = cls_native_subclasscheck, .name = "type.__subclasscheck__", .nparams = 2 };
+
 static rt_val cls_prepare_helper_dispatch(rt_val *pos, int64_t npos, const char *const *kn, rt_val *kv, int64_t nkw)
 {
     if (npos != 3) rt_fail("TypeError", "__canopy_prepare() takes exactly 3 positional arguments");
@@ -736,6 +751,8 @@ static bool cls_builtin_attr(rt_class *c, const rt_name *n, rt_val *out)
     case RT_WK_INIT: *out = rt_val_func(&cls_fn_init); return true;
     case RT_WK_CALL: if (cls_is_meta(c)) { *out = rt_val_func(&cls_fn_call); return true; } return false;
     case RT_WK_PREPARE: if (c == &rt_type_type || cls_is_meta(c)) { *out = rt_val_func(&cls_fn_prepare); return true; } return false;
+    case RT_WK_INSTANCECHECK: if (c == &rt_type_type || cls_is_meta(c)) { *out = rt_val_func(&cls_fn_instancecheck); return true; } return false;
+    case RT_WK_SUBCLASSCHECK: if (c == &rt_type_type || cls_is_meta(c)) { *out = rt_val_func(&cls_fn_subclasscheck); return true; } return false;
     case RT_WK_EQ: *out = rt_val_func(&ond_f_eq); return true;
     case RT_WK_NE: *out = rt_val_func(&ond_f_ne); return true;
     case RT_WK_LT: *out = rt_val_func(&ond_f_lt); return true;
@@ -814,6 +831,10 @@ static bool cls_super_fallback(rt_val self, const rt_name *n, rt_val *args, int6
     case RT_WK_INSTANCECHECK: if (nargs == 1) { *out = rt_val_bool(f3_isinstance_plain(args[0], rt_val_class_ptr(self))); return true; } return false;
     case RT_WK_SUBCLASSCHECK:
         if (nargs == 1) {
+            if (rt_val_is_pyobj(args[0]) && rt_pybridge_ops) {
+                *out = rt_val_bool(rt_pybridge_ops->issubclass(args[0], self));
+                return true;
+            }
             if (!rt_val_is_class(args[0])) rt_fail("TypeError", "issubclass() arg 1 must be a class");
             *out = rt_val_bool(rt_class_is_subclass(rt_val_class_ptr(args[0]), rt_val_class_ptr(self)));
             return true;
@@ -1034,6 +1055,8 @@ static bool cls_super_attr_fallback(rt_val self, const rt_name *n, rt_val *out)
     if (is_name(n, "__call__")) { *out = rt_bound_new(self, rt_val_func(&cls_fn_call)); return true; }
     if (is_name(n, "__init_subclass__")) { *out = rt_bound_new(self, rt_val_func(&cls_fn_isc)); return true; }
     if (is_name(n, "__prepare__")) { *out = rt_val_func(&cls_fn_prepare); return true; }
+    if (is_name(n, "__instancecheck__")) { *out = rt_bound_new(self, rt_val_func(&cls_fn_instancecheck)); return true; }
+    if (is_name(n, "__subclasscheck__")) { *out = rt_bound_new(self, rt_val_func(&cls_fn_subclasscheck)); return true; }
     if (is_name(n, "__setattr__")) { *out = rt_bound_new(self, rt_val_func(&ond_f_setattr)); return true; }
     if (is_name(n, "__delattr__")) { *out = rt_bound_new(self, rt_val_func(&ond_f_delattr)); return true; }
     return false;
