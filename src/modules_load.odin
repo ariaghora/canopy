@@ -8017,6 +8017,11 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 		ld_finalize_sources()
 	}
 	ld_build_reach_cache()
+	for mi in 1 ..< len(ld_modules) {
+		if ld_allows_c_fallback(mi) && !ld_in_lib(ld_modules[mi].path) {
+			ld_declare_lib_dead_names(mi)
+		}
+	}
 	for mi in 0 ..< len(ld_modules) {
 		ld_collect_defs_module(mi)
 	}

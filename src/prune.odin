@@ -2319,6 +2319,23 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 			pr_mark_rt_hierarchy_opaque(st, rc_idx)
 			return true
 		}
+	} else if on.kind == .Call && nodes[on.a].kind == .Name && nodes[on.a].b != 0 {
+		// Direct constructor call `Cls(...)` (e.g. `vars(OrderedDict())`) only reflects on `Cls`'s hierarchy.
+		if rc_idx, ok := st.rt_by_sym[nodes[on.a].b]; ok {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
+			return true
+		}
+		if rc_idx, ok := st.rt_by_hidden[nodes[on.a].b]; ok {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
+			return true
+		}
+		if symbols[nodes[on.a].b].kind == .Class {
+			cid := int(nodes[symbols[nodes[on.a].b].node].c)
+			pr_mark_cls_all_slots(st, cid)
+			return true
+		}
+	}
+	if on.kind == .Name && on.b != 0 {
 		if st.mro_loop_name != 0 && on.a == st.mro_loop_name && st.mro_loop_rc >= 0 {
 			pr_mark_rt_hierarchy_opaque(st, st.mro_loop_rc)
 			return true
