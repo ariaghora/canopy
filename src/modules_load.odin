@@ -189,6 +189,7 @@ ld_attr_refs:     map[u32]bool // names read as `x.name` anywhere
 ld_mod_refs:      map[u64]bool // (module, name) read as a plain name inside that module (ld_ref_key)
 ld_globals_mods:  map[int]bool // modules that call globals(): all of their own functions are reachable (globals() reaches no other module)
 ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name in __canopy_nsN["m"]
+ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getattr__ closure
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
 ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed getattr/__dict__
@@ -2977,6 +2978,15 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_rtm {
 			delete_key(&ld_rt_meth_name, k)
 		}
+		drop_mga := make([dynamic]u64, 0, 4, context.temp_allocator)
+		for k in ld_mod_getattr_fn {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_mga, k)
+			}
+		}
+		for k in drop_mga {
+			delete_key(&ld_mod_getattr_fn, k)
+		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
 		ld_importers_full_rebuild = true
@@ -3172,32 +3182,99 @@ ld_matches_attr_prefix :: proc(id: u32) -> bool {
 	return false
 }
 
-ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, meta_node: u32) {
+ld_is_known_safe_class_deco_expr :: proc(e: u32, stmts: []u32) -> bool {
+	if e == 0 {
+		return false
+	}
+	nd := nodes[e]
+	// Resolve hoisted decorator factory temp: `__canopy_dcN = dec(...)`
+	if nd.kind == .Name && strings.has_prefix(intern_get(nd.a), "__canopy_dc") {
+		for s in stmts {
+			sn := nodes[s]
+			if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name && nodes[sn.a].a == nd.a {
+				if nodes[sn.b].kind == .Call {
+					return ld_is_known_safe_class_deco_expr(nodes[sn.b].a, stmts)
+				}
+				return ld_is_known_safe_class_deco_expr(sn.b, stmts)
+			}
+		}
+		return false
+	}
+	if nd.kind == .Name {
+		switch intern_get(nd.a) {
+		case "dataclass", "total_ordering", "final", "runtime_checkable":
+			return true
+		}
+		return false
+	}
+	if nd.kind == .Attribute {
+		switch intern_get(nd.b) {
+		case "dataclass", "total_ordering", "final", "runtime_checkable":
+			return true
+		case "auto":
+			// `rich.repr.auto` or `repr.auto`
+			if nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "repr" {
+				return true
+			}
+			if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "repr" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+ld_all_class_decos_safe :: proc(rhs: u32, stmts: []u32, prep_var: u32, cls_var: u32) -> bool {
+	cur := rhs
+	for cur != 0 {
+		nd := nodes[cur]
+		if cls_var != 0 && nd.kind == .Name && nd.a == cls_var {
+			return true
+		}
+		// Plain `prep[0]("K", prep[2], prep[1])` call
+		if nd.kind == .Call && nodes[nd.a].kind == .Subscript &&
+		   nodes[nodes[nd.a].a].kind == .Name && nodes[nodes[nd.a].a].a == prep_var {
+			return true
+		}
+		// Decorator wrap: `dec(inner)`
+		if nd.kind == .Call && nd.c == 0 {
+			args := list_get(nd.b)
+			if len(args) == 1 && ld_is_known_safe_class_deco_expr(nd.a, stmts) {
+				cur = args[0]
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
+ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, meta_node: u32, decos_safe: bool) {
 	for i := 0; i < len(stmts); i += 1 {
 		s := stmts[i]
 		nd := nodes[s]
 		#partial switch nd.kind {
 		case .If:
-			if f, m := ld_find_cbody_prep_meta(list_get(nd.b), cbody_name); f {
-				return true, m
+			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.b), cbody_name); f {
+				return true, m, ds
 			}
-			if f, m := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
-				return true, m
+			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m, ds
 			}
 		case .Try:
-			if f, m := ld_find_cbody_prep_meta(list_get(nd.a), cbody_name); f {
-				return true, m
+			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.a), cbody_name); f {
+				return true, m, ds
 			}
 			for h in list_get(nd.b) {
-				if f, m := ld_find_cbody_prep_meta(list_get(nodes[h].c), cbody_name); f {
-					return true, m
+				if f, m, ds := ld_find_cbody_prep_meta(list_get(nodes[h].c), cbody_name); f {
+					return true, m, ds
 				}
 			}
-			if f, m := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
-				return true, m
+			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m, ds
 			}
-			if f, m := ld_find_cbody_prep_meta(list_get(nd.d), cbody_name); f {
-				return true, m
+			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.d), cbody_name); f {
+				return true, m, ds
 			}
 		case .Expr_Stmt:
 			call := nodes[nd.a]
@@ -3206,23 +3283,41 @@ ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, 
 				if prev.kind == .Assign && nodes[prev.b].kind == .Call &&
 				   nodes[nodes[prev.b].a].kind == .Name && intern_get(nodes[nodes[prev.b].a].a) == "__canopy_prepare" {
 					pargs := list_get(nodes[prev.b].b)
-					if len(pargs) >= 1 {
-						return true, pargs[0]
+					if len(pargs) >= 1 && nodes[prev.a].kind == .Name {
+						prep_var := nodes[prev.a].a
+						safe := false
+						if i + 1 < len(stmts) {
+							next1 := nodes[stmts[i + 1]]
+							if next1.kind == .Assign && nodes[next1.a].kind == .Name {
+								if strings.has_prefix(intern_get(nodes[next1.a].a), "__canopy_cls") && i + 2 < len(stmts) {
+									next2 := nodes[stmts[i + 2]]
+									if next2.kind == .Assign {
+										safe = ld_all_class_decos_safe(next2.b, stmts, prep_var, nodes[next1.a].a)
+									}
+								} else {
+									safe = ld_all_class_decos_safe(next1.b, stmts, prep_var, 0)
+								}
+							}
+						}
+						return true, pargs[0], safe
 					}
 				}
 			}
 		}
 	}
-	return false, 0
+	return false, 0, false
 }
 
 ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
 	nd := nodes[fn_node]
-	if .Decorated in nd.flags || ld_modules[mi].name_text == "codecs" {
+	if ld_modules[mi].name_text == "codecs" {
 		return true
 	}
-	found, meta := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), nd.a)
+	found, meta, decos_safe := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), nd.a)
 	if !found || meta == 0 {
+		return true
+	}
+	if .Decorated in nd.flags && !decos_safe {
 		return true
 	}
 	mn := nodes[meta]
@@ -3668,11 +3763,47 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 	return false
 }
 
+ld_mod_needs_getattr :: proc(mi: int) -> bool {
+	ld_sync_attr_reach()
+	if ld_mod_escaped(mi) {
+		return true
+	}
+	if edges, ok := ld_importers_by_target[mi]; ok {
+		for e in edges {
+			if e.kind == .Attr {
+				if _, is_sub := ld_child_module(mi, e.attr); !is_sub && !ld_defines(mi, e.attr, 0) {
+					return true
+				}
+			} else if e.kind == .Alias {
+				for k in ld_name_attr_refs {
+					if k.mi == e.site_mi && k.base == e.name {
+						if _, is_sub := ld_child_module(mi, k.attr); !is_sub && !ld_defines(mi, k.attr, 0) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	for rk in ld_resolved_mod_attrs {
+		if int(rk >> 32) == mi {
+			attr := u32(rk & 0xffffffff)
+			if _, is_sub := ld_child_module(mi, attr); !is_sub && !ld_defines(mi, attr, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 ld_func_reachable :: proc(f: Ld_Func) -> bool {
 	if ld_all_reachable || ld_globals_mods[f.mi] || (f.cls != 0 && ld_modules[f.mi].name_text == "codecs") {
 		return true
 	}
 	if f.cls == 0 {
+		if ld_mod_getattr_fn[ld_ref_key(f.mi, f.name)] || intern_get(f.name) == "__getattr__" {
+			return ld_mod_needs_getattr(f.mi) || ld_mod_ref(f.mi, f.name, 0)
+		}
 		if kname, is_rt := ld_rt_meth_name[ld_ref_key(f.mi, f.name)]; is_rt {
 			if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 				return true
@@ -3680,8 +3811,7 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 			return ck_is_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
 				ld_attr_refs[kname] || ld_matches_attr_prefix(kname) || ld_mod_ref(f.mi, f.name, 0)
 		}
-		// PEP 562: a module's __getattr__ runs when an attribute of the module is missing
-		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0) || intern_get(f.name) == "__getattr__"
+		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0)
 	}
 	if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 		return true
@@ -4292,6 +4422,34 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		}
 		if nodes[nd.a].kind == .Name && ctx.func == 0 && intern_get(nodes[nd.a].a) == "__all__" {
 			ld_in_all_assign = true
+		}
+		// Static-class hoisted @classmethod/@staticmethod/@property:
+		// `Cls.meth = (classmethod|staticmethod|property)(__canopy_decoN_meth)`
+		if ctx.func == 0 && nd.c == 0 && nodes[nd.a].kind == .Attribute && nodes[nd.b].kind == .Call && nodes[nd.b].c == 0 {
+			rhs_c := nodes[nd.b]
+			rargs := list_get(rhs_c.b)
+			if len(rargs) == 1 && nodes[rhs_c.a].kind == .Name && nodes[rargs[0]].kind == .Name &&
+			   strings.has_prefix(intern_get(nodes[rargs[0]].a), "__canopy_deco") {
+				ct := intern_get(nodes[rhs_c.a].a)
+				if (ct == "classmethod" || ct == "staticmethod" || ct == "property") && !ld_modules[ctx.mi].defined[nodes[rhs_c.a].a] {
+					ld_scan_expr(nodes[nd.a].a, false)
+					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[rargs[0]].a)] = nodes[nd.a].b
+					return
+				}
+			}
+		}
+		// Conditional module-level PEP 562 `__getattr__ = __canopy_closure(__canopy_cdefN___getattr__, env, dflt, qual)`
+		if ctx.func == 0 && nd.c == 0 && nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "__getattr__" &&
+		   nodes[nd.b].kind == .Call && nodes[nodes[nd.b].a].kind == .Name &&
+		   intern_get(nodes[nodes[nd.b].a].a) == "__canopy_closure" {
+			cargs := list_get(nodes[nd.b].b)
+			if len(cargs) == 4 && nodes[cargs[0]].kind == .Name {
+				ld_scan_expr(cargs[1])
+				ld_scan_expr(cargs[2])
+				ld_scan_expr(cargs[3])
+				ld_mod_getattr_fn[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = true
+				return
+			}
 		}
 		ld_scan_expr(nd.a, false)
 		ld_scan_expr(nd.b)
@@ -7738,6 +7896,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_all_reachable = false
 	clear(&ld_globals_mods)
 	clear(&ld_rt_meth_name)
+	clear(&ld_mod_getattr_fn)
 	clear(&ld_attr_prefixes)
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
