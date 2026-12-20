@@ -1511,10 +1511,12 @@ struct EvNode {
             const char *id;
             EvVarKind var_kind;
             int slot;
+            const rt_name *nm;
         } name;
         struct {
             EvNode **items;
             int len;
+            int star_pos;       /* 0 = no EV_N_STARRED item; k > 0 = first star at index k - 1 */
         } seq;
         struct {
             EvDictEntry *entries;
@@ -1543,6 +1545,7 @@ struct EvNode {
         struct {
             EvNode *obj;
             const char *attr;
+            const rt_name *nm;
         } attr;
         struct {
             EvNode *obj;
@@ -4695,6 +4698,15 @@ typedef struct {
     int parent_idx;
 } EvFreeSpec;
 
+#define EV_STRMAP_THRESH 8
+
+typedef struct {
+    const char **keys;
+    int *vals;
+    int cap;
+    int len;
+} EvStrMap;
+
 struct EvScope {
     EvScopeKind kind;
     EvScope *parent;
@@ -4706,22 +4718,27 @@ struct EvScope {
     uint8_t *is_cell;
     int nlocals;
     int cap_locals;
+    EvStrMap locals_map;
 
     const char **globals;
     int nglobals;
     int cap_globals;
+    EvStrMap globals_map;
 
     const char **nonlocals;
     int nnonlocals;
     int cap_nonlocals;
+    EvStrMap nonlocals_map;
 
     EvFreeSpec *frees;
     int nfrees;
     int cap_frees;
+    EvStrMap frees_map;
 
     const char **ref_names;
     int nref_names;
     int cap_ref_names;
+    EvStrMap ref_names_map;
 
     int nparams_posonly;
     int nparams_pos;
@@ -4734,7 +4751,86 @@ struct EvScope {
     int is_async;
     int has_yield_from;
     int has_nonempty_return;
+    uint8_t has_cells;
 };
+
+static inline uint64_t ev_cstr_hash(const char *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        h = (h ^ (uint64_t)(*p++)) * 1099511628211ULL;
+    }
+    return h ^ (h >> 29);
+}
+
+static inline int ev_cstr_eq(const char *a, const char *b)
+{
+    return a == b || (a[0] == b[0] && strcmp(a, b) == 0);
+}
+
+static void ev_strmap_grow(EvStrMap *m, int min_cap)
+{
+    int ncap = m->cap ? m->cap * 2 : 32;
+    while (ncap < min_cap) ncap *= 2;
+    const char **nk = (const char **)rt_alloc_kind((size_t)ncap * sizeof(const char *), RT_GCK_PTRS);
+    int *nv = (int *)rt_alloc_atomic((size_t)ncap * sizeof(int));
+    uint64_t mask = (uint64_t)(ncap - 1);
+    for (int i = 0; i < m->cap; i++) {
+        const char *k = m->keys[i];
+        if (!k) continue;
+        uint64_t j = ev_cstr_hash(k) & mask;
+        while (nk[j]) j = (j + 1) & mask;
+        nk[j] = k;
+        nv[j] = m->vals[i];
+    }
+    m->keys = nk;
+    m->vals = nv;
+    m->cap = ncap;
+    rt_gc_wb(&m->keys);
+    rt_gc_wb(&m->vals);
+}
+
+static int ev_strmap_find(const EvStrMap *m, const char *s)
+{
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t j = ev_cstr_hash(s) & mask;
+    for (;;) {
+        const char *k = m->keys[j];
+        if (!k) return -1;
+        if (ev_cstr_eq(k, s)) return m->vals[j];
+        j = (j + 1) & mask;
+    }
+}
+
+static void ev_strmap_put(EvStrMap *m, const char *s, int val)
+{
+    if ((m->len + 1) * 2 > m->cap) ev_strmap_grow(m, (m->len + 1) * 2);
+    uint64_t mask = (uint64_t)(m->cap - 1);
+    uint64_t j = ev_cstr_hash(s) & mask;
+    while (m->keys[j]) {
+        if (ev_cstr_eq(m->keys[j], s)) {
+            m->vals[j] = val;
+            return;
+        }
+        j = (j + 1) & mask;
+    }
+    m->keys[j] = s;
+    m->vals[j] = val;
+    m->len++;
+    rt_gc_wb(&m->keys[j]);
+}
+
+static void ev_strmap_build_from_cstrs(EvStrMap *m, const char *const *arr, int n)
+{
+    m->keys = NULL;
+    m->vals = NULL;
+    m->cap = 0;
+    m->len = 0;
+    if (n <= EV_STRMAP_THRESH) return;
+    ev_strmap_grow(m, n * 2);
+    for (int i = 0; i < n; i++) ev_strmap_put(m, arr[i], i);
+}
 
 static EvScope *ev_scope_new(EvScopeKind kind, EvScope *parent, const char *filename, const char *name, const char *qualname)
 {
@@ -4751,27 +4847,71 @@ static EvScope *ev_scope_new(EvScopeKind kind, EvScope *parent, const char *file
 static int ev_strlist_find(const char *const *arr, int n, const char *s)
 {
     for (int i = 0; i < n; i++) {
-        if (strcmp(arr[i], s) == 0) return i;
+        if (ev_cstr_eq(arr[i], s)) return i;
     }
     return -1;
 }
 
-static void ev_strlist_add(const char ***arr, int *len, int *cap, const char *s)
+static int ev_strlist_find_mapped(const char *const *arr, int n, const EvStrMap *m, const char *s)
 {
-    if (ev_strlist_find(*arr, *len, s) >= 0) return;
+    if (m->cap > 0) return ev_strmap_find(m, s);
+    return ev_strlist_find(arr, n, s);
+}
+
+static void ev_strlist_add_mapped(const char ***arr, int *len, int *cap, EvStrMap *m, const char *s)
+{
+    if (ev_strlist_find_mapped(*arr, *len, m, s) >= 0) return;
     if (*len == *cap) {
         int ncap = *cap ? *cap * 2 : 4;
         const char **na = (const char **)rt_alloc_kind((size_t)ncap * sizeof(const char *), RT_GCK_PTRS);
         if (*len > 0) memcpy(na, *arr, (size_t)(*len) * sizeof(const char *));
         *arr = na;
         *cap = ncap;
+        rt_gc_wb(arr);
     }
-    (*arr)[(*len)++] = s;
+    int idx = (*len)++;
+    (*arr)[idx] = s;
+    rt_gc_wb(&(*arr)[idx]);
+    if (m->cap > 0) {
+        ev_strmap_put(m, s, idx);
+    } else if (*len > EV_STRMAP_THRESH) {
+        ev_strmap_build_from_cstrs(m, *arr, *len);
+    }
+}
+
+static inline int ev_scope_find_local(const EvScope *sc, const char *name)
+{
+    return ev_strlist_find_mapped(sc->locals, sc->nlocals, &sc->locals_map, name);
+}
+
+static inline int ev_scope_has_global(const EvScope *sc, const char *name)
+{
+    return sc->nglobals > 0 && ev_strlist_find_mapped(sc->globals, sc->nglobals, &sc->globals_map, name) >= 0;
+}
+
+static inline int ev_scope_has_nonlocal(const EvScope *sc, const char *name)
+{
+    return sc->nnonlocals > 0 && ev_strlist_find_mapped(sc->nonlocals, sc->nnonlocals, &sc->nonlocals_map, name) >= 0;
+}
+
+static inline void ev_scope_add_global(EvScope *sc, const char *name)
+{
+    ev_strlist_add_mapped(&sc->globals, &sc->nglobals, &sc->cap_globals, &sc->globals_map, name);
+}
+
+static inline void ev_scope_add_nonlocal(EvScope *sc, const char *name)
+{
+    ev_strlist_add_mapped(&sc->nonlocals, &sc->nnonlocals, &sc->cap_nonlocals, &sc->nonlocals_map, name);
+}
+
+static inline void ev_scope_add_ref_name(EvScope *sc, const char *name)
+{
+    ev_strlist_add_mapped(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, &sc->ref_names_map, name);
 }
 
 static int ev_scope_add_local(EvScope *sc, const char *name)
 {
-    int idx = ev_strlist_find(sc->locals, sc->nlocals, name);
+    int idx = ev_scope_find_local(sc, name);
     if (idx >= 0) return idx;
     if (sc->nlocals == sc->cap_locals) {
         int ncap = sc->cap_locals ? sc->cap_locals * 2 : 8;
@@ -4785,17 +4925,26 @@ static int ev_scope_add_local(EvScope *sc, const char *name)
         sc->locals = nl;
         sc->is_cell = nc;
         sc->cap_locals = ncap;
+        rt_gc_wb(&sc->locals);
+        rt_gc_wb(&sc->is_cell);
     }
     idx = sc->nlocals++;
     sc->locals[idx] = name;
     sc->is_cell[idx] = 0;
+    rt_gc_wb(&sc->locals[idx]);
+    if (sc->locals_map.cap > 0) {
+        ev_strmap_put(&sc->locals_map, name, idx);
+    } else if (sc->nlocals > EV_STRMAP_THRESH) {
+        ev_strmap_build_from_cstrs(&sc->locals_map, sc->locals, sc->nlocals);
+    }
     return idx;
 }
 
 static int ev_scope_find_free(EvScope *sc, const char *name)
 {
+    if (sc->frees_map.cap > 0) return ev_strmap_find(&sc->frees_map, name);
     for (int i = 0; i < sc->nfrees; i++) {
-        if (strcmp(sc->frees[i].name, name) == 0) return i;
+        if (ev_cstr_eq(sc->frees[i].name, name)) return i;
     }
     return -1;
 }
@@ -4810,11 +4959,19 @@ static int ev_scope_add_free(EvScope *sc, const char *name, int from_free, int p
         if (sc->nfrees > 0) memcpy(nf, sc->frees, (size_t)sc->nfrees * sizeof(EvFreeSpec));
         sc->frees = nf;
         sc->cap_frees = ncap;
+        rt_gc_wb(&sc->frees);
     }
     idx = sc->nfrees++;
     sc->frees[idx].name = name;
     sc->frees[idx].from_free = from_free;
     sc->frees[idx].parent_idx = parent_idx;
+    rt_gc_wb(&sc->frees[idx].name);
+    if (sc->frees_map.cap > 0) {
+        ev_strmap_put(&sc->frees_map, name, idx);
+    } else if (sc->nfrees > EV_STRMAP_THRESH) {
+        ev_strmap_grow(&sc->frees_map, sc->nfrees * 2);
+        for (int i = 0; i < sc->nfrees; i++) ev_strmap_put(&sc->frees_map, sc->frees[i].name, i);
+    }
     return idx;
 }
 
@@ -4829,11 +4986,12 @@ static int ev_scope_capture(EvScope *sc, const char *name)
     if (!p) return -1;
 
     if (p->kind == EV_SCOPE_CLASS) {
-        if (strcmp(name, "__class__") == 0) {
+        if (name[0] == '_' && strcmp(name, "__class__") == 0) {
             if (!p->needs_class_cell) {
                 p->needs_class_cell = 1;
                 p->class_cell_slot = ev_scope_add_local(p, "__class__");
                 p->is_cell[p->class_cell_slot] = 1;
+                p->has_cells = 1;
             }
             return ev_scope_add_free(sc, "__class__", 0, p->class_cell_slot);
         }
@@ -4846,12 +5004,13 @@ static int ev_scope_capture(EvScope *sc, const char *name)
     }
 
     if (p->kind == EV_SCOPE_FUNC || p->kind == EV_SCOPE_COMP) {
-        int lidx = ev_strlist_find(p->locals, p->nlocals, name);
+        int lidx = ev_scope_find_local(p, name);
         if (lidx >= 0) {
             p->is_cell[lidx] = 1;
+            p->has_cells = 1;
             return ev_scope_add_free(sc, name, 0, lidx);
         }
-        if (ev_strlist_find(p->globals, p->nglobals, name) >= 0) {
+        if (ev_scope_has_global(p, name)) {
             return -1;
         }
         int pfree = ev_scope_capture(p, name);
@@ -5093,7 +5252,7 @@ static void ev_scope_collect(EvScope *sc, EvNode *n)
         break;
     case EV_N_GLOBAL:
         for (int i = 0; i < n->u.names.len; i++) {
-            ev_strlist_add(&sc->globals, &sc->nglobals, &sc->cap_globals, n->u.names.names[i]);
+            ev_scope_add_global(sc, n->u.names.names[i]);
         }
         break;
     case EV_N_NONLOCAL:
@@ -5101,7 +5260,7 @@ static void ev_scope_collect(EvScope *sc, EvNode *n)
             ev_syntax_err(sc->filename, n->line, "nonlocal declaration not allowed at module level");
         }
         for (int i = 0; i < n->u.names.len; i++) {
-            ev_strlist_add(&sc->nonlocals, &sc->nnonlocals, &sc->cap_nonlocals, n->u.names.names[i]);
+            ev_scope_add_nonlocal(sc, n->u.names.names[i]);
         }
         break;
     case EV_N_IF:
@@ -5251,36 +5410,36 @@ static void ev_scope_finalize_locals(EvScope *sc, int nparams, int line)
     /* Validate global / nonlocal conflicts and remove global/nonlocal from locals[] */
     for (int i = 0; i < sc->nnonlocals; i++) {
         const char *nm = sc->nonlocals[i];
-        if (ev_strlist_find(sc->globals, sc->nglobals, nm) >= 0) {
+        if (ev_scope_has_global(sc, nm)) {
             ev_syntax_err(sc->filename, line, "name is nonlocal and global");
         }
-        for (int p = 0; p < nparams; p++) {
-            if (strcmp(sc->locals[p], nm) == 0) {
-                ev_syntax_err(sc->filename, line, "name is parameter and nonlocal");
-            }
+        int lidx = ev_scope_find_local(sc, nm);
+        if (lidx >= 0 && lidx < nparams) {
+            ev_syntax_err(sc->filename, line, "name is parameter and nonlocal");
         }
     }
     for (int i = 0; i < sc->nglobals; i++) {
         const char *nm = sc->globals[i];
-        for (int p = 0; p < nparams; p++) {
-            if (strcmp(sc->locals[p], nm) == 0) {
-                ev_syntax_err(sc->filename, line, "name is parameter and global");
-            }
+        int lidx = ev_scope_find_local(sc, nm);
+        if (lidx >= 0 && lidx < nparams) {
+            ev_syntax_err(sc->filename, line, "name is parameter and global");
         }
     }
-    if (sc->kind == EV_SCOPE_FUNC && sc->nlocals > 0) {
+    if (sc->kind == EV_SCOPE_FUNC && sc->nlocals > 0 && (sc->nglobals > 0 || sc->nnonlocals > 0)) {
         int dst = 0;
         for (int i = 0; i < sc->nlocals; i++) {
             const char *nm = sc->locals[i];
-            if (ev_strlist_find(sc->globals, sc->nglobals, nm) >= 0 ||
-                ev_strlist_find(sc->nonlocals, sc->nnonlocals, nm) >= 0) {
+            if (ev_scope_has_global(sc, nm) || ev_scope_has_nonlocal(sc, nm)) {
                 continue;
             }
             sc->locals[dst] = sc->locals[i];
             sc->is_cell[dst] = sc->is_cell[i];
             dst++;
         }
-        sc->nlocals = dst;
+        if (dst != sc->nlocals) {
+            sc->nlocals = dst;
+            ev_strmap_build_from_cstrs(&sc->locals_map, sc->locals, sc->nlocals);
+        }
     }
     /* Resolve all nonlocal declarations immediately against enclosing scopes */
     for (int i = 0; i < sc->nnonlocals; i++) {
@@ -5295,21 +5454,23 @@ static void ev_resolve_name(EvScope *sc, EvNode *n)
 {
     const char *id = n->u.name.id;
     if (sc->kind == EV_SCOPE_MODULE) {
-        if (ev_strlist_find(sc->globals, sc->nglobals, id) >= 0) {
+        if (ev_scope_has_global(sc, id)) {
             n->u.name.var_kind = EV_VAR_GLOBAL;
         } else {
             n->u.name.var_kind = EV_VAR_CLASS_NAME; /* module scope: locals/globals lookup */
         }
-        ev_strlist_add(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, id);
+        n->u.name.nm = rt_name_c(id);
+        ev_scope_add_ref_name(sc, id);
         return;
     }
-    if (ev_strlist_find(sc->globals, sc->nglobals, id) >= 0) {
+    if (ev_scope_has_global(sc, id)) {
         n->u.name.var_kind = EV_VAR_GLOBAL;
-        ev_strlist_add(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, id);
+        n->u.name.nm = rt_name_c(id);
+        ev_scope_add_ref_name(sc, id);
         return;
     }
     if (sc->kind == EV_SCOPE_CLASS) {
-        if (ev_strlist_find(sc->nonlocals, sc->nnonlocals, id) >= 0) {
+        if (ev_scope_has_nonlocal(sc, id)) {
             int fidx = ev_scope_find_free(sc, id);
             n->u.name.var_kind = EV_VAR_FREE;
             n->u.name.slot = fidx;
@@ -5319,11 +5480,12 @@ static void ev_resolve_name(EvScope *sc, EvNode *n)
         int fidx = ev_scope_capture(sc, id);
         n->u.name.var_kind = EV_VAR_CLASS_NAME;
         n->u.name.slot = fidx; /* >= 0 if fallback freevar exists */
-        ev_strlist_add(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, id);
+        n->u.name.nm = rt_name_c(id);
+        ev_scope_add_ref_name(sc, id);
         return;
     }
     /* EV_SCOPE_FUNC or EV_SCOPE_COMP */
-    int lidx = ev_strlist_find(sc->locals, sc->nlocals, id);
+    int lidx = ev_scope_find_local(sc, id);
     if (lidx >= 0) {
         n->u.name.var_kind = EV_VAR_LOCAL; /* upgraded to EV_VAR_CELL after children run if is_cell[lidx] */
         n->u.name.slot = lidx;
@@ -5342,12 +5504,14 @@ static void ev_resolve_name(EvScope *sc, EvNode *n)
         if (anc && anc->kind == EV_SCOPE_MODULE) {
             n->u.name.var_kind = EV_VAR_CLASS_NAME;
             n->u.name.slot = -1;
-            ev_strlist_add(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, id);
+            n->u.name.nm = rt_name_c(id);
+            ev_scope_add_ref_name(sc, id);
             return;
         }
     }
     n->u.name.var_kind = EV_VAR_GLOBAL;
-    ev_strlist_add(&sc->ref_names, &sc->nref_names, &sc->cap_ref_names, id);
+    n->u.name.nm = rt_name_c(id);
+    ev_scope_add_ref_name(sc, id);
 }
 
 static char *ev_make_qualname(EvScope *parent, const char *child)
@@ -5459,7 +5623,7 @@ static void ev_analyze_func_scope(EvScope *parent, EvNode *fn)
     }
     ev_scope_finalize_locals(child, nparams_total, fn->line);
     ev_scope_resolve(child, fn->u.func.body, 0);
-    ev_scope_upgrade_cells(child, fn->u.func.body);
+    if (child->has_cells) ev_scope_upgrade_cells(child, fn->u.func.body);
     fn->u.func.scope = child;
     if (child->is_gen || child->is_async) {
         fn->u.func.bc = ev_bc_compile_func(fn);
@@ -5534,7 +5698,7 @@ static void ev_analyze_comp_scope(EvScope *parent, EvNode *cn)
             ev_collect_target_binds(child, cn->u.comp.clauses[i].target);
         }
         ev_scope_resolve(child, su, 0);
-        ev_scope_upgrade_cells(child, su);
+        if (child->has_cells) ev_scope_upgrade_cells(child, su);
         gfn->u.func.scope = child;
         gfn->u.func.bc = ev_bc_compile_func(gfn);
         cn->u.comp.scope = child;
@@ -5566,15 +5730,17 @@ static void ev_analyze_comp_scope(EvScope *parent, EvNode *cn)
     ev_scope_resolve(child, cn->u.comp.val, 0);
 
     /* Upgrade any captured comprehension locals to cells */
-    for (int i = 0; i < cn->u.comp.nclauses; i++) {
-        ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].target);
-        if (i > 0) ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].iter);
-        for (int j = 0; j < cn->u.comp.clauses[i].nifs; j++) {
-            ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].ifs[j]);
+    if (child->has_cells) {
+        for (int i = 0; i < cn->u.comp.nclauses; i++) {
+            ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].target);
+            if (i > 0) ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].iter);
+            for (int j = 0; j < cn->u.comp.clauses[i].nifs; j++) {
+                ev_scope_upgrade_cells(child, cn->u.comp.clauses[i].ifs[j]);
+            }
         }
+        ev_scope_upgrade_cells(child, cn->u.comp.elt);
+        ev_scope_upgrade_cells(child, cn->u.comp.val);
     }
-    ev_scope_upgrade_cells(child, cn->u.comp.elt);
-    ev_scope_upgrade_cells(child, cn->u.comp.val);
     cn->u.comp.scope = child;
 }
 
@@ -5660,7 +5826,7 @@ static void ev_scope_resolve(EvScope *sc, EvNode *n, int in_loop)
     switch (n->kind) {
     case EV_N_NAME:
         ev_resolve_name(sc, n);
-        if (sc->kind == EV_SCOPE_FUNC && strcmp(n->u.name.id, "super") == 0) {
+        if (sc->kind == EV_SCOPE_FUNC && n->u.name.id[0] == 's' && strcmp(n->u.name.id, "super") == 0) {
             /* If inside a class method, ensure __class__ cell is captured for 0-arg super() */
             (void)ev_scope_capture(sc, "__class__");
         }
@@ -5771,7 +5937,7 @@ static void ev_scope_resolve(EvScope *sc, EvNode *n, int in_loop)
         if (sc->kind == EV_SCOPE_COMP) {
             const char *tid = n->u.walrus.target->u.name.id;
             for (EvScope *cs = sc; cs && cs->kind == EV_SCOPE_COMP; cs = cs->parent) {
-                if (ev_strlist_find(cs->locals, cs->nlocals, tid) >= 0) {
+                if (ev_scope_find_local(cs, tid) >= 0) {
                     ev_syntax_err(sc->filename, n->line, "assignment expression cannot rebind comprehension iteration variable");
                 }
             }
@@ -5816,7 +5982,13 @@ static void ev_scope_resolve(EvScope *sc, EvNode *n, int in_loop)
     case EV_N_LIST:
     case EV_N_TUPLE:
     case EV_N_SET:
-        for (int i = 0; i < n->u.seq.len; i++) ev_scope_resolve(sc, n->u.seq.items[i], in_loop);
+        n->u.seq.star_pos = 0;
+        for (int i = 0; i < n->u.seq.len; i++) {
+            if (n->u.seq.items[i]->kind == EV_N_STARRED && n->u.seq.star_pos == 0) {
+                n->u.seq.star_pos = i + 1;
+            }
+            ev_scope_resolve(sc, n->u.seq.items[i], in_loop);
+        }
         break;
     case EV_N_DICT:
         for (int i = 0; i < n->u.dict.len; i++) {
@@ -5825,6 +5997,7 @@ static void ev_scope_resolve(EvScope *sc, EvNode *n, int in_loop)
         }
         break;
     case EV_N_ATTR:
+        n->u.attr.nm = rt_name_c(n->u.attr.attr);
         ev_scope_resolve(sc, n->u.attr.obj, in_loop);
         break;
     case EV_N_SUBSCRIPT:
@@ -6058,7 +6231,16 @@ struct EvFrame {
     EvFrame *prev;
 };
 
-static EvFrame *ev_cur_frame;
+static _Thread_local EvFrame *ev_cur_frame;
+static _Thread_local int ev_stack_slots_used;
+static rt_rlock ev_init_lock = RT_RLOCK_INIT;
+static const rt_name *ev_nm_builtins;
+static const rt_name *ev_nm_name;
+static const rt_name *ev_nm_package;
+static const rt_name *ev_nm_spec;
+static const rt_name *ev_nm_annotations;
+static const rt_name *ev_nm_dict;
+static const rt_name *ev_nm_all;
 
 typedef struct {
     rt_obj hdr;
@@ -6460,7 +6642,8 @@ static rt_val ev_bi_super(rt_val *a, int64_t n)
     rt_fail_fmt("TypeError", "super() takes 0 or 2 arguments (%lld given)", (long long)n);
 }
 
-static int ev_types_inited;
+static rt_atomic_u32 ev_types_inited;
+static rt_atomic_u32 ev_builtins_inited;
 static rt_val ev_builtins_cache;
 static rt_val ev_enum_defaults[1];
 
@@ -6533,11 +6716,23 @@ static rt_slot ev_iter_slots[] = { RT_SLOT("__iter__"), RT_SLOT("__next__") };
 
 static void ev_init_types(void)
 {
-    if (ev_types_inited) return;
-    ev_types_inited = 1;
+    if (RT_ATOMIC_LOAD_ACQ(&ev_types_inited)) return;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&ev_init_lock);
+    if (RT_ATOMIC_LOAD_ACQ(&ev_types_inited)) {
+        if (mt) rt_lock_release(&ev_init_lock);
+        return;
+    }
+
+    ev_nm_builtins = rt_name_c("__builtins__");
+    ev_nm_name = rt_name_c("__name__");
+    ev_nm_package = rt_name_c("__package__");
+    ev_nm_spec = rt_name_c("__spec__");
+    ev_nm_annotations = rt_name_c("__annotations__");
+    ev_nm_dict = rt_name_c("__dict__");
+    ev_nm_all = rt_name_c("__all__");
 
     rt_gc_add_root(&ev_builtins_cache, sizeof ev_builtins_cache);
-    rt_gc_add_root(&ev_cur_frame, sizeof ev_cur_frame);
     rt_gc_add_root(ev_enum_defaults, sizeof ev_enum_defaults);
 
     /* Attach __repr__ and __getattr__ to shared rt_type_code */
@@ -6571,14 +6766,24 @@ static void ev_init_types(void)
     ifns[0] = rt_val_func(rt_func_new(ev_iter_self, "iterator.__iter__", -1, 0, NULL));
     ifns[1] = rt_val_func(rt_func_new(ev_iter_next, "iterator.__next__", -1, 0, NULL));
     rt_class_define(&ev_iter_cls, inames, ifns, 2);
+
+    RT_ATOMIC_STORE_REL(&ev_types_inited, 1u);
+    if (mt) rt_lock_release(&ev_init_lock);
 }
 
 static rt_val ev_builtins_dict_val(void)
 {
     ev_init_types();
-    if (rt_val_is_dict(ev_builtins_cache)) return ev_builtins_cache;
+    if (RT_ATOMIC_LOAD_ACQ(&ev_builtins_inited)) return ev_builtins_cache;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&ev_init_lock);
+    if (RT_ATOMIC_LOAD_ACQ(&ev_builtins_inited)) {
+        rt_val res = ev_builtins_cache;
+        if (mt) rt_lock_release(&ev_init_lock);
+        return res;
+    }
     rt_dict *d = rt_dict_new();
-    ev_builtins_cache = rt_val_dict(d);
+    rt_val bv = rt_val_dict(d);
 
     /* Core functions with keyword signatures */
     static const char *const print_pn[] = { "sep", "end", "file", "flush" };
@@ -6693,53 +6898,53 @@ static rt_val ev_builtins_dict_val(void)
     rt_dict_set(d, cstr_val("False"), rt_val_bool(false));
     rt_dict_set(d, cstr_val("None"), rt_val_none());
 
-    return ev_builtins_cache;
+    ev_builtins_cache = bv;
+    RT_ATOMIC_STORE_REL(&ev_builtins_inited, 1u);
+    if (mt) rt_lock_release(&ev_init_lock);
+    return bv;
 }
 
 /* ---- Namespace lookup / store / delete ---- */
 
-static bool ev_mapping_try_get(rt_val map, const char *name, rt_val *out)
+static bool ev_mapping_try_get_nm(rt_val map, const rt_name *nm, rt_val *out)
 {
-    rt_val key = cstr_val(name);
     if (rt_val_is_dict(map)) {
-        return rt_dict_lookup(rt_val_dict_ptr(map), key, out);
+        return dict_lookup_name(rt_val_dict_ptr(map), nm, out);
     }
     if (rt_val_is_obj(map)) {
-        return rt_cls_ns_try(map, name, out);
+        return rt_cls_ns_try(map, nm->s.p, out);
     }
     return false;
 }
 
-static bool ev_global_try_get(EvFrame *F, const char *name, rt_val *out)
+static bool ev_global_try_get_nm(EvFrame *F, const rt_name *nm, rt_val *out)
 {
     if (rt_val_is_none(F->globals)) {
-        rt_str s = { name, (int64_t)strlen(name) };
-        if (rt_globals_has(s)) {
-            *out = rt_globals_get(s);
+        if (rt_globals_has(nm->s)) {
+            *out = rt_globals_get(nm->s);
             return true;
         }
-        if (strcmp(name, "__name__") == 0) { *out = cstr_val("__main__"); return true; }
-        if (strcmp(name, "__package__") == 0) { *out = rt_val_none(); return true; }
-        if (strcmp(name, "__spec__") == 0) { *out = rt_val_none(); return true; }
+        if (nm == ev_nm_name) { *out = cstr_val("__main__"); return true; }
+        if (nm == ev_nm_package) { *out = rt_val_none(); return true; }
+        if (nm == ev_nm_spec) { *out = rt_val_none(); return true; }
         return false;
     }
-    return ev_mapping_try_get(F->globals, name, out);
+    return ev_mapping_try_get_nm(F->globals, nm, out);
 }
 
-static bool ev_builtin_try_get(EvFrame *F, const char *name, rt_val *out)
+static bool ev_builtin_try_get_nm(EvFrame *F, const rt_name *nm, rt_val *out)
 {
     rt_val b = F->builtins;
     if (rt_val_is_dict(F->globals)) {
         rt_val gb;
-        if (rt_dict_lookup(rt_val_dict_ptr(F->globals), cstr_val("__builtins__"), &gb)) {
+        if (dict_lookup_name(rt_val_dict_ptr(F->globals), ev_nm_builtins, &gb)) {
             b = gb;
         }
     }
     if (rt_val_is_dict(b)) {
-        return rt_dict_lookup(rt_val_dict_ptr(b), cstr_val(name), out);
+        return dict_lookup_name(rt_val_dict_ptr(b), nm, out);
     }
     if (rt_val_is_obj(b)) {
-        const rt_name *nm = rt_name_c(name);
         if (rt_val_hasattr(b, nm)) {
             *out = rt_val_getattr(b, nm);
             return true;
@@ -6765,21 +6970,23 @@ static rt_val ev_load_name(EvFrame *F, EvNode *n)
     case EV_VAR_FREE:
         return rt_cell_get(F->frees[n->u.name.slot], id, 1);
     case EV_VAR_GLOBAL: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         rt_val out;
-        if (ev_global_try_get(F, id, &out)) return out;
-        if (ev_builtin_try_get(F, id, &out)) return out;
+        if (ev_global_try_get_nm(F, nm, &out)) return out;
+        if (ev_builtin_try_get_nm(F, nm, &out)) return out;
         rt_fail_fmt("NameError", "name '%s' is not defined", id);
     }
     case EV_VAR_CLASS_NAME:
     default: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         rt_val out;
-        if (!rt_val_is_none(F->locals) && ev_mapping_try_get(F->locals, id, &out)) return out;
+        if (!rt_val_is_none(F->locals) && ev_mapping_try_get_nm(F->locals, nm, &out)) return out;
         if (F->scope->kind == EV_SCOPE_CLASS && n->u.name.slot >= 0) {
             /* Freevar captured from enclosing function scope */
             return rt_cell_get(F->frees[n->u.name.slot], id, 1);
         }
-        if (ev_global_try_get(F, id, &out)) return out;
-        if (ev_builtin_try_get(F, id, &out)) return out;
+        if (ev_global_try_get_nm(F, nm, &out)) return out;
+        if (ev_builtin_try_get_nm(F, nm, &out)) return out;
         rt_fail_fmt("NameError", "name '%s' is not defined", id);
     }
     }
@@ -6798,23 +7005,32 @@ static void ev_store_name(EvFrame *F, EvNode *n, rt_val val)
     case EV_VAR_FREE:
         (void)rt_cell_set(F->frees[n->u.name.slot], val);
         return;
-    case EV_VAR_GLOBAL:
+    case EV_VAR_GLOBAL: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         if (rt_val_is_none(F->globals)) {
-            rt_globals_set((rt_str){ id, (int64_t)strlen(id) }, val);
+            rt_globals_set(nm->s, val);
+        } else if (rt_val_is_dict(F->globals)) {
+            dict_set_name(rt_val_dict_ptr(F->globals), nm, val);
         } else {
-            rt_val_setitem(F->globals, cstr_val(id), val);
+            rt_val_setitem(F->globals, rt_val_str_ptr_val(&nm->s), val);
         }
         return;
+    }
     case EV_VAR_CLASS_NAME:
-    default:
+    default: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         if (!rt_val_is_none(F->locals)) {
-            rt_val_setitem(F->locals, cstr_val(id), val);
+            if (rt_val_is_dict(F->locals)) dict_set_name(rt_val_dict_ptr(F->locals), nm, val);
+            else rt_val_setitem(F->locals, rt_val_str_ptr_val(&nm->s), val);
         } else if (rt_val_is_none(F->globals)) {
-            rt_globals_set((rt_str){ id, (int64_t)strlen(id) }, val);
+            rt_globals_set(nm->s, val);
+        } else if (rt_val_is_dict(F->globals)) {
+            dict_set_name(rt_val_dict_ptr(F->globals), nm, val);
         } else {
-            rt_val_setitem(F->globals, cstr_val(id), val);
+            rt_val_setitem(F->globals, rt_val_str_ptr_val(&nm->s), val);
         }
         return;
+    }
     }
 }
 
@@ -6834,38 +7050,48 @@ static void ev_del_name(EvFrame *F, EvNode *n)
     case EV_VAR_FREE:
         (void)rt_cell_del(F->frees[n->u.name.slot], id, 1);
         return;
-    case EV_VAR_GLOBAL:
+    case EV_VAR_GLOBAL: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         if (rt_val_is_none(F->globals)) {
-            rt_str s = { id, (int64_t)strlen(id) };
-            if (!rt_globals_has(s)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
-            rt_globals_del(s);
-        } else {
-            rt_val key = cstr_val(id);
-            if (rt_val_is_dict(F->globals)) {
-                if (!rt_dict_has(rt_val_dict_ptr(F->globals), key)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
-                rt_dict_delete(rt_val_dict_ptr(F->globals), key);
-            } else {
-                rt_val_delitem(F->globals, key);
+            if (!rt_globals_has(nm->s)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
+            rt_globals_del(nm->s);
+        } else if (rt_val_is_dict(F->globals)) {
+            if (!dict_delete_name(rt_val_dict_ptr(F->globals), nm)) {
+                rt_fail_fmt("NameError", "name '%s' is not defined", id);
             }
+        } else {
+            rt_val_delitem(F->globals, rt_val_str_ptr_val(&nm->s));
         }
         return;
+    }
     case EV_VAR_CLASS_NAME:
     default: {
+        const rt_name *nm = n->u.name.nm ? n->u.name.nm : rt_name_c(id);
         rt_val target_map = (!rt_val_is_none(F->locals)) ? F->locals : F->globals;
         if (rt_val_is_none(target_map)) {
-            rt_str s = { id, (int64_t)strlen(id) };
-            if (!rt_globals_has(s)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
-            rt_globals_del(s);
+            if (!rt_globals_has(nm->s)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
+            rt_globals_del(nm->s);
         } else if (rt_val_is_dict(target_map)) {
-            rt_val key = cstr_val(id);
-            if (!rt_dict_has(rt_val_dict_ptr(target_map), key)) rt_fail_fmt("NameError", "name '%s' is not defined", id);
-            rt_dict_delete(rt_val_dict_ptr(target_map), key);
+            if (!dict_delete_name(rt_val_dict_ptr(target_map), nm)) {
+                rt_fail_fmt("NameError", "name '%s' is not defined", id);
+            }
         } else {
-            rt_val_delitem(target_map, cstr_val(id));
+            rt_val_delitem(target_map, rt_val_str_ptr_val(&nm->s));
         }
         return;
     }
     }
+}
+
+static inline rt_val ev_eval_fast(EvFrame *F, EvNode *n)
+{
+    if (n->kind == EV_N_NAME && n->u.name.var_kind == EV_VAR_LOCAL) {
+        rt_val v = F->slots[n->u.name.slot];
+        if (!rt_val_is_dummy(v)) return v;
+    } else if (n->kind == EV_N_CONST) {
+        return n->u.constant;
+    }
+    return ev_eval_expr(F, n);
 }
 
 /* ---- Assignment & deletion targets ---- */
@@ -6896,15 +7122,19 @@ static void ev_assign_target(EvFrame *F, EvNode *t, rt_val val)
 {
     switch (t->kind) {
     case EV_N_NAME:
+        if (t->u.name.var_kind == EV_VAR_LOCAL) {
+            F->slots[t->u.name.slot] = val;
+            return;
+        }
         ev_store_name(F, t, val);
         return;
     case EV_N_ATTR: {
-        rt_val obj = ev_eval_expr(F, t->u.attr.obj);
-        rt_val_setattr(obj, rt_name_c(t->u.attr.attr), val);
+        rt_val obj = ev_eval_fast(F, t->u.attr.obj);
+        rt_val_setattr(obj, t->u.attr.nm ? t->u.attr.nm : rt_name_c(t->u.attr.attr), val);
         return;
     }
     case EV_N_SUBSCRIPT: {
-        rt_val obj = ev_eval_expr(F, t->u.sub.obj);
+        rt_val obj = ev_eval_fast(F, t->u.sub.obj);
         if (t->u.sub.idx->kind == EV_N_SLICE) {
             EvNode *sl = t->u.sub.idx;
             rt_val lo = sl->u.slice.lower ? ev_eval_expr(F, sl->u.slice.lower) : rt_val_none();
@@ -6920,9 +7150,23 @@ static void ev_assign_target(EvFrame *F, EvNode *t, rt_val val)
     case EV_N_TUPLE:
     case EV_N_LIST: {
         int n = t->u.seq.len;
-        int star = -1;
-        for (int i = 0; i < n; i++) {
-            if (t->u.seq.items[i]->kind == EV_N_STARRED) { star = i; break; }
+        int star = t->u.seq.star_pos - 1;
+        if (star < 0 && rt_val_is_tuple(val)) {
+            const rt_tuple *tup = rt_val_tuple_ptr(val);
+            if (tup->len == n) {
+                EvNode **items = t->u.seq.items;
+                const rt_val *src = tup->items;
+                rt_val *slots = F->slots;
+                for (int i = 0; i < n; i++) {
+                    EvNode *it = items[i];
+                    if (it->kind == EV_N_NAME && it->u.name.var_kind == EV_VAR_LOCAL) {
+                        slots[it->u.name.slot] = src[i];
+                    } else {
+                        ev_assign_target(F, it, src[i]);
+                    }
+                }
+                return;
+            }
         }
         rt_list *unpacked = rt_unpack(val, n, star);
         for (int i = 0; i < n; i++) {
@@ -6945,7 +7189,7 @@ static void ev_del_target(EvFrame *F, EvNode *t)
         return;
     case EV_N_ATTR: {
         rt_val obj = ev_eval_expr(F, t->u.attr.obj);
-        rt_val_delattr(obj, rt_name_c(t->u.attr.attr));
+        rt_val_delattr(obj, t->u.attr.nm ? t->u.attr.nm : rt_name_c(t->u.attr.attr));
         return;
     }
     case EV_N_SUBSCRIPT: {
@@ -6973,7 +7217,7 @@ static void ev_del_target(EvFrame *F, EvNode *t)
 
 /* ---- Operators ---- */
 
-static rt_val ev_apply_binop(EvOp op, rt_val a, rt_val b)
+static inline rt_val ev_apply_binop(EvOp op, rt_val a, rt_val b)
 {
     switch (op) {
     case EV_OP_ADD:      return rt_vadd(a, b);
@@ -7050,7 +7294,7 @@ static rt_val ev_apply_augop(EvOp op, rt_val lhs, rt_val rhs)
     return res;
 }
 
-static rt_val ev_apply_cmp(EvOp op, rt_val a, rt_val b)
+static inline rt_val ev_apply_cmp(EvOp op, rt_val a, rt_val b)
 {
     switch (op) {
     case EV_OP_EQ:    return rt_val_richcmp(RT_PYCMP_EQ, a, b);
@@ -7077,8 +7321,13 @@ static rt_val ev_eval_call(EvFrame *F, rt_val callee, EvCallArg *args, int nargs
     }
     if (!needs_ex) {
         if (nargs == 0) return rt_val_call(callee, NULL, 0);
+        if (nargs <= 16) {
+            rt_val svals[16];
+            for (int i = 0; i < nargs; i++) svals[i] = ev_eval_fast(F, args[i].val);
+            return rt_val_call(callee, svals, nargs);
+        }
         rt_val *vals = (rt_val *)rt_alloc((size_t)nargs * sizeof(rt_val));
-        for (int i = 0; i < nargs; i++) vals[i] = ev_eval_expr(F, args[i].val);
+        for (int i = 0; i < nargs; i++) vals[i] = ev_eval_fast(F, args[i].val);
         return rt_val_call(callee, vals, nargs);
     }
     rt_list *pos = rt_list_new();
@@ -7108,6 +7357,68 @@ static rt_val ev_eval_call(EvFrame *F, rt_val callee, EvCallArg *args, int nargs
 static rt_val ev_spawn_gen(EvNode *fn, EvScope *sc, rt_val globals, rt_val builtins,
                            rt_val *free_cells, rt_val *init_args, int64_t ninit_args);
 
+static rt_val ev_func_exec(EvFuncEnv *fenv, rt_val *args, int64_t nargs, rt_val *slots, int stack_budget_inc)
+{
+    EvScope *sc = fenv->scope;
+    rt_enter();
+
+    EvFrame frame;
+    frame.scope = sc;
+    frame.globals = fenv->globals;
+    frame.locals = rt_val_none();
+    frame.builtins = fenv->builtins;
+    frame.slots = slots;
+    frame.frees = fenv->free_cells;
+    frame.mode = EV_MODE_EXEC;
+    frame.prev = ev_cur_frame;
+
+    int nlocals = sc->nlocals;
+    if (nlocals > 0) {
+        int nbound = (int)(nargs - 1);
+        if (nbound > nlocals) nbound = nlocals;
+        if (!sc->has_cells) {
+            for (int i = 0; i < nbound; i++) slots[i] = args[i + 1];
+            rt_val dummy = ev_val_dummy();
+            for (int i = nbound; i < nlocals; i++) slots[i] = dummy;
+        } else {
+            for (int i = 0; i < nlocals; i++) {
+                slots[i] = sc->is_cell[i] ? rt_cell_new() : ev_val_dummy();
+            }
+            for (int i = 0; i < nbound; i++) {
+                if (sc->is_cell[i]) (void)rt_cell_set(slots[i], args[i + 1]);
+                else slots[i] = args[i + 1];
+            }
+        }
+    }
+
+    EvFrame *volatile saved_frame = ev_cur_frame;
+    volatile int budget_dec = stack_budget_inc;
+    ev_cur_frame = &frame;
+
+    rt_try t;
+    rt_try_push(&t);
+    if (RT_SETJMP(t.jb) == 0) {
+        rt_val ret;
+        if (fenv->func_node->u.func.is_lambda) {
+            ret = ev_eval_fast(&frame, fenv->func_node->u.func.body);
+        } else {
+            EvRes r = ev_exec_suite(&frame, fenv->func_node->u.func.body);
+            ret = (r.flow == EV_FLOW_RETURN) ? r.val : rt_val_none();
+        }
+        rt_try_pop(&t);
+        ev_cur_frame = saved_frame;
+        ev_stack_slots_used -= budget_dec;
+        rt_leave();
+        return ret;
+    } else {
+        rt_val exc = rt_try_caught(&t);
+        ev_cur_frame = saved_frame;
+        ev_stack_slots_used -= budget_dec;
+        rt_leave();
+        rt_raise_again(exc);
+    }
+}
+
 static rt_val ev_func_trampoline(rt_val *args, int64_t nargs)
 {
     EvFuncEnv *fenv = (EvFuncEnv *)rt_val_obj_ptr(args[0]);
@@ -7118,57 +7429,36 @@ static rt_val ev_func_trampoline(rt_val *args, int64_t nargs)
                             fenv->free_cells, args + 1, nargs - 1);
     }
 
-    rt_enter();
-
-    EvFrame frame;
-    memset(&frame, 0, sizeof frame);
-    frame.scope = sc;
-    frame.globals = fenv->globals;
-    frame.locals = rt_val_none();
-    frame.builtins = fenv->builtins;
-    frame.frees = fenv->free_cells;
-    frame.mode = EV_MODE_EXEC;
-    frame.prev = ev_cur_frame;
-
-    if (sc->nlocals > 0) {
-        frame.slots = (rt_val *)rt_alloc((size_t)sc->nlocals * sizeof(rt_val));
-        for (int i = 0; i < sc->nlocals; i++) {
-            frame.slots[i] = sc->is_cell[i] ? rt_cell_new() : ev_val_dummy();
-        }
+    int nlocals = sc->nlocals;
+    if (nlocals == 0) {
+        return ev_func_exec(fenv, args, nargs, NULL, 0);
     }
-
-    int64_t nbound = nargs - 1;
-    for (int64_t i = 0; i < nbound && i < sc->nlocals; i++) {
-        if (sc->is_cell[i]) {
-            (void)rt_cell_set(frame.slots[i], args[i + 1]);
-        } else {
-            frame.slots[i] = args[i + 1];
-        }
+    if (nlocals <= 32) {
+        rt_val sbuf[32];
+        return ev_func_exec(fenv, args, nargs, sbuf, 0);
     }
-
-    EvFrame *saved_frame = ev_cur_frame;
-    ev_cur_frame = &frame;
-
-    rt_try t;
-    rt_try_push(&t);
-    if (RT_SETJMP(t.jb) == 0) {
-        rt_val ret;
-        if (fenv->func_node->u.func.is_lambda) {
-            ret = ev_eval_expr(&frame, fenv->func_node->u.func.body);
-        } else {
-            EvRes r = ev_exec_suite(&frame, fenv->func_node->u.func.body);
-            ret = (r.flow == EV_FLOW_RETURN) ? r.val : rt_val_none();
-        }
-        rt_try_pop(&t);
-        ev_cur_frame = saved_frame;
-        rt_leave();
-        return ret;
-    } else {
-        rt_val exc = rt_try_caught(&t);
-        ev_cur_frame = saved_frame;
-        rt_leave();
-        rt_raise_again(exc);
+    if (nlocals <= 128 && ev_stack_slots_used + 128 <= 4096) {
+        rt_val sbuf[128];
+        ev_stack_slots_used += 128;
+        return ev_func_exec(fenv, args, nargs, sbuf, 128);
     }
+    if (nlocals <= 512 && ev_stack_slots_used + 512 <= 4096) {
+        rt_val sbuf[512];
+        ev_stack_slots_used += 512;
+        return ev_func_exec(fenv, args, nargs, sbuf, 512);
+    }
+    if (nlocals <= 2048 && ev_stack_slots_used + 2048 <= 4096) {
+        rt_val sbuf[2048];
+        ev_stack_slots_used += 2048;
+        return ev_func_exec(fenv, args, nargs, sbuf, 2048);
+    }
+    if (nlocals <= 4096 && ev_stack_slots_used + 4096 <= 4096) {
+        rt_val sbuf[4096];
+        ev_stack_slots_used += 4096;
+        return ev_func_exec(fenv, args, nargs, sbuf, 4096);
+    }
+    rt_val *slots = (rt_val *)rt_alloc((size_t)nlocals * sizeof(rt_val));
+    return ev_func_exec(fenv, args, nargs, slots, 0);
 }
 
 static rt_val ev_make_func(EvFrame *F, EvNode *fn)
@@ -7320,14 +7610,21 @@ static rt_val ev_eval_comp(EvFrame *F, EvNode *n)
     cf.builtins = F->builtins;
     cf.mode = EV_MODE_EXEC;
     cf.prev = F;
+    rt_val sslots[16];
+    rt_val sfrees[16];
     if (sc->nlocals > 0) {
-        cf.slots = (rt_val *)rt_alloc((size_t)sc->nlocals * sizeof(rt_val));
-        for (int i = 0; i < sc->nlocals; i++) {
-            cf.slots[i] = sc->is_cell[i] ? rt_cell_new() : ev_val_dummy();
+        cf.slots = (sc->nlocals <= 16) ? sslots : (rt_val *)rt_alloc((size_t)sc->nlocals * sizeof(rt_val));
+        if (!sc->has_cells) {
+            rt_val dummy = ev_val_dummy();
+            for (int i = 0; i < sc->nlocals; i++) cf.slots[i] = dummy;
+        } else {
+            for (int i = 0; i < sc->nlocals; i++) {
+                cf.slots[i] = sc->is_cell[i] ? rt_cell_new() : ev_val_dummy();
+            }
         }
     }
     if (sc->nfrees > 0) {
-        cf.frees = (rt_val *)rt_alloc((size_t)sc->nfrees * sizeof(rt_val));
+        cf.frees = (sc->nfrees <= 16) ? sfrees : (rt_val *)rt_alloc((size_t)sc->nfrees * sizeof(rt_val));
         for (int i = 0; i < sc->nfrees; i++) {
             EvFreeSpec fs = sc->frees[i];
             cf.frees[i] = fs.from_free ? F->frees[fs.parent_idx] : F->slots[fs.parent_idx];
@@ -7641,6 +7938,10 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
         return rt_val_str((rt_str){ cp, (int64_t)out.len });
     }
     case EV_N_NAME:
+        if (n->u.name.var_kind == EV_VAR_LOCAL) {
+            rt_val v = F->slots[n->u.name.slot];
+            if (!rt_val_is_dummy(v)) return v;
+        }
         return ev_load_name(F, n);
     case EV_N_LIST: {
         rt_list *l = rt_list_new();
@@ -7649,27 +7950,23 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
             if (it->kind == EV_N_STARRED) {
                 rt_list_extend(l, ev_eval_expr(F, it->u.op.a));
             } else {
-                rt_list_append(l, ev_eval_expr(F, it));
+                rt_list_append(l, ev_eval_fast(F, it));
             }
         }
         return rt_val_list(l);
     }
     case EV_N_TUPLE: {
-        int has_star = 0;
-        for (int i = 0; i < n->u.seq.len; i++) {
-            if (n->u.seq.items[i]->kind == EV_N_STARRED) { has_star = 1; break; }
-        }
-        if (!has_star) {
+        if (n->u.seq.star_pos == 0) {
             if (n->u.seq.len == 0) return rt_val_tuple(rt_tuple_empty());
             rt_tuple *t = rt_tuple_new(n->u.seq.len);
-            for (int i = 0; i < n->u.seq.len; i++) t->items[i] = ev_eval_expr(F, n->u.seq.items[i]);
+            for (int i = 0; i < n->u.seq.len; i++) t->items[i] = ev_eval_fast(F, n->u.seq.items[i]);
             return rt_val_tuple(t);
         }
         rt_list *l = rt_list_new();
         for (int i = 0; i < n->u.seq.len; i++) {
             EvNode *it = n->u.seq.items[i];
             if (it->kind == EV_N_STARRED) rt_list_extend(l, ev_eval_expr(F, it->u.op.a));
-            else rt_list_append(l, ev_eval_expr(F, it));
+            else rt_list_append(l, ev_eval_fast(F, it));
         }
         return rt_val_tuple(rt_tuple_from_list(l));
     }
@@ -7702,7 +7999,7 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
         return rt_val_dict(d);
     }
     case EV_N_UNARY: {
-        rt_val v = ev_eval_expr(F, n->u.op.a);
+        rt_val v = ev_eval_fast(F, n->u.op.a);
         switch (n->u.op.op) {
         case EV_OP_UPLUS:  return rt_val_pos(v);
         case EV_OP_UMINUS: return rt_val_neg(v);
@@ -7712,20 +8009,20 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
         }
     }
     case EV_N_BINOP: {
-        rt_val a = ev_eval_expr(F, n->u.op.a);
-        rt_val b = ev_eval_expr(F, n->u.op.b);
+        rt_val a = ev_eval_fast(F, n->u.op.a);
+        rt_val b = ev_eval_fast(F, n->u.op.b);
         return ev_apply_binop(n->u.op.op, a, b);
     }
     case EV_N_BOOLOP: {
-        rt_val a = ev_eval_expr(F, n->u.op.a);
-        if (n->u.op.op == EV_OP_AND) return rt_vtruthy(a) ? ev_eval_expr(F, n->u.op.b) : a;
-        return rt_vtruthy(a) ? a : ev_eval_expr(F, n->u.op.b);
+        rt_val a = ev_eval_fast(F, n->u.op.a);
+        if (n->u.op.op == EV_OP_AND) return rt_vtruthy(a) ? ev_eval_fast(F, n->u.op.b) : a;
+        return rt_vtruthy(a) ? a : ev_eval_fast(F, n->u.op.b);
     }
     case EV_N_COMPARE: {
-        rt_val lhs = ev_eval_expr(F, n->u.cmp.left);
+        rt_val lhs = ev_eval_fast(F, n->u.cmp.left);
         rt_val res = rt_val_bool(true);
         for (int i = 0; i < n->u.cmp.len; i++) {
-            rt_val rhs = ev_eval_expr(F, n->u.cmp.comparators[i]);
+            rt_val rhs = ev_eval_fast(F, n->u.cmp.comparators[i]);
             res = ev_apply_cmp(n->u.cmp.ops[i], lhs, rhs);
             if (i + 1 < n->u.cmp.len && !rt_vtruthy(res)) return res;
             lhs = rhs;
@@ -7733,20 +8030,20 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
         return res;
     }
     case EV_N_IFEXP:
-        return rt_vtruthy(ev_eval_expr(F, n->u.ifexp.cond))
-            ? ev_eval_expr(F, n->u.ifexp.body)
-            : ev_eval_expr(F, n->u.ifexp.orelse);
+        return rt_vtruthy(ev_eval_fast(F, n->u.ifexp.cond))
+            ? ev_eval_fast(F, n->u.ifexp.body)
+            : ev_eval_fast(F, n->u.ifexp.orelse);
     case EV_N_WALRUS: {
-        rt_val v = ev_eval_expr(F, n->u.walrus.val);
+        rt_val v = ev_eval_fast(F, n->u.walrus.val);
         ev_store_name(F, n->u.walrus.target, v);
         return v;
     }
     case EV_N_ATTR: {
-        rt_val obj = ev_eval_expr(F, n->u.attr.obj);
-        return rt_val_getattr(obj, rt_name_c(n->u.attr.attr));
+        rt_val obj = ev_eval_fast(F, n->u.attr.obj);
+        return rt_val_getattr(obj, n->u.attr.nm ? n->u.attr.nm : rt_name_c(n->u.attr.attr));
     }
     case EV_N_SUBSCRIPT: {
-        rt_val obj = ev_eval_expr(F, n->u.sub.obj);
+        rt_val obj = ev_eval_fast(F, n->u.sub.obj);
         if (n->u.sub.idx->kind == EV_N_SLICE) {
             EvNode *sl = n->u.sub.idx;
             rt_val lo = sl->u.slice.lower ? ev_eval_expr(F, sl->u.slice.lower) : rt_val_none();
@@ -7759,7 +8056,9 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
     }
     case EV_N_CALL: {
         if (n->u.call.callee->kind == EV_N_ATTR) {
-            rt_val recv = ev_eval_expr(F, n->u.call.callee->u.attr.obj);
+            EvNode *cal_attr = n->u.call.callee;
+            const rt_name *anm = cal_attr->u.attr.nm ? cal_attr->u.attr.nm : rt_name_c(cal_attr->u.attr.attr);
+            rt_val recv = ev_eval_fast(F, cal_attr->u.attr.obj);
             if (rt_val_is_obj(recv) && rt_val_obj_ptr(recv)->cls == &ev_super_cls) {
                 int has_kw = 0;
                 for (int i = 0; i < n->u.call.nargs; i++) {
@@ -7769,13 +8068,13 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
                     EvSuperObj *so = (EvSuperObj *)rt_val_obj_ptr(recv);
                     rt_val *vals = n->u.call.nargs > 0 ? (rt_val *)rt_alloc((size_t)n->u.call.nargs * sizeof(rt_val)) : NULL;
                     for (int i = 0; i < n->u.call.nargs; i++) vals[i] = ev_eval_expr(F, n->u.call.args[i].val);
-                    return rt_super_call_v(so->cls, so->self, rt_name_c(n->u.call.callee->u.attr.attr), vals, n->u.call.nargs);
+                    return rt_super_call_v(so->cls, so->self, anm, vals, n->u.call.nargs);
                 }
             }
-            rt_val callee = rt_val_getattr(recv, rt_name_c(n->u.call.callee->u.attr.attr));
+            rt_val callee = rt_val_getattr(recv, anm);
             return ev_eval_call(F, callee, n->u.call.args, n->u.call.nargs);
         }
-        rt_val callee = ev_eval_expr(F, n->u.call.callee);
+        rt_val callee = ev_eval_fast(F, n->u.call.callee);
         return ev_eval_call(F, callee, n->u.call.args, n->u.call.nargs);
     }
     case EV_N_LAMBDA:
@@ -8152,7 +8451,7 @@ static void ev_exec_classdef(EvFrame *F, EvNode *n)
 
     /* Populate __module__ and __qualname__ in class namespace */
     rt_val mod_name = cstr_val("__main__");
-    (void)ev_global_try_get(F, "__name__", &mod_name);
+    (void)ev_global_try_get_nm(F, ev_nm_name, &mod_name);
     rt_val_setitem(ns, cstr_val("__module__"), mod_name);
     rt_val_setitem(ns, cstr_val("__qualname__"), cstr_val(n->u.cls.scope->qualname));
 
@@ -8227,7 +8526,7 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
     case EV_N_RETURN: {
         EvRes r;
         r.flow = EV_FLOW_RETURN;
-        r.val = n->u.op.a ? ev_eval_expr(F, n->u.op.a) : rt_val_none();
+        r.val = n->u.op.a ? ev_eval_fast(F, n->u.op.a) : rt_val_none();
         return r;
     }
     case EV_N_EXPR_STMT: {
@@ -8239,7 +8538,7 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         return ev_res_none();
     }
     case EV_N_ASSIGN: {
-        rt_val v = ev_eval_expr(F, n->u.assign.val);
+        rt_val v = ev_eval_fast(F, n->u.assign.val);
         for (int i = 0; i < n->u.assign.ntargets; i++) {
             ev_assign_target(F, n->u.assign.targets[i], v);
         }
@@ -8248,14 +8547,16 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
     case EV_N_AUGASSIGN: {
         EvNode *t = n->u.aug.target;
         if (t->kind == EV_N_NAME) {
-            rt_val lhs = ev_load_name(F, t);
-            rt_val rhs = ev_eval_expr(F, n->u.aug.val);
-            ev_store_name(F, t, ev_apply_augop(n->u.aug.op, lhs, rhs));
+            rt_val lhs = ev_eval_fast(F, t);
+            rt_val rhs = ev_eval_fast(F, n->u.aug.val);
+            rt_val res = ev_apply_augop(n->u.aug.op, lhs, rhs);
+            if (t->u.name.var_kind == EV_VAR_LOCAL) F->slots[t->u.name.slot] = res;
+            else ev_store_name(F, t, res);
         } else if (t->kind == EV_N_ATTR) {
-            rt_val obj = ev_eval_expr(F, t->u.attr.obj);
-            const rt_name *nm = rt_name_c(t->u.attr.attr);
+            rt_val obj = ev_eval_fast(F, t->u.attr.obj);
+            const rt_name *nm = t->u.attr.nm ? t->u.attr.nm : rt_name_c(t->u.attr.attr);
             rt_val lhs = rt_val_getattr(obj, nm);
-            rt_val rhs = ev_eval_expr(F, n->u.aug.val);
+            rt_val rhs = ev_eval_fast(F, n->u.aug.val);
             rt_val_setattr(obj, nm, ev_apply_augop(n->u.aug.op, lhs, rhs));
         } else if (t->kind == EV_N_SUBSCRIPT) {
             rt_val obj = ev_eval_expr(F, t->u.sub.obj);
@@ -8286,11 +8587,13 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
             rt_val target_map = (!rt_val_is_none(F->locals)) ? F->locals : F->globals;
             if (rt_val_is_dict(target_map) || rt_val_is_obj(target_map)) {
                 rt_val anns;
-                if (!ev_mapping_try_get(target_map, "__annotations__", &anns) || !rt_val_is_dict(anns)) {
+                if (!ev_mapping_try_get_nm(target_map, ev_nm_annotations, &anns) || !rt_val_is_dict(anns)) {
                     anns = rt_val_dict(rt_dict_new());
-                    rt_val_setitem(target_map, cstr_val("__annotations__"), anns);
+                    if (rt_val_is_dict(target_map)) dict_set_name(rt_val_dict_ptr(target_map), ev_nm_annotations, anns);
+                    else rt_val_setitem(target_map, rt_val_str_ptr_val(&ev_nm_annotations->s), anns);
                 }
-                rt_dict_set(rt_val_dict_ptr(anns), cstr_val(n->u.ann.target->u.name.id), ann);
+                const rt_name *tnm = n->u.ann.target->u.name.nm ? n->u.ann.target->u.name.nm : rt_name_c(n->u.ann.target->u.name.id);
+                dict_set_name(rt_val_dict_ptr(anns), tnm, ann);
             }
         }
         return ev_res_none();
@@ -8320,7 +8623,7 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         return ev_res_none();
     }
     case EV_N_IF:
-        if (rt_vtruthy(ev_eval_expr(F, n->u.ifstmt.test))) {
+        if (rt_vtruthy(ev_eval_fast(F, n->u.ifstmt.test))) {
             return ev_exec_suite(F, n->u.ifstmt.body);
         } else if (n->u.ifstmt.orelse) {
             return ev_exec_suite(F, n->u.ifstmt.orelse);
@@ -8328,7 +8631,7 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         return ev_res_none();
     case EV_N_WHILE: {
         int broke = 0;
-        while (rt_vtruthy(ev_eval_expr(F, n->u.ifstmt.test))) {
+        while (rt_vtruthy(ev_eval_fast(F, n->u.ifstmt.test))) {
             EvRes r = ev_exec_suite(F, n->u.ifstmt.body);
             if (r.flow == EV_FLOW_BREAK) { broke = 1; break; }
             if (r.flow == EV_FLOW_CONTINUE) continue;
@@ -8415,7 +8718,7 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         const char *target_mod = n->u.imp.module;
         if (n->u.imp.level > 0) {
             rt_val pkg_v;
-            if (!ev_mapping_try_get(F->globals, "__package__", &pkg_v) || !rt_val_is_str(pkg_v) || rt_val_str_ptr(pkg_v)->len == 0) {
+            if (!ev_mapping_try_get_nm(F->globals, ev_nm_package, &pkg_v) || !rt_val_is_str(pkg_v) || rt_val_str_ptr(pkg_v)->len == 0) {
                 rt_fail("ImportError", "attempted relative import with no known parent package");
             }
             const char *p = rt_val_str_ptr(pkg_v)->p;
@@ -8442,34 +8745,44 @@ static EvRes ev_exec_stmt(EvFrame *F, EvNode *n)
         }
         rt_val mod = ev_import_module(target_mod);
         if (n->u.imp.is_star) {
-            rt_val d = rt_val_getattr(mod, rt_name_c("__dict__"));
-            rt_val all_v = rt_val_getattr_default(mod, rt_name_c("__all__"), rt_val_none());
+            rt_val d = rt_val_getattr(mod, ev_nm_dict);
+            rt_val all_v = rt_val_getattr_default(mod, ev_nm_all, rt_val_none());
             if (!rt_val_is_none(all_v)) {
                 rt_iter ait = rt_val_iter(all_v);
                 rt_val aname;
+                rt_val dflt = ev_val_dummy();
                 while (rt_iter_next(&ait, &aname)) {
                     if (!rt_val_is_str(aname)) continue;
                     const rt_name *nm = rt_name_intern(*rt_val_str_ptr(aname));
-                    if (!rt_val_hasattr(mod, nm)) continue;
+                    rt_val v = rt_val_getattr_default(mod, nm, dflt);
+                    if (rt_val_is_dummy(v)) continue;
                     EvNode tmp;
                     memset(&tmp, 0, sizeof tmp);
                     tmp.kind = EV_N_NAME;
-                    tmp.u.name.id = ev_strndup(rt_val_str_ptr(aname)->p, (size_t)rt_val_str_ptr(aname)->len);
+                    tmp.u.name.id = nm->s.p;
+                    tmp.u.name.nm = nm;
                     tmp.u.name.var_kind = EV_VAR_CLASS_NAME;
-                    ev_store_name(F, &tmp, rt_val_getattr(mod, nm));
+                    ev_store_name(F, &tmp, v);
                 }
                 return ev_res_none();
             }
             if (rt_val_is_dict(d)) {
                 rt_dict *dd = rt_val_dict_ptr(d);
+                rt_val target_map = (!rt_val_is_none(F->locals)) ? F->locals : F->globals;
+                rt_dict *target_dict = rt_val_is_dict(target_map) ? rt_val_dict_ptr(target_map) : NULL;
                 for (int64_t i = 0; i < dd->nent; i++) {
                     if (!rt_val_is_str(dd->ent[i].key)) continue;
                     rt_str k = *rt_val_str_ptr(dd->ent[i].key);
                     if (k.len > 0 && k.p[0] == '_') continue;
+                    if (target_dict) {
+                        rt_dict_set(target_dict, dd->ent[i].key, dd->ent[i].value);
+                        continue;
+                    }
                     EvNode tmp;
                     memset(&tmp, 0, sizeof tmp);
                     tmp.kind = EV_N_NAME;
                     tmp.u.name.id = ev_strndup(k.p, (size_t)k.len);
+                    tmp.u.name.nm = rt_name_intern(k);
                     tmp.u.name.var_kind = EV_VAR_CLASS_NAME;
                     ev_store_name(F, &tmp, dd->ent[i].value);
                 }
@@ -8619,6 +8932,8 @@ struct EvBC {
     const char **strs;
     size_t *str_lens;
     int nstrs, cap_strs;
+    const rt_name **names;
+    int nnames, cap_names;
     int is_async;
     int is_gen;
 };
@@ -8699,6 +9014,20 @@ static int ev_bc_add_str(EvBCBuilder *B, const char *s, size_t len)
     bc->strs[bc->nstrs] = s;
     bc->str_lens[bc->nstrs] = len;
     return bc->nstrs++;
+}
+
+static int ev_bc_add_name(EvBCBuilder *B, const rt_name *nm)
+{
+    EvBC *bc = B->bc;
+    if (bc->nnames == bc->cap_names) {
+        int ncap = bc->cap_names ? bc->cap_names * 2 : 16;
+        const rt_name **nn = (const rt_name **)rt_alloc((size_t)ncap * sizeof(const rt_name *));
+        if (bc->nnames > 0) memcpy(nn, bc->names, (size_t)bc->nnames * sizeof(const rt_name *));
+        bc->names = nn;
+        bc->cap_names = ncap;
+    }
+    bc->names[bc->nnames] = nm;
+    return bc->nnames++;
 }
 
 static void ev_bc_patch(EvBCBuilder *B, int insn_idx, int target_ip)
@@ -8989,7 +9318,7 @@ static void ev_bc_compile_expr(EvBCBuilder *B, EvNode *n)
         return;
     case EV_N_ATTR:
         ev_bc_compile_expr(B, n->u.attr.obj);
-        ev_bc_emit(B, EV_OP_GETATTR, ev_bc_add_str(B, n->u.attr.attr, strlen(n->u.attr.attr)), 0);
+        ev_bc_emit(B, EV_OP_GETATTR, ev_bc_add_name(B, n->u.attr.nm ? n->u.attr.nm : rt_name_c(n->u.attr.attr)), 0);
         return;
     case EV_N_SUBSCRIPT:
         ev_bc_compile_expr(B, n->u.sub.obj);
@@ -9255,7 +9584,7 @@ static void ev_bc_compile_stmt(EvBCBuilder *B, EvNode *n)
             ev_bc_emit(B, EV_OP_STORE_NAME, ev_bc_add_node(B, t), 0);
             ev_bc_emit(B, EV_OP_POP, 0, 0);
         } else if (t->kind == EV_N_ATTR) {
-            int an = ev_bc_add_str(B, t->u.attr.attr, strlen(t->u.attr.attr));
+            int an = ev_bc_add_name(B, t->u.attr.nm ? t->u.attr.nm : rt_name_c(t->u.attr.attr));
             ev_bc_compile_expr(B, t->u.attr.obj);
             ev_bc_emit(B, EV_OP_DUP, 0, 0);
             ev_bc_emit(B, EV_OP_GETATTR, an, 0);
@@ -9918,13 +10247,13 @@ static int ev_bc_run(EvGenObj *G, int *mode_io, rt_val *sent_io, rt_val *out)
         }
         case EV_OP_GETATTR: {
             rt_val obj = ev_gen_pop(G);
-            ev_gen_push(G, rt_val_getattr(obj, rt_name_c(bc->strs[ins.arg])));
+            ev_gen_push(G, rt_val_getattr(obj, bc->names[ins.arg]));
             break;
         }
         case EV_OP_SETATTR: {
             rt_val v = ev_gen_pop(G);
             rt_val obj = ev_gen_pop(G);
-            rt_val_setattr(obj, rt_name_c(bc->strs[ins.arg]), v);
+            rt_val_setattr(obj, bc->names[ins.arg], v);
             break;
         }
         case EV_OP_GETITEM: {
@@ -10524,8 +10853,9 @@ static rt_val ev_run_code(EvCode *code, rt_val globals, rt_val locals, int want_
     ev_init_types();
     rt_val bi = ev_builtins_dict_val();
     if (rt_val_is_dict(globals)) {
-        if (!rt_dict_has(rt_val_dict_ptr(globals), cstr_val("__builtins__"))) {
-            rt_dict_set(rt_val_dict_ptr(globals), cstr_val("__builtins__"), bi);
+        rt_val existing_bi;
+        if (!dict_lookup_name(rt_val_dict_ptr(globals), ev_nm_builtins, &existing_bi)) {
+            dict_set_name(rt_val_dict_ptr(globals), ev_nm_builtins, bi);
         }
     }
 
@@ -10787,11 +11117,16 @@ static rt_func evf_compile = {
     .sig = &ev_compile_sig
 };
 
-static int ev_fns_inited;
+static rt_atomic_u32 ev_fns_inited;
 static void ev_init_fns(void)
 {
-    if (ev_fns_inited) return;
-    ev_fns_inited = 1;
+    if (RT_ATOMIC_LOAD_ACQ(&ev_fns_inited)) return;
+    bool mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&ev_init_lock);
+    if (RT_ATOMIC_LOAD_ACQ(&ev_fns_inited)) {
+        if (mt) rt_lock_release(&ev_init_lock);
+        return;
+    }
     ev_init_types();
     ev_eval_defaults[0] = rt_val_none();
     ev_eval_defaults[1] = rt_val_none();
@@ -10802,6 +11137,8 @@ static void ev_init_fns(void)
     ev_compile_defaults[2] = rt_val_int(-1);
     ev_compile_kwvals[0] = rt_val_none();
     ev_compile_kwvals[1] = rt_val_int(-1);
+    RT_ATOMIC_STORE_REL(&ev_fns_inited, 1u);
+    if (mt) rt_lock_release(&ev_init_lock);
 }
 
 rt_val rt_eval_fn_val(void)
