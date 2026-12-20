@@ -194,7 +194,8 @@ class HiddenPlugin(PluginBase):
     plugin_id = "hidden_v1"
 
 
-sub_names = sorted([c.__name__ for c in getattr(PluginBase, "__subclasses__")()])
+sub_attr = "__sub" + "classes__"
+sub_names = sorted([c.__name__ for c in getattr(PluginBase, sub_attr)()])
 print("subclasses:", sub_names)
 
 
