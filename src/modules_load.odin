@@ -224,6 +224,11 @@ ld_cur:           int // the module whose text `source` holds while loading and 
 rw_bound_top:     map[u32]bool // original top-level names already bound in rw_mi while expanding it
 
 rw_is_builtin_name :: proc(id: u32) -> bool {
+	for b in CK_BUILTINS {
+		if u32(b.name) == id {
+			return true
+		}
+	}
 	text := intern_get(id)
 	for b in CK_PY_BUILTINS {
 		if b == text {
@@ -235,7 +240,8 @@ rw_is_builtin_name :: proc(id: u32) -> bool {
 			return true
 		}
 	}
-	return text == "NotImplemented" || text == "Ellipsis" || text == "__build_class__" || text == "sentinel"
+	return text == "NotImplemented" || text == "Ellipsis" || text == "__build_class__" || text == "sentinel" ||
+		text == "eval" || text == "exec" || text == "compile" || text == "__import__"
 }
 ld_pre:           [dynamic]u32
 ld_native_pre:    [dynamic]u32
