@@ -822,7 +822,7 @@ static char *cffi_format_cname(const cffi_ctype *ct, const char *insert, int *ou
     size_t pos = (ct->cname_pos < 0 || (size_t)ct->cname_pos > blen) ? blen : (size_t)ct->cname_pos;
     size_t ilen = strlen(insert);
     int need_space = (ilen > 0 && pos > 0 && base[pos - 1] != ' ' && base[pos - 1] != '*' && base[pos - 1] != '(' &&
-                      insert[0] != '[' && insert[0] != ')' && insert[0] != '*' && insert[0] != ' ');
+                      insert[0] != '[' && insert[0] != ')' && insert[0] != '*' && insert[0] != ' ' && insert[0] != '(');
     char *out = (char *)rt_alloc(blen + ilen + 2u);
     size_t k = 0;
     if (pos > 0) { memcpy(out + k, base, pos); k += pos; }
@@ -887,7 +887,7 @@ static cffi_ctype *cffi_make_ptr(cffi_ctype *item)
         ct->cname = cffi_format_cname(item, "(*)", &pos);
         ct->cname_pos = pos - 1;
     } else if (item->kind == CFFI_K_POINTER) {
-        ct->cname = cffi_format_cname(item, "*", &pos);
+        ct->cname = cffi_format_cname(item, " *", &pos);
         ct->cname_pos = pos;
     } else {
         ct->cname = cffi_format_cname(item, " *", &pos);
