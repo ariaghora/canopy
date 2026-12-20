@@ -1598,6 +1598,17 @@ ld_main_guard :: proc(mi: int, cond: u32) -> int {
 				return 1 if hg == 2 else 2
 			}
 		}
+		if nd.kind == .Bool_Op {
+			g1 := ld_main_guard(mi, nd.a)
+			g2 := ld_main_guard(mi, nd.b)
+			if nd.op == .And {
+				if g1 == 1 || g2 == 1 { return 1 }
+				if g1 == 2 && g2 == 2 { return 2 }
+			} else if nd.op == .Or {
+				if g1 == 2 || g2 == 2 { return 2 }
+				if g1 == 1 && g2 == 1 { return 1 }
+			}
+		}
 	}
 	if nd.kind != .Compare || nodes[nd.a].kind != .Name || nodes[nd.a].a != u32(Name_Id.Dunder_Name) {
 		return 0

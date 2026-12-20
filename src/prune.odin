@@ -2345,6 +2345,52 @@ pr_mark_deferred_sym :: proc(st: ^Prune_State, sym: u32) {
 	}
 }
 
+pr_mark_rt_protocol_attrs :: proc(st: ^Prune_State, rc_idx: int) {
+	if rc_idx < 0 || rc_idx >= len(st.rt_classes) {
+		return
+	}
+	pr_mark_rt_hierarchy_opaque(st, rc_idx)
+	rc := &st.rt_classes[rc_idx]
+	for m in rc.methods {
+		pr_mark_global_attr(st, m.key_name)
+	}
+	if rc.ns_param != 0 {
+		fn := nodes[ck_insts[rc.cbody_inst].node]
+		for s in list_get(fn.c) {
+			if kname, _, ok := pr_is_ns_store(s, rc.ns_param); ok && !pr_is_meta_key(kname) {
+				pr_mark_global_attr(st, kname)
+			}
+		}
+	}
+	for b in rc.base_rts {
+		pr_mark_rt_protocol_attrs(st, b)
+	}
+}
+
+pr_scope_runtime_checkable_arg :: proc(st: ^Prune_State, arg: u32, pos: u32) -> bool {
+	if arg == 0 {
+		return false
+	}
+	an := nodes[arg]
+	if an.kind == .Name && an.b != 0 {
+		if rc_idx, ok := st.rt_by_sym[an.b]; ok {
+			pr_mark_rt_protocol_attrs(st, rc_idx)
+			return true
+		}
+		if rc_idx, ok := st.rt_by_hidden[an.b]; ok {
+			pr_mark_rt_protocol_attrs(st, rc_idx)
+			return true
+		}
+	} else if an.kind == .Call && nodes[an.a].kind == .Subscript &&
+	          nodes[nodes[an.a].a].kind == .Name && nodes[nodes[an.a].a].b != 0 {
+		if rc_idx, ok := st.rt_by_prep_sym[nodes[nodes[an.a].a].b]; ok {
+			pr_mark_rt_protocol_attrs(st, rc_idx)
+			return true
+		}
+	}
+	return pr_scope_reflect_receiver(st, arg, pos)
+}
+
 // Resolves whether expression `obj` is a receiver whose reflection can be soundly scoped
 // (returns true if handled without falling back to global `all_reflection`).
 pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool {
@@ -2389,6 +2435,18 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "ast.py") &&
 	   nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "node" {
 		return true
+	}
+	// Inside CPython Lib's `typing.py`:
+	//  - `_BaseGenericAlias.__getattr__`/`__dir__` purely forward to `self.__origin__` (cannot invent new attr names);
+	//  - `_proto_hook` checks `attr in base.__dict__` only for `cls.__protocol_attrs__` of `@runtime_checkable`
+	//    Protocol classes, whose method/attribute names are already marked in `global_dyn_attrs` by `pr_mark_rt_protocol_attrs`.
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "typing.py") {
+		if nodes[obj].kind == .Attribute && intern_get(nodes[obj].b) == "__origin__" {
+			return true
+		}
+		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "base" {
+			return true
+		}
 	}
 	if cid, ok := pr_node_static_cls_cid(obj); ok {
 		pr_mark_cls_all_slots(st, cid)
@@ -3211,7 +3269,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				args := list_get(nd.b)
 				pr_mark_deferred_sym(st, nodes[nd.a].b)
 				if nd.c == 0 && len(args) == 1 {
-					if !pr_scope_reflect_receiver(st, args[0], nd.pos) {
+					if !pr_scope_runtime_checkable_arg(st, args[0], nd.pos) {
 						pr_mark_computed_read_refl(st)
 					}
 				} else {
@@ -3248,7 +3306,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					args := list_get(nd.b)
 					pr_mark_inst(st, di)
 					if nd.c == 0 && len(args) == 1 {
-						if !pr_scope_reflect_receiver(st, args[0], nd.pos) {
+						if !pr_scope_runtime_checkable_arg(st, args[0], nd.pos) {
 							pr_mark_computed_read_refl(st)
 						}
 					} else {
@@ -3333,7 +3391,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					args := list_get(nd.b)
 					pr_mark_inst(st, ii)
 					if nd.c == 0 && len(args) == 1 {
-						if !pr_scope_reflect_receiver(st, args[0], nd.pos) {
+						if !pr_scope_runtime_checkable_arg(st, args[0], nd.pos) {
 							pr_mark_computed_read_refl(st)
 						}
 					} else {
