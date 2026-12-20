@@ -7654,8 +7654,19 @@ rw_dead: bool
 
 rw_block :: proc(ref: u32, depth: int) -> u32 {
 	tmp := make([dynamic]u32, 0, 4, context.temp_allocator)
+	sync_mod := rw_mi > 0 && rw_in_func == 0 && (ld_modules[rw_mi].self_replaced || ld_modules[rw_mi].has_dyn_attrs)
 	for s in list_get(ref) {
+		sync_items: [dynamic]Ld_Sync_Item
+		sync_pos: u32
+		if sync_mod {
+			sync_items = make([dynamic]Ld_Sync_Item, 0, 2, context.temp_allocator)
+			ld_collect_sync_items(rw_mi, s, &sync_items)
+			sync_pos = nodes[s].pos
+		}
 		rw_stmt(s, false, &tmp, depth, false)
+		if len(sync_items) > 0 && !rw_dead {
+			ld_emit_sync_items(rw_mi, sync_pos, sync_items[:], &tmp)
+		}
 		if rw_dead {
 			rw_dead = false
 			break
@@ -7666,11 +7677,22 @@ rw_block :: proc(ref: u32, depth: int) -> u32 {
 
 // The statements of a list that takes the place of a statement (an `if __name__ == "__main__"` that is decided)
 rw_list :: proc(ref: u32, out: ^[dynamic]u32, depth: int, hoist: bool) {
+	sync_mod := rw_mi > 0 && rw_in_func == 0 && (ld_modules[rw_mi].self_replaced || ld_modules[rw_mi].has_dyn_attrs)
 	for s in list_get(ref) {
+		sync_items: [dynamic]Ld_Sync_Item
+		sync_pos: u32
+		if sync_mod {
+			sync_items = make([dynamic]Ld_Sync_Item, 0, 2, context.temp_allocator)
+			ld_collect_sync_items(rw_mi, s, &sync_items)
+			sync_pos = nodes[s].pos
+		}
 		if depth == 0 && rw_in_func == 0 {
 			ld_rw_top(s, out, 0)
 		} else {
 			rw_stmt(s, false, out, depth, hoist)
+		}
+		if len(sync_items) > 0 && !rw_dead {
+			ld_emit_sync_items(rw_mi, sync_pos, sync_items[:], out)
 		}
 		if rw_dead {
 			rw_dead = false
