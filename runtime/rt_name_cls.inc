@@ -157,8 +157,8 @@ void rt_wk_init(void)
     rt_wk_reg(RT_WK_MAKETRANS, "maketrans", RT_NMF_BUILTIN_CLS_ATTR);
     rt_wk_reg(RT_WK_FROM_BYTES, "from_bytes", RT_NMF_BUILTIN_CLS_ATTR);
     rt_wk_reg(RT_WK_FROMHEX, "fromhex", RT_NMF_BUILTIN_CLS_ATTR);
-    rt_wk_reg(RT_WK_INSTANCECHECK, "__instancecheck__", 0u);
-    rt_wk_reg(RT_WK_SUBCLASSCHECK, "__subclasscheck__", 0u);
+    rt_wk_reg(RT_WK_INSTANCECHECK, "__instancecheck__", RT_NMF_CLS_BUILTIN);
+    rt_wk_reg(RT_WK_SUBCLASSCHECK, "__subclasscheck__", RT_NMF_CLS_BUILTIN);
     rt_wk_reg(RT_WK_INDEX, "__index__", 0u);
     rt_wk_reg(RT_WK_BOOL, "__bool__", 0u);
     rt_wk_reg(RT_WK_INT, "__int__", 0u);
