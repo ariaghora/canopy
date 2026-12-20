@@ -36,6 +36,28 @@ static rt_val sys_get_cpu_count_config(rt_val *a, int64_t n)
     return rt_val_int(-1);
 }
 
+static const char *sys_frame_mod_name(int64_t depth)
+{
+    rt_thread_state *ts = rt_tls_get();
+    if (depth < 0) depth = 0;
+    int64_t idx = (int64_t)ts->mod_frame_top - 1 - depth;
+    if (idx >= 0 && idx < 256 && ts->mod_frame_stack[idx]) return ts->mod_frame_stack[idx];
+    return "__main__";
+}
+
+static rt_dict *sys_frame_globals_for(const char *mname)
+{
+    rt_dict *mods = rt_sys_modules();
+    rt_val mod;
+    if (mods && rt_dict_lookup(mods, sys_cstr(mname), &mod) && rt_val_is_obj(mod)) {
+        rt_val dv = rt_val_getattr_default(mod, rt_name_c("__dict__"), rt_val_none());
+        if (rt_val_is_dict(dv)) return rt_val_dict_ptr(dv);
+    }
+    rt_dict *fg = rt_dict_new();
+    rt_dict_set(fg, sys_cstr("__name__"), sys_cstr(mname));
+    return fg;
+}
+
 static rt_val sys_getframe(rt_val *a, int64_t n)
 {
     if (n > 1) rt_fail_fmt("TypeError", "_getframe expected at most 1 argument, got %lld", (long long)n);
@@ -46,8 +68,10 @@ static rt_val sys_getframe(rt_val *a, int64_t n)
     rt_exc_init();
     rt_class_init(&rt_type_frame);
     rt_class_init(&sys_locals_class);
-    rt_dict *fg = rt_dict_new();
-    rt_dict_set(fg, sys_cstr("__name__"), sys_cstr("__main__"));
+    const char *mname = sys_frame_mod_name(depth);
+    const char *bname = sys_frame_mod_name(depth + 1);
+    rt_dict *fg = sys_frame_globals_for(mname);
+    rt_dict *bfg = (strcmp(bname, mname) == 0) ? fg : sys_frame_globals_for(bname);
     rt_val ns_top = rt_cls_ns_top > 0 ? rt_cls_ns_stack[rt_cls_ns_top - 1] : rt_val_dict(rt_dict_new());
     rt_obj *co = rt_obj_new(&rt_type_code, sizeof(rt_obj));
     rt_val empty_t = rt_val_tuple(rt_tuple_empty());
@@ -69,7 +93,7 @@ static rt_val sys_getframe(rt_val *a, int64_t n)
     rt_obj *fb = rt_obj_new(&rt_type_frame, sizeof(rt_obj));
     nm_set(fb, "f_code", rt_val_obj(co));
     nm_set(fb, "f_locals", ns_top);
-    nm_set(fb, "f_globals", rt_val_dict(fg));
+    nm_set(fb, "f_globals", rt_val_dict(bfg));
     nm_set(fb, "f_builtins", rt_val_dict(rt_dict_new()));
     nm_set(fb, "f_back", rt_val_none());
     nm_set(fb, "f_lineno", rt_val_int(1));
@@ -90,7 +114,8 @@ static rt_val sys_getframemodulename(rt_val *a, int64_t n)
     if (n > 1) rt_fail_fmt("TypeError", "_getframemodulename expected at most 1 argument, got %lld", (long long)n);
     if (n == 1 && !(rt_val_is_int(a[0]) || rt_val_is_bool(a[0])))
         rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(a[0]));
-    return sys_cstr("__main__");
+    int64_t depth = (n == 1) ? (rt_val_is_bool(a[0]) ? (rt_val_bval(a[0]) ? 1 : 0) : rt_val_i48(a[0])) : 0;
+    return sys_cstr(sys_frame_mod_name(depth));
 }
 
 static rt_val sys_intern(rt_val *a, int64_t n)

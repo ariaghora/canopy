@@ -470,6 +470,7 @@ void rt_try_push(rt_try *t)
     t->unpack = ts->unpack_mode;
     t->repr = ts->repr_len;
     t->locks = ts->held_locks_n;
+    t->mod_frame = ts->mod_frame_top;
     t->sb = ts->sb.len;
     t->handled = ts->handled;
     ts->try_top = t;
@@ -484,6 +485,7 @@ rt_val rt_try_caught(rt_try *t)
     ts->nest = t->nest;
     ts->unpack_mode = t->unpack;
     ts->repr_len = t->repr;
+    ts->mod_frame_top = t->mod_frame;
     ts->sb.len = t->sb;
     ts->handled = t->handled;
     return ts->cur_exc;

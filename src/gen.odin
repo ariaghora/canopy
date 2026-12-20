@@ -111,6 +111,9 @@ emg_yield :: proc(n: Node) -> string {
 	}
 	emg_pops()
 	em_ln(fmt.tprintf("fr->g.pc = %d;", k))
+	if em_use_mod_frames {
+		em_ln("rt_mod_frame_pop();")
+	}
 	em_ln("rt_leave();")
 	em_ln("return 1;")
 	em_ln(fmt.tprintf("gl%d: ;", k))
@@ -144,6 +147,9 @@ emg_yield_from :: proc(n: Node) -> string {
 	em_ln("*out = yo;")
 	emg_pops()
 	em_ln(fmt.tprintf("fr->g.pc = %d;", k))
+	if em_use_mod_frames {
+		em_ln("rt_mod_frame_pop();")
+	}
 	em_ln("rt_leave();")
 	em_ln("return 1;")
 	em_ln(fmt.tprintf("gl%d: ;", k))
@@ -164,6 +170,9 @@ emg_return :: proc(n: Node) {
 		val = em_coerce(v, nodes[n.a].type, TY_VALUE, n.pos)
 	}
 	em_ln("*out = ", val, ";")
+	if em_use_mod_frames {
+		em_ln("rt_mod_frame_pop();")
+	}
 	em_ln("rt_leave();")
 	em_ln("return 0;")
 }
@@ -321,6 +330,9 @@ emg_function :: proc(fn: u32, cname: string) {
 	em_ln("/*GENSWITCH*/")
 	em_block(n.c)
 	em_ln("*out = rt_val_none();")
+	if em_use_mod_frames {
+		em_ln("rt_mod_frame_pop();")
+	}
 	em_ln("rt_leave();")
 	em_ln("return 0;")
 	em_vol_temps = false
@@ -351,6 +363,9 @@ emg_function :: proc(fn: u32, cname: string) {
 	em_ln("    rt_val yo = rt_val_none();")
 	em_ln("    (void)fr; (void)rs; (void)ym; (void)ys; (void)yo; (void)mode; (void)sent; (void)out;")
 	em_ln("    rt_enter();")
+	if em_use_mod_frames {
+		em_ln("    rt_mod_frame_push(", emf_c_lit(em_func_mod_name(fn)), ");")
+	}
 	strings.write_string(&em_out, body)
 	em_ln("}")
 	for v in vars {

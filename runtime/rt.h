@@ -413,6 +413,8 @@ typedef struct rt_thread_state {
     int uncaught_busy;
     rt_val cls_ns_stack[64];
     int cls_ns_top;
+    const char *mod_frame_stack[256];
+    int mod_frame_top;
     const char *stack_what;
     const char *sc_p;
     int64_t sc_len;
@@ -452,6 +454,19 @@ static inline rt_thread_state *rt_tls_get(void)
 #define rt_cur_exc     (rt_tls_get()->cur_exc)
 #define rt_handled     (rt_tls_get()->handled)
 #define rt_unpack_mode (rt_tls_get()->unpack_mode)
+
+static inline void rt_mod_frame_push(const char *m)
+{
+    rt_thread_state *ts = rt_tls_get();
+    if (ts->mod_frame_top < 256) ts->mod_frame_stack[ts->mod_frame_top] = m;
+    ts->mod_frame_top++;
+}
+
+static inline void rt_mod_frame_pop(void)
+{
+    rt_thread_state *ts = rt_tls_get();
+    if (ts->mod_frame_top > 0) ts->mod_frame_top--;
+}
 
 static inline rt_val rt_active_exc(void)
 {
@@ -1800,7 +1815,7 @@ RT_EXC_LIST(RT_EXC_DECL)
 #define RT_SETJMP(b) setjmp(b)
 #define RT_LONGJMP(b, v) longjmp(b, v)
 #endif
-typedef struct rt_try { jmp_buf jb; struct rt_try *prev; int depth, nest, unpack, repr, locks; size_t sb; rt_val handled; } rt_try;
+typedef struct rt_try { jmp_buf jb; struct rt_try *prev; int depth, nest, unpack, repr, locks, mod_frame; size_t sb; rt_val handled; } rt_try;
 /* rt_try_top, rt_cur_exc, rt_handled are per-thread macros on rt_tls_get() */
 void rt_exc_init(void);                  /* called by rt_init */
 rt_val rt_exc_get_tb(rt_val exc);        /* materialize & return exc.__traceback__ (None or traceback object) */

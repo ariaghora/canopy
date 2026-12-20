@@ -45,6 +45,7 @@ import "core:strings"
 @(thread_local) em_mod_roots_owners: map[int]struct{} // module owners whose canopy_m<T>_roots is defined
 em_id_aiter: u32
 em_id_anext: u32
+em_use_mod_frames: bool // program calls sys._getframe / sys._getframemodulename: track active module name per call frame
 em_progress_done: int
 em_progress_total: int
 
@@ -101,6 +102,16 @@ emit_c :: proc() -> string {
 	clear(&em_mod_roots_owners)
 	clear(&em_dflt_links)
 	stmts := list_get(nodes[module_root].a)
+	em_use_mod_frames = false
+	gf_id := intern("_getframe")
+	gfm_id := intern("_getframemodulename")
+	for nd in nodes {
+		if (nd.kind == .Attribute && (nd.b == gf_id || nd.b == gfm_id)) ||
+		   (nd.kind == .Name && (nd.a == gf_id || nd.a == gfm_id)) {
+			em_use_mod_frames = true
+			break
+		}
+	}
 	emf_index_tmpls()
 	prune_program()
 	emf_prepare()
@@ -2306,6 +2317,16 @@ em_is_leaf_func :: proc(fn: u32) -> bool {
 	return true
 }
 
+em_func_mod_name :: proc(fn: u32) -> string {
+	if source_is_combined && len(source_units) > 0 {
+		mi := unit_of_pos(nodes[fn].pos)
+		if mi > 0 && mi < len(ld_modules) {
+			return ld_shown_name(mi)
+		}
+	}
+	return "__main__"
+}
+
 em_function :: proc(fn: u32, cname := "") {
 	if .Generator in nodes[fn].flags {
 		emg_function(fn, cname)
@@ -2325,6 +2346,9 @@ em_function :: proc(fn: u32, cname := "") {
 	em_ind = 1
 	if !em_cur_func_leaf {
 		em_ln("rt_enter();")
+		if em_use_mod_frames {
+			em_ln("rt_mod_frame_push(", emf_c_lit(em_func_mod_name(fn)), ");")
+		}
 	}
 	params := list_get(n.b)
 	em_cbody_ns_sym = 0
@@ -2375,11 +2399,17 @@ em_function :: proc(fn: u32, cname := "") {
 	#partial switch types[ft.a].kind {
 	case .None:
 		if !em_cur_func_leaf {
+			if em_use_mod_frames {
+				em_ln("rt_mod_frame_pop();")
+			}
 			em_ln("rt_leave();")
 		}
 	case .Value:
 		// a function returning a Value may fall off its end: that returns None
 		if !em_cur_func_leaf {
+			if em_use_mod_frames {
+				em_ln("rt_mod_frame_pop();")
+			}
 			em_ln("rt_leave();")
 		}
 		em_ln("return rt_val_none();")
@@ -4891,11 +4921,17 @@ em_leave :: proc(action: Em_Action, rv: string) {
 	}
 	if em_gen.active {
 		em_ln("*out = ", rv if rv != "" else "rt_val_none()", ";")
+		if em_use_mod_frames {
+			em_ln("rt_mod_frame_pop();")
+		}
 		em_ln("rt_leave();")
 		em_ln("return 0;")
 		return
 	}
 	if !em_cur_func_leaf {
+		if em_use_mod_frames {
+			em_ln("rt_mod_frame_pop();")
+		}
 		em_ln("rt_leave();")
 	}
 	if rv == "" {
@@ -5265,6 +5301,9 @@ em_stmt :: proc(i: u32) {
 		}
 		if n.a == 0 {
 			if !em_cur_func_leaf {
+				if em_use_mod_frames {
+					em_ln("rt_mod_frame_pop();")
+				}
 				em_ln("rt_leave();")
 			}
 			if types[em_ret].kind == .Value {
@@ -5277,6 +5316,9 @@ em_stmt :: proc(i: u32) {
 		v := em_lower(n.a)
 		vt := nodes[n.a].type
 		if !em_cur_func_leaf {
+			if em_use_mod_frames {
+				em_ln("rt_mod_frame_pop();")
+			}
 			em_ln("rt_leave();")
 		}
 		if types[vt].kind == .None && types[em_ret].kind == .None {

@@ -41,12 +41,22 @@ em_init_switch :: proc(owner: int) {
 	em_ind = 0
 	em_ln("static void ", name, "(void) {")
 	em_ind = 1
+	if em_use_mod_frames {
+		mname := "__main__"
+		if owner > 0 && owner < len(ld_modules) {
+			mname = ld_shown_name(owner)
+		}
+		em_ln("rt_mod_frame_push(", emf_c_lit(mname), ");")
+	}
 	em_init_open = true
 	em_init_owner = owner
 }
 
 em_init_close :: proc() {
 	if em_init_open {
+		if em_use_mod_frames {
+			em_ln("rt_mod_frame_pop();")
+		}
 		em_ind = 0
 		em_ln("}")
 		em_ln()

@@ -8596,6 +8596,7 @@ ld_detect_dyn_attr_mods :: proc() {
 		}
 		ld_globals_mods[target] = true
 	}
+	getframe_mods := make(map[int]bool, 8, context.temp_allocator)
 	for mi in 0 ..< len(ld_modules) {
 		rec := ld_modules[mi]
 		aliases := make(map[u32]int, 16, context.temp_allocator)
@@ -8620,6 +8621,10 @@ ld_detect_dyn_attr_mods :: proc() {
 		for idx := rec.node_start; idx < rec.node_end; idx += 1 {
 			nd := nodes[idx]
 			#partial switch nd.kind {
+			case .Attribute:
+				if intern_get(nd.b) == "_getframe" {
+					getframe_mods[mi] = true
+				}
 			case .Call:
 				args := list_get(nd.b)
 				if nodes[nd.a].kind == .Name {
@@ -8664,6 +8669,21 @@ ld_detect_dyn_attr_mods :: proc() {
 					} else if sub_obj.kind == .Attribute && intern_get(sub_obj.b) == "__dict__" {
 						if t := ld_dyn_expr_mod_idx(mi, sub_obj.a, mod_vars, aliases); t > 0 {
 							mark_dyn(t)
+						}
+					}
+				}
+			}
+		}
+	}
+	// Any module importing from a helper module that inspects caller frames via sys._getframe (e.g. anyio._lazyimport)
+	// needs its own sys.modules[__name__].__dict__ live-synced during init.
+	if len(getframe_mods) > 0 {
+		for mi in 1 ..< len(ld_modules) {
+			for st in ld_modules[mi].sites {
+				if site, known := ld_sites[st]; known {
+					for t in site.chain {
+						if getframe_mods[t] {
+							mark_dyn(mi)
 						}
 					}
 				}
