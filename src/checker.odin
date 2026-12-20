@@ -1461,6 +1461,8 @@ ck_init :: proc() {
 	ck_base_bindings_ready = false
 	clear(&ck_lib_gt_nodes)
 	ck_lib_gt_scanned = 1
+	ck_loops = make([dynamic]Ck_Loop, 0, 8)
+	ck_nonneg = make([dynamic]u32, 0, 8)
 	ck_func_of = make(map[u32]int)
 	ck_slot_masks = make(map[u64]u32)
 	ck_slot_of = make(map[u32]Ck_Slot)
@@ -3007,8 +3009,8 @@ ck_check_module :: proc() {
 	ck_cur_func = 0
 	ck_depth = 0
 	ck_flow = ck_flow_new(false)
-	ck_loops = make([dynamic]Ck_Loop, 0, 8, context.temp_allocator)
-	ck_nonneg = make([dynamic]u32, 0, 8, context.temp_allocator)
+	clear(&ck_loops)
+	clear(&ck_nonneg)
 	stmts := list_get(nodes[module_root].a)
 	for stmt, si in stmts {
 		if (si & 63) == 0 && progress_stage_due() {
