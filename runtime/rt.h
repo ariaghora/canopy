@@ -1801,6 +1801,7 @@ extern rt_class rt_nc__ssl__SSLContext;                                  /* _ssl
 extern rt_class rt_native_module_class;
 rt_val rt_mod_new(rt_str name);
 rt_val rt_mod_register(rt_str name);
+rt_val rt_mod_register_meta(rt_str name, rt_str origin, rt_str pkg_dir, rt_str pkg_name);
 void rt_mod_register_lazy(rt_str name, void (*init_fn)(void));
 bool rt_mod_run_lazy(rt_str name, rt_val *out);
 rt_val rt_native_module(const char *name);

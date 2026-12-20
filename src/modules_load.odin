@@ -5628,32 +5628,16 @@ ld_emit_mod_objs :: proc(out: ^[dynamic]u32) {
 		append(out, decl)
 		// if __canopy_modobj_<t> is None:
 		if_body := make([dynamic]u32, 0, len(rec.export_order) + 2)
-		mk := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("__canopy_mkmod")}), b = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = intern(ld_shown_name(target))})})})
-		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = m_name}), b = mk}))
-		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = var_name, flags = {.Global_Target}}), b = node_add(Node{kind = .Name, pos = pos, a = m_name})}))
-		if rec.path != "" && !rec.is_namespace {
-			sa_file := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("setattr")}), b = list_add([]u32{
-				node_add(Node{kind = .Name, pos = pos, a = m_name}),
-				node_add(Node{kind = .Str_Lit, pos = pos, a = intern("__file__")}),
-				node_add(Node{kind = .Str_Lit, pos = pos, a = intern(rec.path)}),
-			})})
-			append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = sa_file}))
-		}
-		if rec.is_package && rec.dir != "" {
-			path_list := node_add(Node{kind = .List_Display, pos = pos, a = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = intern(rec.dir)})})})
-			sa_path := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("setattr")}), b = list_add([]u32{
-				node_add(Node{kind = .Name, pos = pos, a = m_name}),
-				node_add(Node{kind = .Str_Lit, pos = pos, a = intern("__path__")}),
-				path_list,
-			})})
-			append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = sa_path}))
-		}
-		sa_pkg := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("setattr")}), b = list_add([]u32{
-			node_add(Node{kind = .Name, pos = pos, a = m_name}),
-			node_add(Node{kind = .Str_Lit, pos = pos, a = intern("__package__")}),
+		m_origin := rec.path if !rec.is_namespace else ""
+		m_dir := rec.dir if rec.is_package else ""
+		mk := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("__canopy_mkmod")}), b = list_add([]u32{
+			node_add(Node{kind = .Str_Lit, pos = pos, a = intern(ld_shown_name(target))}),
+			node_add(Node{kind = .Str_Lit, pos = pos, a = intern(m_origin)}),
+			node_add(Node{kind = .Str_Lit, pos = pos, a = intern(m_dir)}),
 			node_add(Node{kind = .Str_Lit, pos = pos, a = intern(rec.pkg)}),
 		})})
-		append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = sa_pkg}))
+		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = m_name}), b = mk}))
+		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = var_name, flags = {.Global_Target}}), b = node_add(Node{kind = .Name, pos = pos, a = m_name})}))
 		for nat in rec.native_stars {
 			ntext := intern_get(nat)
 			alias_nm := intern(strings.concatenate({"__canopy_natmod_", ntext}))

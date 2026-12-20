@@ -8959,7 +8959,7 @@ ck_builtin_call :: proc(n: u32, b: Builtin, name: string) -> Type_Id {
 		}
 		return TY_VALUE
 	case .Mod_New:
-		args := ck_args(nd, name, 1, 1)
+		args := ck_args(nd, name, 1, 4)
 		for a in args {
 			ck_expr(a, false)
 		}

@@ -75,6 +75,99 @@ rt_val rt_mod_register(rt_str name)
     return m;
 }
 
+static rt_val mod_reader_files(rt_val *a, int64_t n)
+{
+    if (n < 1 || !rt_val_is_obj(a[0])) rt_fail("TypeError", "files() requires a reader object");
+    rt_val dir = rt_val_none();
+    if (!rt_obj_extra_get(rt_val_obj_ptr(a[0]), rt_name_c("_dir"), &dir) || !rt_val_is_str(dir))
+        rt_fail("FileNotFoundError", "resource directory not available");
+    rt_dict *mods = rt_sys_modules();
+    rt_val pmod;
+    if (!rt_dict_lookup(mods, rt_val_str(RT_STR("pathlib")), &pmod)) {
+        if (!rt_mod_run_lazy(RT_STR("pathlib"), &pmod))
+            rt_fail("ImportError", "pathlib is not available for importlib.resources");
+    }
+    rt_val path_cls = rt_val_getattr(pmod, rt_name_c("Path"));
+    return rt_val_call(path_cls, &dir, 1);
+}
+
+static rt_val mod_reader_resource_path(rt_val *a, int64_t n)
+{
+    if (n < 2) rt_fail("TypeError", "resource_path() missing required argument 'resource'");
+    rt_val base = mod_reader_files(a, 1);
+    rt_val jp = rt_val_getattr(base, rt_name_c("joinpath"));
+    rt_val joined = rt_val_call(jp, &a[1], 1);
+    return rt_val_str(rt_val_to_str(joined));
+}
+
+static rt_func mod_reader_f_files = { .fn = mod_reader_files, .name = "FileReader.files", .nparams = 1 };
+static rt_func mod_reader_f_rpath = { .fn = mod_reader_resource_path, .name = "FileReader.resource_path", .nparams = 2 };
+static rt_slot mod_reader_slots[] = {
+    RT_SLOT_FN("files", mod_reader_f_files),
+    RT_SLOT_FN("resource_path", mod_reader_f_rpath),
+};
+static rt_class rt_mod_reader_class = { .name = "FileReader", .slots = mod_reader_slots, .nslots = 2, .size = sizeof(rt_obj), .ready = RT_CLS_BUILTIN };
+
+static rt_val mod_loader_get_resource_reader(rt_val *a, int64_t n)
+{
+    (void)n;
+    if (n < 1 || !rt_val_is_obj(a[0])) return rt_val_none();
+    rt_obj *ldr = rt_val_obj_ptr(a[0]);
+    rt_val pdir = rt_val_none();
+    if (!rt_obj_extra_get(ldr, rt_name_c("_pkg_dir"), &pdir) || !rt_val_is_str(pdir) || rt_val_str_ptr(pdir)->len == 0)
+        return rt_val_none();
+    rt_dict *mods = rt_sys_modules();
+    rt_val rmod;
+    if (rt_dict_lookup(mods, rt_val_str(RT_STR("importlib.resources.readers")), &rmod)) {
+        rt_val miss = rt_val_dummy();
+        rt_val fcls = rt_val_getattr_default(rmod, rt_name_c("FileReader"), miss);
+        if (!rt_val_is_dummy(fcls)) return rt_val_call(fcls, &a[0], 1);
+    }
+    rt_obj *rd = rt_obj_new(&rt_mod_reader_class, sizeof(rt_obj));
+    nm_set(rd, "_dir", pdir);
+    return rt_val_obj(rd);
+}
+
+static rt_func mod_loader_f_grr = { .fn = mod_loader_get_resource_reader, .name = "SourceFileLoader.get_resource_reader", .nparams = 2 };
+static rt_slot mod_loader_slots[] = {
+    RT_SLOT_FN("get_resource_reader", mod_loader_f_grr),
+};
+static rt_class rt_mod_loader_class = { .name = "SourceFileLoader", .slots = mod_loader_slots, .nslots = 1, .size = sizeof(rt_obj), .ready = RT_CLS_BUILTIN };
+static rt_class rt_mod_spec_class = { .name = "ModuleSpec", .size = sizeof(rt_obj), .ready = RT_CLS_BUILTIN };
+
+rt_val rt_mod_register_meta(rt_str name, rt_str origin, rt_str pkg_dir, rt_str pkg_name)
+{
+    rt_val mv = rt_mod_register(name);
+    if (!rt_val_is_obj(mv)) return mv;
+    rt_obj *m = rt_val_obj_ptr(mv);
+    if (origin.len > 0) nm_set(m, "__file__", rt_val_str(origin));
+    rt_val locs = rt_val_none();
+    if (pkg_dir.len > 0) {
+        rt_list *pl = rt_list_new_cap(1);
+        rt_list_append(pl, rt_val_str(pkg_dir));
+        locs = rt_val_list(pl);
+        nm_set(m, "__path__", locs);
+    }
+    nm_set(m, "__package__", rt_val_str(pkg_name));
+    rt_val cur_spec = rt_val_none();
+    if (!rt_obj_extra_get(m, rt_name_c("__spec__"), &cur_spec) || rt_val_is_none(cur_spec)) {
+        rt_obj *ldr = rt_obj_new(&rt_mod_loader_class, sizeof(rt_obj));
+        nm_set(ldr, "name", rt_val_str(name));
+        nm_set(ldr, "path", origin.len > 0 ? rt_val_str(origin) : rt_val_str(pkg_dir));
+        if (pkg_dir.len > 0) nm_set(ldr, "_pkg_dir", rt_val_str(pkg_dir));
+        rt_obj *spec = rt_obj_new(&rt_mod_spec_class, sizeof(rt_obj));
+        nm_set(spec, "name", rt_val_str(name));
+        nm_set(spec, "origin", origin.len > 0 ? rt_val_str(origin) : rt_val_none());
+        nm_set(spec, "has_location", rt_val_bool(origin.len > 0));
+        nm_set(spec, "parent", rt_val_str(pkg_name));
+        nm_set(spec, "submodule_search_locations", locs);
+        nm_set(spec, "loader", rt_val_obj(ldr));
+        nm_set(m, "__loader__", rt_val_obj(ldr));
+        nm_set(m, "__spec__", rt_val_obj(spec));
+    }
+    return mv;
+}
+
 typedef struct { rt_str name; void (*init_fn)(void); } lazy_mod_ent;
 static lazy_mod_ent *lazy_mods;
 static size_t lazy_mod_count;

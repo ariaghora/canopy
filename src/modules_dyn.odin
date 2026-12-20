@@ -533,7 +533,15 @@ ld_expand_dynamic :: proc(mi: int) {
 	body := make([dynamic]u32, 0, 16)
 	if mi > 0 {
 		mpos := nodes[ld_modules[mi].root].pos
-		mk := node_add(Node{kind = .Call, pos = mpos, a = node_add(Node{kind = .Name, pos = mpos, a = intern("__canopy_mkmod")}), b = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = mpos, a = intern(ld_shown_name(mi))})})})
+		mrec := ld_modules[mi]
+		m_origin := mrec.path if !mrec.is_namespace else ""
+		m_dir := mrec.dir if mrec.is_package else ""
+		mk := node_add(Node{kind = .Call, pos = mpos, a = node_add(Node{kind = .Name, pos = mpos, a = intern("__canopy_mkmod")}), b = list_add([]u32{
+			node_add(Node{kind = .Str_Lit, pos = mpos, a = intern(ld_shown_name(mi))}),
+			node_add(Node{kind = .Str_Lit, pos = mpos, a = intern(m_origin)}),
+			node_add(Node{kind = .Str_Lit, pos = mpos, a = intern(m_dir)}),
+			node_add(Node{kind = .Str_Lit, pos = mpos, a = intern(mrec.pkg)}),
+		})})
 		append(&body, node_add(Node{kind = .Expr_Stmt, pos = mpos, a = mk}))
 	}
 	ld_emit_self_replaced_meta(mi, &body)

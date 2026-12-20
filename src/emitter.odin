@@ -3809,6 +3809,13 @@ em_call :: proc(n: Node) -> string {
 		return em_temp(TY_VALUE, fmt.tprintf("rt_cls_ns_set(%s, %s, %s)", em_box(ns, nodes[args[0]].type), emf_c_lit(key), em_box(val, nodes[args[2]].type)))
 	case .Mod_New:
 		name := intern_get(nodes[args[0]].a)
+		if len(args) == 4 {
+			origin := intern_get(nodes[args[1]].a)
+			pkg_dir := intern_get(nodes[args[2]].a)
+			pkg_name := intern_get(nodes[args[3]].a)
+			return em_temp(TY_VALUE, fmt.tprintf("rt_mod_register_meta(RT_STR(%s), RT_STR(%s), RT_STR(%s), RT_STR(%s))",
+				emf_c_lit(name), emf_c_lit(origin), emf_c_lit(pkg_dir), emf_c_lit(pkg_name)))
+		}
 		return em_temp(TY_VALUE, fmt.tprintf("rt_mod_register(RT_STR(%s))", emf_c_lit(name)))
 	case .Cls_Set_Names:
 		cls_v := em_lower(args[0])
