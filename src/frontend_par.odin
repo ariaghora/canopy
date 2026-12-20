@@ -123,6 +123,7 @@ Fe_Saved_State :: struct {
 	p_lam_hoist: [dynamic]Lam_Hoist,
 	p_stat_attr: [dynamic]u32,
 	p_stat_cls:  map[u32]bool,
+	p_ann_text:  map[u32]u32,
 	pm_args:     map[u32][]u32,
 	cv_scopes:   [dynamic]^Cv_Scope,
 	cv_scope_of: map[u32]int,
@@ -149,6 +150,7 @@ fe_save_state :: proc() -> Fe_Saved_State {
 		p_lam_hoist = p_lam_hoist_list,
 		p_stat_attr = p_static_attrs,
 		p_stat_cls  = p_static_classes,
+		p_ann_text  = p_ann_text,
 		pm_args     = pm_match_args,
 		cv_scopes   = cv_scopes,
 		cv_scope_of = cv_scope_of,
@@ -175,6 +177,7 @@ fe_restore_state :: proc(s: ^Fe_Saved_State) {
 	p_lam_hoist_list = s.p_lam_hoist
 	p_static_attrs = s.p_stat_attr
 	p_static_classes = s.p_stat_cls
+	p_ann_text = s.p_ann_text
 	pm_match_args = s.pm_args
 	cv_scopes = s.cv_scopes
 	cv_scope_of = s.cv_scope_of

@@ -173,6 +173,47 @@ p_parse_decorated :: proc(out: ^[dynamic]u32) {
 		}
 	}
 	p_emit_def(out, def)
+	// Attach PEP 649 __annotate__(format) to decorated functions that carry annotations (e.g. functools.singledispatch.register).
+	ann_pairs := make([dynamic]u32, 0, 8, context.temp_allocator)
+	dparams := list_get(nodes[def].b)
+	for k := 0; k + 2 < len(dparams); k += 3 {
+		ann, _ := param_split(dparams[k + 1])
+		if ann != 0 {
+			aval: u32
+			if p_future_annotations {
+				if txt, ok := p_ann_text[ann]; ok {
+					aval = node_add(Node{kind = .Str_Lit, pos = nodes[ann].pos, a = txt})
+				}
+			}
+			if aval == 0 {
+				aval = ck_copy_node(ann)
+			}
+			append(&ann_pairs, node_add(Node{kind = .Str_Lit, pos = nodes[ann].pos, a = dparams[k]}), aval)
+		}
+	}
+	if ret_ann := nodes[def].d; ret_ann != 0 {
+		rval: u32
+		if p_future_annotations {
+			if txt, ok := p_ann_text[ret_ann]; ok {
+				rval = node_add(Node{kind = .Str_Lit, pos = nodes[ret_ann].pos, a = txt})
+			}
+		}
+		if rval == 0 {
+			rval = ck_copy_node(ret_ann)
+		}
+		append(&ann_pairs, node_add(Node{kind = .Str_Lit, pos = nodes[ret_ann].pos, a = intern("return")}), rval)
+	}
+	if len(ann_pairs) > 0 {
+		ann_name := intern(fmt.tprintf("__canopy_ann%d", deco_counter))
+		deco_counter += 1
+		ann_dict := p_mk(.Dict_Display, start, list_add(ann_pairs[:]))
+		ann_body := list_add([]u32{p_mk(.Return, start, ann_dict)})
+		ann_params := list_add([]u32{intern("__canopy_fmt"), 0, 0})
+		ann_fn := node_add(Node{kind = .Func_Def, pos = start, a = ann_name, b = ann_params, c = ann_body})
+		p_emit_def(out, ann_fn)
+		ann_attr := node_add(Node{kind = .Attribute, pos = start, a = p_mk(.Name, start, hidden), b = intern("__annotate__")})
+		append(out, node_add(Node{kind = .Assign, pos = start, a = ann_attr, b = p_mk(.Name, start, ann_name)}))
+	}
 	value := p_mk(.Name, start, hidden)
 	for i := len(decs) - 1; i >= 0; i -= 1 {
 		value = p_mk(.Call, start, decs[i], list_add([]u32{value}))

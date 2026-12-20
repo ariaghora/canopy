@@ -121,6 +121,7 @@ P_MAX_NESTING :: 8000
 
 @(thread_local) p_mangle_prefix: string // "_ClassName" (leading '_' stripped) for private name mangling inside a class, "" otherwise
 @(thread_local) p_future_annotations: bool // true after `from __future__ import annotations` in the current file (PEP 563)
+@(thread_local) p_ann_text: map[u32]u32 // annotation node -> interned source text when p_future_annotations is true
 
 @(thread_local) p_used_super: bool // a zero-argument super() was parsed in the class body being parsed (Class_Def.f = 1: the class is a hierarchy class)
 
@@ -1871,7 +1872,20 @@ p_parse_yield :: proc() -> u32 {
 
 // Annotation: any expression (`int`, `list[int]`, `Optional[int]`, ...); the checker decides which are types.
 p_parse_annotation :: proc() -> u32 {
-	return p_parse_expr()
+	start_tok := p_tok
+	nd := p_parse_expr()
+	if p_future_annotations && p_tok > start_tok && start_tok < len(tokens) {
+		s0 := tokens.start[start_tok]
+		last := p_tok - 1
+		s1 := tokens.start[last] + tokens.len[last]
+		if s1 >= s0 && int(s1) <= len(source) {
+			if p_ann_text == nil {
+				p_ann_text = make(map[u32]u32)
+			}
+			p_ann_text[nd] = intern(string(source[s0:s1]))
+		}
+	}
+	return nd
 }
 
 // ---------------------------------------------------------------------------
@@ -3078,6 +3092,7 @@ parse :: proc() {
 	p_in_class = false
 	p_mangle_prefix = ""
 	p_future_annotations = false
+	clear(&p_ann_text)
 	// the module's statement list lives in the whole-run arena: the scratch data is freed between statements
 	top := make([dynamic]u32, 0, 64)
 	for p_kind() != .Endmarker {
