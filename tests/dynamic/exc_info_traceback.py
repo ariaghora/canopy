@@ -99,7 +99,7 @@ def test_basic_and_traceback_api():
         assert sys.exc_info()[1] == e
         assert sys.exc_info()[2] == tb
 
-        tb.tb_frame.clear()
+        traceback.clear_frames(tb)
 
     assert sys.exc_info() == (None, None, None)
     assert sys.exception() is None
