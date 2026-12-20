@@ -343,14 +343,16 @@ dyn_key = "secret_" + "unbound"
 print("unbound:", Inspector.peek(Victim(), dyn_key))
 
 
-# 12. First-class getattr reference
-getter = getattr
+# 12. Helper wrapper calling computed getattr + method with in-function import
+def dyn_get(obj: object, attr: str):
+    return getattr(obj, attr)
 
 
-class FirstClassTarget:
+class LateImportTarget:
     def late_method(self) -> str:
-        return "first_class_ok"
+        import math
+        return f"late_ok:{int(math.sqrt(81))}"
 
 
 late_k = "late_" + "method"
-print("first_class:", getter(FirstClassTarget(), late_k)())
+print("late_import:", dyn_get(LateImportTarget(), late_k)())
