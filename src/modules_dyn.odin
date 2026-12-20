@@ -73,6 +73,21 @@ ld_lazy_err_read :: proc(pos: u32, text: string) -> u32 {
 	return node_add(Node{kind = .Call, pos = pos, a = callee})
 }
 
+// Same as ld_lazy_err_read, for a name that a failed guarded try/except ImportError import would have bound: raises NameError if actually read.
+ld_name_err_read :: proc(pos: u32, text: string) -> u32 {
+	name := intern(fmt.aprintf("__canopy_partial_%d", ld_partial_count))
+	ld_partial_count += 1
+	body := []u32{
+		ld_raise_node(pos, "NameError", text),
+		node_add(Node{kind = .Return, pos = pos, a = p_int_node(pos, 0)}),
+		node_add(Node{kind = .Return, pos = pos, a = node_add(Node{kind = .Str_Lit, pos = pos, a = intern("")})}),
+	}
+	def := node_add(Node{kind = .Func_Def, pos = pos, a = name, c = list_add(body)})
+	append(&ld_native_pre, def)
+	callee := node_add(Node{kind = .Name, pos = pos, a = name})
+	return node_add(Node{kind = .Call, pos = pos, a = callee})
+}
+
 // `m.name(...)` where the read of m.name raises: the call is the raise (CPython evaluates the callee first, so the arguments never run).
 rw_callee_unbound :: proc(n: u32) -> bool {
 	nd := nodes[n]

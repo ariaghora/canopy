@@ -142,6 +142,7 @@ Loaded_Module :: struct {
 	native_stars: [dynamic]u32, // native modules star-imported at module level (`from posix import *`)
 	non_value_exports: map[u32]bool, // exports that cannot be runtime values (e.g. `from math import sin`)
 	lazy_err:     map[u32]string, // names bound by a deferred PEP 810 lazy import of an uncompilable Lib module
+	unbound_imports: map[u32]bool, // names a failed guarded try/except ImportError import would have bound
 	all_names:    [dynamic]u32,
 	star_from:    [dynamic]int,
 	sites:        [dynamic]u32,
@@ -3305,14 +3306,9 @@ ld_import_handler_reraises :: proc(nd: Node) -> bool {
 // `else:` clause of that `try`, so an import in it (operator.py's `else: from _operator import __doc__`) is dead code.
 ld_body_raises_at_import :: proc(body: u32) -> bool {
 	for s in list_get(body) {
-		nd := nodes[s]
-		kind := nd.kind
+		kind := nodes[s].kind
 		if kind == .Import || kind == .Import_From {
 			if site, known := ld_sites[s]; known && site.err_class != "" {
-				return true
-			}
-		} else if kind == .If && nd.c != 0 {
-			if ld_body_raises_at_import(nd.b) && ld_body_raises_at_import(nd.c) {
 				return true
 			}
 		}
@@ -4864,6 +4860,11 @@ ld_compute_site :: proc(mi: int, stmt: u32, site: ^Ld_Site) {
 			}
 		}
 	}
+	if site.err_class != "" && !site.lazy_deferred {
+		for nm in site.unbound {
+			ld_modules[mi].unbound_imports[nm] = true
+		}
+	}
 }
 
 ld_compute :: proc(mi: int) {
@@ -5720,6 +5721,12 @@ rw_expr :: proc(n: u32) {
 					return
 				}
 				nodes[n].a = m
+				return
+			}
+			if ld_modules[rw_mi].unbound_imports[nd.a] && !(nd.a in ld_modules[rw_mi].exports) && !rw_is_builtin_name(nd.a) {
+				read := ld_name_err_read(nd.pos, fmt.aprintf("name '%s' is not defined", intern_get(nd.a)))
+				nodes[n] = nodes[read]
+				return
 			}
 		}
 		return
