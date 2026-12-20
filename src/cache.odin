@@ -27,6 +27,7 @@ TU_CACHE_KEEP :: 2048 // and the newest 2048 module entries (`tu-...`); a hit ma
 EXT_PROBE_CACHE_KEEP :: 256 // and the newest 256 external C-library probe entries (`ext-*.probe`)
 PCH_CACHE_KEEP :: 32 // and the newest 32 precompiled header pairs (`pch-*.pch` + `pch-*.h`)
 CCFP_CACHE_KEEP :: 64 // and the newest 64 compiler fingerprint entries (`ccfp-*.fp`)
+CACHE_PRUNE_GRACE :: 15 * time.Minute // never prune entries touched recently (guards concurrent in-place linkers/PCH readers)
 
 // The flags of the runtime and module compiles. The compile command and the cache key both use this list, so they
 // cannot differ. On ELF platforms (Linux/BSD), -ffunction-sections and -fdata-sections pair with -Wl,--gc-sections
@@ -575,7 +576,8 @@ cache_index_build :: proc(dir: string) -> Cache_Index {
 }
 
 
-// Remove all but the newest `keep` of `entries`.
+// Remove all but the newest `keep` of `entries`, skipping entries touched within `CACHE_PRUNE_GRACE`
+// so concurrent canopy processes linking cached objects in-place never see an active file unlinked.
 cache_trim :: proc(dir: string, entries: []os.File_Info, keep: int) {
 	if len(entries) <= keep {
 		return
@@ -584,6 +586,9 @@ cache_trim :: proc(dir: string, entries: []os.File_Info, keep: int) {
 		return time.to_unix_nanoseconds(a.modification_time) > time.to_unix_nanoseconds(b.modification_time)
 	})
 	for fi in entries[keep:] {
+		if time.since(fi.modification_time) < CACHE_PRUNE_GRACE {
+			continue
+		}
 		_ = os.remove(strings.concatenate({dir, "/", fi.name}))
 	}
 }
@@ -632,7 +637,7 @@ cache_lookup_path_indexed :: proc(
 		full := fmt.tprintf("%s/%s", dir, name)
 		data, read_err := os.read_entire_file(full, context.temp_allocator)
 		if read_err == nil && len(data) > 0 && len(want) == 64 && rt_sha256_hex(data) == want {
-			if time.since(entry.mtime) > 5 * time.Minute {
+			if time.since(entry.mtime) > 30 * time.Second {
 				now := time.now()
 				_ = os.change_times(full, now, now)
 			}
@@ -774,6 +779,9 @@ cache_prune :: proc(dir: string) {
 			return time.to_unix_nanoseconds(a.modification_time) > time.to_unix_nanoseconds(b.modification_time)
 		})
 		for fi in pch_entries[PCH_CACHE_KEEP:] {
+			if time.since(fi.modification_time) < CACHE_PRUNE_GRACE {
+				continue
+			}
 			_ = os.remove(strings.concatenate({dir, "/", fi.name}))
 			stem := fi.name[:len(fi.name) - len(".pch")]
 			_ = os.remove(strings.concatenate({dir, "/", stem, ".h"}))
