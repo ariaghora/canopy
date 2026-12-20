@@ -408,6 +408,7 @@ static void nm_build_sys(rt_obj *m)
     rt_obj *impl = rt_obj_new(&itl_ns_class, sizeof(rt_obj));
     nm_set(impl, "name", sys_cstr("cpython"));
     nm_set(impl, "cache_tag", sys_cstr("cpython-315"));
+    nm_set(impl, "version", rt_val_tuple(rt_tuple_from(5, vi)));
     nm_set(impl, "hexversion", rt_val_int(0x30f03f0));
     nm_set(impl, "_multiarch", sys_cstr("darwin"));
     nm_set(m, "implementation", rt_val_obj(impl));
@@ -474,6 +475,8 @@ static void nm_build_sys(rt_obj *m)
     nm_set(m, "_stdlib_dir", rt_val_none());
     nm_set(m, "_xoptions", rt_val_dict(rt_dict_new()));
     nm_set(m, "_framework", sys_cstr(""));
+    nm_set(m, "_home", rt_val_none());
+    nm_set(m, "platlibdir", sys_cstr("lib"));
     if (rt_io_std_stream_hook) {
         rt_val s0 = rt_io_std_stream_hook(0);
         rt_val s1 = rt_io_std_stream_hook(1);
