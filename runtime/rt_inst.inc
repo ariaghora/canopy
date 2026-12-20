@@ -18,7 +18,159 @@ rt_func *rt_func_new_pn(rt_val (*fn)(rt_val *args, int64_t nargs), const char *n
     f->env = rt_val_none();
     f->has_env = 0;
     f->co_flags = 0;
+    f->pnames_packed = NULL;
+    f->call_kind = 0;
     return f;
+}
+
+static rt_func *rt_func_from_desc(const rt_func_desc *d)
+{
+    rt_func *f = rt_alloc_kind(sizeof *f, RT_GCK_FUNC);
+    f->fn = (rt_val (*)(rt_val *, int64_t))d->fn;
+    f->name = d->name;
+    f->nparams = (int64_t)d->nparams;
+    f->ndefaults = (int64_t)d->ndefaults;
+    f->defaults = d->defaults;
+    f->pnames = NULL;
+    f->pnames_packed = d->pnames_packed;
+    f->sig = d->sig;
+    f->env = rt_val_none();
+    f->has_env = 0;
+    f->co_flags = (int32_t)d->co_flags;
+    f->call_kind = d->call_kind;
+    return f;
+}
+
+void rt_funcs_init(const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots)
+{
+    for (size_t i = 0; i < n; i++) {
+        *descs[i].dst = rt_func_from_desc(&descs[i]);
+    }
+    if (roots) rt_gc_mod_dirty(roots);
+}
+
+void rt_class_define_descs(rt_class *c, const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots)
+{
+    class_ready(c);
+    for (size_t k = 0; k < n; k++) {
+        rt_func *f = rt_func_from_desc(&descs[k]);
+        *descs[k].dst = f;
+        rt_slot *s = &c->slots[k];
+        s->fn = rt_val_func(f);
+        s->set = 1;
+        if (strcmp(s->name, "__del__") == 0) {
+            c->ready |= RT_CLS_HAS_DEL;
+            rt_gc_mark_subclasses_del(c);
+        } else if (strcmp(s->name, "__getattribute__") == 0) {
+            c->ready |= RT_CLS_HAS_GETATTRIBUTE;
+        } else if (strcmp(s->name, "__getattr__") == 0) {
+            c->ready |= RT_CLS_HAS_GETATTR;
+        } else if (strcmp(s->name, "__setattr__") == 0) {
+            c->ready |= RT_CLS_HAS_SETATTR;
+        }
+    }
+    if (roots) rt_gc_mod_dirty(roots);
+    rt_gc_class_wb(c);
+    rt_mro_cache_invalidate();
+}
+
+static inline bool rt_func_has_pnames(const rt_func *f) { return f->pnames != NULL || f->pnames_packed != NULL; }
+
+static bool rt_func_pname_slice(const rt_func *f, int64_t idx, const char **out_p, size_t *out_len)
+{
+    if (f->pnames) {
+        const char *s = f->pnames[idx];
+        if (!s) return false;
+        *out_p = s;
+        *out_len = strlen(s);
+        return true;
+    }
+    if (!f->pnames_packed || idx < 0) return false;
+    const char *p = f->pnames_packed;
+    for (int64_t i = 0; i < idx; i++) {
+        const char *c = strchr(p, ',');
+        if (!c) return false;
+        p = c + 1;
+    }
+    const char *c = strchr(p, ',');
+    *out_p = p;
+    *out_len = c ? (size_t)(c - p) : strlen(p);
+    return true;
+}
+
+static int64_t rt_func_pname_find(const rt_func *f, int64_t first, int64_t end, const char *key)
+{
+    if (f->pnames) {
+        for (int64_t i = first; i < end; i++) {
+            if (strcmp(f->pnames[i], key) == 0) return i;
+        }
+        return -1;
+    }
+    if (!f->pnames_packed) return -1;
+    size_t klen = strlen(key);
+    const char *p = f->pnames_packed;
+    int64_t i = 0;
+    while (i < end) {
+        const char *c = strchr(p, ',');
+        size_t len = c ? (size_t)(c - p) : strlen(p);
+        if (i >= first && len == klen && memcmp(p, key, klen) == 0) return i;
+        if (!c) break;
+        p = c + 1;
+        i++;
+    }
+    return -1;
+}
+
+#define RT_DISP_CALL0(R, fp)         ((R (*)(void))(fp))()
+#define RT_DISP_CALL1(R, fp, a)      ((R (*)(rt_val))(fp))((a)[0])
+#define RT_DISP_CALL2(R, fp, a)      ((R (*)(rt_val, rt_val))(fp))((a)[0], (a)[1])
+#define RT_DISP_CALL3(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2])
+#define RT_DISP_CALL4(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2], (a)[3])
+#define RT_DISP_CALL5(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2], (a)[3], (a)[4])
+#define RT_DISP_CALL6(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val, rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5])
+#define RT_DISP_CALL7(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val, rt_val, rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5], (a)[6])
+#define RT_DISP_CALL8(R, fp, a)      ((R (*)(rt_val, rt_val, rt_val, rt_val, rt_val, rt_val, rt_val, rt_val))(fp))((a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5], (a)[6], (a)[7])
+#define RT_DISP_ID(x) (x)
+#define RT_DISP_RET(K, R, BOX) \
+    case ((K) << 4) | 0: return BOX(RT_DISP_CALL0(R, fp)); \
+    case ((K) << 4) | 1: return BOX(RT_DISP_CALL1(R, fp, a)); \
+    case ((K) << 4) | 2: return BOX(RT_DISP_CALL2(R, fp, a)); \
+    case ((K) << 4) | 3: return BOX(RT_DISP_CALL3(R, fp, a)); \
+    case ((K) << 4) | 4: return BOX(RT_DISP_CALL4(R, fp, a)); \
+    case ((K) << 4) | 5: return BOX(RT_DISP_CALL5(R, fp, a)); \
+    case ((K) << 4) | 6: return BOX(RT_DISP_CALL6(R, fp, a)); \
+    case ((K) << 4) | 7: return BOX(RT_DISP_CALL7(R, fp, a)); \
+    case ((K) << 4) | 8: return BOX(RT_DISP_CALL8(R, fp, a));
+
+static rt_val rt_func_dispatch_direct(const rt_func *fn, rt_val *a)
+{
+    rt_fn_ptr fp = (rt_fn_ptr)fn->fn;
+    switch (fn->call_kind) {
+    RT_DISP_RET(1, rt_val, RT_DISP_ID)
+    case (2 << 4) | 0: RT_DISP_CALL0(void, fp); return rt_val_none();
+    case (2 << 4) | 1: RT_DISP_CALL1(void, fp, a); return rt_val_none();
+    case (2 << 4) | 2: RT_DISP_CALL2(void, fp, a); return rt_val_none();
+    case (2 << 4) | 3: RT_DISP_CALL3(void, fp, a); return rt_val_none();
+    case (2 << 4) | 4: RT_DISP_CALL4(void, fp, a); return rt_val_none();
+    case (2 << 4) | 5: RT_DISP_CALL5(void, fp, a); return rt_val_none();
+    case (2 << 4) | 6: RT_DISP_CALL6(void, fp, a); return rt_val_none();
+    case (2 << 4) | 7: RT_DISP_CALL7(void, fp, a); return rt_val_none();
+    case (2 << 4) | 8: RT_DISP_CALL8(void, fp, a); return rt_val_none();
+    RT_DISP_RET(3, rt_bool, rt_val_bool)
+    RT_DISP_RET(4, rt_str, rt_val_str)
+    RT_DISP_RET(5, rt_list *, rt_val_list)
+    RT_DISP_RET(6, rt_dict *, rt_val_dict)
+    RT_DISP_RET(7, rt_tuple *, rt_val_tuple)
+    RT_DISP_RET(8, rt_pint, rt_pint_to_val)
+    RT_DISP_RET(9, rt_float, rt_val_float)
+    default: rt_unreachable();
+    }
+}
+
+static inline rt_val rt_func_dispatch(const rt_func *fn, rt_val *args, int64_t nargs)
+{
+    if (fn->call_kind == 0) return fn->fn(args, nargs);
+    return rt_func_dispatch_direct(fn, args);
 }
 
 rt_func *rt_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults)
@@ -81,12 +233,15 @@ static _Noreturn void arg_count_fail(const rt_func *fn, int64_t nargs)
         sb_puts("() missing ");
         sb_put(b, fmt_int(miss, b));
         sb_puts(miss == 1 ? " required positional argument" : " required positional arguments");
-        if (fn->pnames) {
+        if (rt_func_has_pnames(fn)) {
             sb_puts(": ");
             for (int64_t k = 0; k < miss; k++) {
                 if (k > 0) sb_puts(miss == 2 ? " and " : k == miss - 1 ? ", and " : ", ");
                 sb_putc('\'');
-                sb_puts(fn->pnames[nargs + k]);
+                const char *pn;
+                size_t pl;
+                if (rt_func_pname_slice(fn, nargs + k, &pn, &pl)) sb_put(pn, pl);
+                else sb_putc('?');
                 sb_putc('\'');
             }
         }
@@ -99,16 +254,16 @@ static rt_val invoke_func(const rt_func *fn, rt_val *args, int64_t nargs)
 {
     rt_val r;
     if (!(fn->has_env & 1)) {
-        r = fn->fn(args, nargs);
+        r = rt_func_dispatch(fn, args, nargs);
     } else if (nargs == 0) {
         rt_val env = fn->env;
-        r = fn->fn(&env, 1);
+        r = rt_func_dispatch(fn, &env, 1);
     } else {
         rt_val sbuf[16];
         rt_val *buf = nargs < 16 ? sbuf : rt_alloc((size_t)(nargs + 1) * sizeof(rt_val));
         buf[0] = fn->env;
         for (int64_t i = 0; i < nargs; i++) buf[i + 1] = args[i];
-        r = fn->fn(buf, nargs + 1);
+        r = rt_func_dispatch(fn, buf, nargs + 1);
     }
     if ((fn->co_flags & 0x100) && rt_val_is_obj(r) && rt_val_obj_ptr(r)->cls && strcmp(rt_val_obj_ptr(r)->cls->name, "generator") == 0)
         ((rt_gen *)rt_val_obj_ptr(r))->iter_coro = 1;
@@ -148,6 +303,10 @@ rt_val rt_closure_new(rt_val fnv, rt_val env, rt_val defaults, const char *qualn
     if (f->nparams > 0) {                                   /* the environment parameter is not one of the visible ones */
         f->nparams -= 1;
         if (f->pnames) f->pnames += 1;
+        if (f->pnames_packed) {
+            const char *c = strchr(f->pnames_packed, ',');
+            f->pnames_packed = c ? c + 1 : NULL;
+        }
     }
     int64_t npd = d->len;                                   /* the positional defaults come first in the tuple */
     if (f->sig) {                                           /* a signature counts the environment parameter among the leading positional-only ones */
@@ -354,7 +513,7 @@ rt_val rt_val_call(rt_val f, rt_val *args, int64_t nargs)
         const rt_func *fn = rt_val_func_ptr(f);
         if (!fn->sig && !(fn->has_env & 1) && !(fn->co_flags & 0x100)
             && (fn->nparams < 0 || nargs == fn->nparams)) {
-            return fn->fn(args, nargs);
+            return rt_func_dispatch(fn, args, nargs);
         }
     }
     return rt_val_call_slow_fp(f, args, nargs);
@@ -795,8 +954,10 @@ static bool func_find(const rt_func *f, const rt_name *n, rt_val *out)
         rt_tuple *vnames = rt_tuple_new(nvars);
         int64_t vi = 0;
         for (int64_t i = 0; i < npos + nkw; i++) {
-            if (f->pnames && f->pnames[i]) {
-                vnames->items[vi++] = cstr_val(f->pnames[i]);
+            const char *pn;
+            size_t pl;
+            if (rt_func_pname_slice(f, i, &pn, &pl)) {
+                vnames->items[vi++] = rt_val_str(make_str(pn, (int64_t)pl));
             } else {
                 char buf[32];
                 snprintf(buf, sizeof buf, "arg%lld", (long long)i);

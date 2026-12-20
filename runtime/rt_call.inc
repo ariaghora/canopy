@@ -21,7 +21,10 @@ static _Noreturn void kw_missing(const rt_func *fn, const bool *set)
         if (set[i]) continue;
         if (k > 0) sb_puts(miss == 2 ? " and " : k == miss - 1 ? ", and " : ", ");
         sb_putc('\'');
-        sb_puts(fn->pnames ? fn->pnames[i] : "?");
+        const char *pn;
+        size_t pl;
+        if (rt_func_pname_slice(fn, i, &pn, &pl)) sb_put(pn, pl);
+        else sb_putc('?');
         sb_putc('\'');
         k++;
     }
@@ -40,7 +43,7 @@ rt_val call_func_kw(const rt_func *fn, rt_val *pos, int64_t npos, const char *co
         rt_val native;
         if (rt_cls_ops && rt_cls_ops->native_kw(fn, pos, npos, kn, kv, nkw, &native)) return native;
     }
-    if (fn->nparams < 0 || !fn->pnames) rt_fail_fmt("TypeError", "%s() takes no keyword arguments", fn->name ? fn->name : "?");
+    if (fn->nparams < 0 || !rt_func_has_pnames(fn)) rt_fail_fmt("TypeError", "%s() takes no keyword arguments", fn->name ? fn->name : "?");
     int64_t n = fn->nparams;
     if (npos > n) arg_count_fail(fn, npos);
     rt_val fbuf[16];
@@ -50,8 +53,7 @@ rt_val call_func_kw(const rt_func *fn, rt_val *pos, int64_t npos, const char *co
     if (n > 0) memset(set, 0, (size_t)n);
     for (int64_t i = 0; i < npos; i++) { full[i] = pos[i]; set[i] = true; }
     for (int64_t j = 0; j < nkw; j++) {
-        int64_t idx = -1;
-        for (int64_t i = 0; i < n; i++) if (strcmp(fn->pnames[i], kn[j]) == 0) { idx = i; break; }
+        int64_t idx = rt_func_pname_find(fn, 0, n, kn[j]);
         if (idx < 0) kw_unexpected(fn, kn[j], 0);
         if (set[idx]) rt_fail_fmt("TypeError", "%s() got multiple values for argument '%s'", fn->name ? fn->name : "?", kn[j]);
         full[idx] = kv[j];

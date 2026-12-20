@@ -356,7 +356,10 @@ em_emit_bodies_and_thunks :: proc(stmts: []u32) {
 	}
 	for tm, ti in ck_tmpls {
 		if emf_needs_record(tm) {
-			append(&items, Em_Par_Item{kind = .Func_Thunk, idx = ti})
+			inst := ck_insts[tm.dyn_inst]
+			if em_direct_call_kind(inst.node, types[symbols[inst.sym].type]) == 0 {
+				append(&items, Em_Par_Item{kind = .Func_Thunk, idx = ti})
+			}
 		}
 	}
 	for ci in classes {
@@ -368,7 +371,7 @@ em_emit_bodies_and_thunks :: proc(stmts: []u32) {
 	}
 	for ci in classes {
 		for m in ci.methods {
-			if cmethods[m].needs_slot {
+			if cmethods[m].needs_slot && em_direct_call_kind(cmethods[m].node, types[symbols[cmethods[m].sym].type]) == 0 {
 				append(&items, Em_Par_Item{kind = .Meth_Thunk, idx = int(m)})
 			}
 		}

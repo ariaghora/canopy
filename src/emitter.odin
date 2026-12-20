@@ -767,15 +767,7 @@ emf_decls :: proc() {
 		}
 		inst := ck_insts[tm.dyn_inst]
 		params := list_get(nodes[inst.node].b)
-		count := len(params) / 3
 		em_ln("static rt_func *", inst.cname, "__fn;")
-		if count > 0 {
-			names := make([]string, count, context.temp_allocator)
-			for k in 0 ..< count {
-				names[k] = emf_c_lit(intern_get(params[3 * k]))
-			}
-			em_ln("static const char *const ", inst.cname, "__pn[] = { ", strings.join(names, ", ", context.temp_allocator), " };")
-		}
 		em_sig_decl(inst.cname, params)
 		defaults := emf_param_defaults(inst.node)
 		if defaults > 0 {
@@ -795,8 +787,62 @@ emf_decls :: proc() {
 	free_all(context.temp_allocator)
 }
 
+// Direct-arity call_kind for rt_func when the C function takes 0..8 plain rt_val arguments (no kwonly defaults)
+// and returns a standard type, eliminating the per-function __thunk wrapper completely.
+// Encoding: 0 = RT_CK_THUNK (emit thunk), else (ret_kind << 4) | arity.
+em_direct_call_kind :: proc(fn_node: u32, ft: Type) -> u8 {
+	ptypes := list_get(ft.b)
+	arity := len(ptypes)
+	if arity > 8 {
+		return 0
+	}
+	params := list_get(nodes[fn_node].b)
+	for pt, k in ptypes {
+		if types[pt].kind != .Value {
+			return 0
+		}
+		_, d := param_split(params[3 * k + 1])
+		if param_kwonly(params[3 * k + 1]) && d != 0 {
+			return 0
+		}
+	}
+	ret_kind: u8 = 0
+	#partial switch types[ft.a].kind {
+	case .Value: ret_kind = 1
+	case .None:  ret_kind = 2
+	case .Bool:  ret_kind = 3
+	case .Str:   ret_kind = 4
+	case .List:  ret_kind = 5
+	case .Dict:  ret_kind = 6
+	case .Tuple: ret_kind = 7
+	case .Int:   ret_kind = 8
+	case .Float: ret_kind = 9
+	case:        return 0
+	}
+	return (ret_kind << 4) | u8(arity)
+}
+
+// Pack parameter names as one comma-separated C string literal ("self,x") for __TEXT.__cstring deduplication.
+em_pack_pnames :: proc(params: []u32) -> string {
+	count := len(params) / 3
+	if count == 0 {
+		return "NULL"
+	}
+	sb := strings.builder_make(context.temp_allocator)
+	for k in 0 ..< count {
+		if k > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		strings.write_string(&sb, intern_get(params[3 * k]))
+	}
+	return emf_c_lit(strings.to_string(sb))
+}
+
 // Emit one `static rt_val <cname>__thunk(rt_val *args, int64_t nargs)` wrapper for a function or method.
 em_emit_thunk :: proc(cname: string, fn_node: u32, ft: Type, label: string) {
+	if em_direct_call_kind(fn_node, ft) != 0 {
+		return
+	}
 	ptypes := list_get(ft.b)
 	em_tmp = 0
 	em_ln("static rt_val ", cname, "__thunk(rt_val *args, int64_t nargs) {")
@@ -844,38 +890,69 @@ em_func_co_flags :: proc(flags: Node_Flags) -> int {
 }
 
 emf_init :: proc() {
-	for tm in ck_tmpls {
+	run := make([dynamic]int, 0, 64, context.temp_allocator)
+	flush_run :: proc(run: ^[dynamic]int, owner: int) {
+		if len(run^) == 0 {
+			return
+		}
+		em_init_switch(owner)
+		for ti in run^ {
+			tm := ck_tmpls[ti]
+			inst := ck_insts[tm.dyn_inst]
+			params := list_get(nodes[inst.node].b)
+			count := param_npos(params)
+			defaults := emf_param_defaults(inst.node)
+			first := count - defaults
+			for k in first ..< count {
+				_, def := param_split(params[3 * k + 1])
+				if nodes[def].kind == .Name {
+					continue
+				}
+				v := em_lower(def)
+				em_ln(inst.cname, fmt.tprintf("__dflt[%d] = ", k - first), em_box(v, nodes[def].type), ";")
+			}
+		}
+		em_ln("{")
+		em_ind += 1
+		em_ln(fmt.tprintf("static const rt_func_desc fdescs[%d] = {{", len(run^)))
+		em_ind += 1
+		for ti in run^ {
+			tm := ck_tmpls[ti]
+			inst := ck_insts[tm.dyn_inst]
+			params := list_get(nodes[inst.node].b)
+			count := param_npos(params)
+			defaults := emf_param_defaults(inst.node)
+			dflt := fmt.tprintf("%s__dflt", inst.cname) if defaults > 0 else "NULL"
+			pnames := em_pack_pnames(params)
+			sig := fmt.tprintf("&%s__sig", inst.cname) if em_sig_needed(params) else "NULL"
+			cf := em_func_co_flags(nodes[inst.node].flags)
+			ck := em_direct_call_kind(inst.node, types[symbols[inst.sym].type])
+			target := inst.cname if ck != 0 else fmt.tprintf("%s__thunk", inst.cname)
+			em_ln(fmt.tprintf("{{ &%s__fn, (rt_fn_ptr)%s, %s, %s, %s, %s, %d, %d, %d, %d }},",
+				inst.cname, target, emf_c_lit(display_qual(tm.name, "")), pnames, sig, dflt, count, defaults, cf, ck))
+		}
+		em_ind -= 1
+		em_ln("};")
+		em_mod_roots_owners[owner] = {}
+		em_ln(fmt.tprintf("rt_funcs_init(fdescs, %d, &canopy_m%d_roots);", len(run^), ld_tag(owner)))
+		em_ind -= 1
+		em_ln("}")
+		clear(run)
+	}
+	cur_owner := -1
+	for tm, ti in ck_tmpls {
 		if !emf_needs_record(tm) {
 			continue
 		}
-		inst := ck_insts[tm.dyn_inst]
-		em_init_switch(split_tag_owner(inst.cname))
-		params := list_get(nodes[inst.node].b)
-		total := len(params) / 3
-		count := param_npos(params)
-		defaults := emf_param_defaults(inst.node)
-		first := count - defaults
-		for k in first ..< count {
-			_, def := param_split(params[3 * k + 1])
-			if nodes[def].kind == .Name {
-				continue
-			}
-			v := em_lower(def)
-			em_ln(inst.cname, fmt.tprintf("__dflt[%d] = ", k - first), em_box(v, nodes[def].type), ";")
+		owner := split_tag_owner(ck_insts[tm.dyn_inst].cname)
+		if len(run) > 0 && owner != cur_owner {
+			flush_run(&run, cur_owner)
 		}
-		dflt := fmt.tprintf("%s__dflt", inst.cname) if defaults > 0 else "NULL"
-		pnames := fmt.tprintf("%s__pn", inst.cname) if total > 0 else "NULL"
-		if em_sig_needed(params) {
-			em_ln(inst.cname, "__fn = rt_func_new_sig(", inst.cname, "__thunk, ", emf_c_lit(display_qual(tm.name, "")),
-				fmt.tprintf(", %d, %d, ", count, defaults), dflt, ", ", pnames, ", &", inst.cname, "__sig);")
-		} else {
-			em_ln(inst.cname, "__fn = rt_func_new_pn(", inst.cname, "__thunk, ", emf_c_lit(display_qual(tm.name, "")),
-				fmt.tprintf(", %d, %d, ", count, defaults), dflt, ", ", pnames, ");")
-		}
-		if cf := em_func_co_flags(nodes[inst.node].flags); cf != 0 {
-			em_ln(inst.cname, fmt.tprintf("__fn->co_flags = %d;", cf))
-		}
-		em_emit_mod_dirty(split_tag_owner(inst.cname))
+		cur_owner = owner
+		append(&run, ti)
+	}
+	if len(run) > 0 {
+		flush_run(&run, cur_owner)
 	}
 	free_all(context.temp_allocator)
 }
@@ -5345,14 +5422,7 @@ emc_decl_class :: proc(cid: u32) {
 			continue
 		}
 		cn := emc_cnames[m]
-		count := len(list_get(nodes[cm.node].b)) / 3
-		names := emc_param_names(cm.node)
-		quoted := make([]string, count, context.temp_allocator)
-		for name, k in names {
-			quoted[k] = emf_c_lit(name)
-		}
 		em_ln("static rt_func *", cn, "__fn;")
-		em_ln("static const char *const ", cn, "__pn[] = { ", strings.join(quoted, ", ", context.temp_allocator), " };")
 		em_sig_decl(cn, list_get(nodes[cm.node].b))
 		defaults := emf_param_defaults(cm.node)
 		if defaults > 0 {
@@ -5412,7 +5482,6 @@ emc_thunks :: proc() {
 	}
 }
 
-// The `class` statement: create the rt_func record of every method and set the method slots of the class.
 emc_class_stmt :: proc(n: Node) {
 	ci := classes[n.c]
 	cls := emc_cls(n.c)
@@ -5430,13 +5499,7 @@ emc_class_stmt :: proc(n: Node) {
 	}
 	em_ln("{")
 	em_ind += 1
-	names := make([]string, len(slot_methods), context.temp_allocator)
-	for m, k in slot_methods {
-		names[k] = emf_c_lit(intern_get(cmethods[m].name))
-	}
-	em_ln("static const char *const names[] = { ", strings.join(names, ", ", context.temp_allocator), " };")
-	em_ln(fmt.tprintf("rt_val funcs[%d];", len(slot_methods)))
-	for m, k in slot_methods {
+	for m in slot_methods {
 		cm := cmethods[m]
 		cn := emc_cnames[m]
 		params := list_get(nodes[cm.node].b)
@@ -5450,21 +5513,29 @@ emc_class_stmt :: proc(n: Node) {
 			v := em_lower(def)
 			em_ln(cn, fmt.tprintf("__dflt[%d] = ", p - (count - defaults)), em_box(v, nodes[def].type), ";")
 		}
-		dflt := fmt.tprintf("%s__dflt", cn) if defaults > 0 else "NULL"
-		if em_sig_needed(params) {
-			em_ln(cn, "__fn = rt_func_new_sig(", cn, "__thunk, ", emf_c_lit(display_qual(cm.name, cls)),
-				fmt.tprintf(", %d, %d, ", count, defaults), dflt, ", ", cn, "__pn, &", cn, "__sig);")
-		} else {
-			em_ln(cn, "__fn = rt_func_new_pn(", cn, "__thunk, ", emf_c_lit(display_qual(cm.name, cls)),
-				fmt.tprintf(", %d, %d, ", count, defaults), dflt, ", ", cn, "__pn);")
-		}
-		if cf := em_func_co_flags(nodes[cm.node].flags); cf != 0 {
-			em_ln(cn, fmt.tprintf("__fn->co_flags = %d;", cf))
-		}
-		em_emit_mod_dirty(split_tag_owner(cn))
-		em_ln(fmt.tprintf("funcs[%d] = rt_val_func(", k), cn, "__fn);")
 	}
-	em_ln("rt_class_define(&cls_", cls, "_desc, names, funcs, ", fmt.tprintf("%d", len(slot_methods)), ");")
+	em_ln(fmt.tprintf("static const rt_func_desc mdescs[%d] = {{", len(slot_methods)))
+	em_ind += 1
+	for m in slot_methods {
+		cm := cmethods[m]
+		cn := emc_cnames[m]
+		params := list_get(nodes[cm.node].b)
+		count := param_npos(params)
+		defaults := emf_param_defaults(cm.node)
+		dflt := fmt.tprintf("%s__dflt", cn) if defaults > 0 else "NULL"
+		pnames := em_pack_pnames(params)
+		sig := fmt.tprintf("&%s__sig", cn) if em_sig_needed(params) else "NULL"
+		cf := em_func_co_flags(nodes[cm.node].flags)
+		ck := em_direct_call_kind(cm.node, types[symbols[cm.sym].type])
+		target := cn if ck != 0 else fmt.tprintf("%s__thunk", cn)
+		em_ln(fmt.tprintf("{{ &%s__fn, (rt_fn_ptr)%s, %s, %s, %s, %s, %d, %d, %d, %d }},",
+			cn, target, emf_c_lit(display_qual(cm.name, cls)), pnames, sig, dflt, count, defaults, cf, ck))
+	}
+	em_ind -= 1
+	em_ln("};")
+	mowner := split_tag_owner(emc_cnames[slot_methods[0]])
+	em_mod_roots_owners[mowner] = {}
+	em_ln(fmt.tprintf("rt_class_define_descs(&cls_%s_desc, mdescs, %d, &canopy_m%d_roots);", cls, len(slot_methods), ld_tag(mowner)))
 	em_ind -= 1
 	em_ln("}")
 }

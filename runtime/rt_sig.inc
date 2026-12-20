@@ -52,20 +52,23 @@ static _Noreturn void kw_unexpected(const rt_func *fn, const char *bad, int64_t 
     const char *name = fn->name ? fn->name : "?";
     int64_t nnamed = fn->nparams + (fn->sig ? fn->sig->nkwonly : 0);
     const char *best = NULL;
+    size_t best_len = 0;
     int64_t bestd = INT64_MAX;
     size_t nb = strlen(bad);
-    if (fn->pnames && nnamed - first < 750) {
+    if (rt_func_has_pnames(fn) && nnamed - first < 750) {
         for (int64_t i = first; i < nnamed; i++) {
-            const char *it = fn->pnames[i];
-            if (strcmp(it, bad) == 0) continue;
-            int64_t maxd = (int64_t)(nb + strlen(it) + 3) * 2 / 6;
+            const char *it;
+            size_t it_len;
+            if (!rt_func_pname_slice(fn, i, &it, &it_len)) break;
+            if (it_len == nb && memcmp(it, bad, nb) == 0) continue;
+            int64_t maxd = (int64_t)(nb + it_len + 3) * 2 / 6;
             if (bestd - 1 < maxd) maxd = bestd - 1;
-            int64_t d = kw_lev(bad, nb, it, strlen(it), maxd);
+            int64_t d = kw_lev(bad, nb, it, it_len, maxd);
             if (d > maxd) continue;
-            if (!best || d < bestd) { best = it; bestd = d; }
+            if (!best || d < bestd) { best = it; best_len = it_len; bestd = d; }
         }
     }
-    if (best) rt_fail_fmt("TypeError", "%s() got an unexpected keyword argument '%s'. Did you mean '%s'?", name, bad, best);
+    if (best) rt_fail_fmt("TypeError", "%s() got an unexpected keyword argument '%s'. Did you mean '%.*s'?", name, bad, (int)best_len, best);
     rt_fail_fmt("TypeError", "%s() got an unexpected keyword argument '%s'", name, bad);
 }
 
@@ -96,7 +99,7 @@ static rt_val *bind_sig(const rt_func *fn, rt_val *pos, int64_t npos, const char
     const int64_t np = fn->nparams, nko = sg->nkwonly, nnamed = np + nko;
     const int64_t total = nnamed + (sg->varargs ? 1 : 0) + (sg->varkw ? 1 : 0);
     const char *name = fn->name ? fn->name : "?";
-    if (nkw > 0 && !fn->pnames) rt_fail_fmt("TypeError", "%s() takes no keyword arguments", name);
+    if (nkw > 0 && !rt_func_has_pnames(fn)) rt_fail_fmt("TypeError", "%s() takes no keyword arguments", name);
     rt_val *full = (sbuf && total <= scap) ? sbuf : rt_alloc_kind((size_t)(total > 0 ? total : 1) * sizeof(rt_val), RT_GCK_VALS);
     bool set_buf[32];
     bool *set = nnamed <= 32 ? set_buf : rt_alloc_atomic((size_t)nnamed);
@@ -114,24 +117,21 @@ static rt_val *bind_sig(const rt_func *fn, rt_val *pos, int64_t npos, const char
     if (kwd) full[slot] = rt_val_dict(kwd);
     if (full != sbuf) rt_gc_wb_range(full, (size_t)total * sizeof(rt_val));
     for (int64_t j = 0; j < nkw; j++) {
-        int64_t idx = -1;
-        for (int64_t i = sg->nposonly; i < nnamed; i++) if (strcmp(fn->pnames[i], kn[j]) == 0) { idx = i; break; }
+        int64_t idx = rt_func_pname_find(fn, sg->nposonly, nnamed, kn[j]);
         if (idx < 0) {
             if (kwd) { rt_dict_set(kwd, cstr_val(kn[j]), kv[j]); continue; }
             bool posonly_hit = false;
             for (int64_t j2 = 0; j2 < nkw && !posonly_hit; j2++)
-                for (int64_t i = 0; i < sg->nposonly; i++) if (strcmp(fn->pnames[i], kn[j2]) == 0) { posonly_hit = true; break; }
+                if (rt_func_pname_find(fn, 0, sg->nposonly, kn[j2]) >= 0) { posonly_hit = true; break; }
             if (posonly_hit) {
                 size_t mark = g_sb.len;
                 int k = 0;
                 sb_puts(name);
                 sb_puts("() got some positional-only arguments passed as keyword arguments: '");
                 for (int64_t j2 = 0; j2 < nkw; j2++) {
-                    for (int64_t i = 0; i < sg->nposonly; i++) {
-                        if (strcmp(fn->pnames[i], kn[j2]) != 0) continue;
+                    if (rt_func_pname_find(fn, 0, sg->nposonly, kn[j2]) >= 0) {
                         if (k++) sb_puts(", ");
                         sb_puts(kn[j2]);
-                        break;
                     }
                 }
                 sb_putc('\'');
@@ -165,7 +165,10 @@ static rt_val *bind_sig(const rt_func *fn, rt_val *pos, int64_t npos, const char
             if (set[np + i] || (sg->kwhasdef && sg->kwhasdef[i])) continue;
             if (k > 0) sb_puts(miss == 2 ? " and " : k == miss - 1 ? ", and " : ", ");
             sb_putc('\'');
-            sb_puts(fn->pnames[np + i]);
+            const char *pn;
+            size_t pl;
+            if (rt_func_pname_slice(fn, np + i, &pn, &pl)) sb_put(pn, pl);
+            else sb_putc('?');
             sb_putc('\'');
             k++;
         }

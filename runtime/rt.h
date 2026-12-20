@@ -762,7 +762,8 @@ typedef struct rt_sig {
     const rt_val *kwvals;
 } rt_sig;
 #define RT_FUNC_NOBIND 2
-struct rt_func { rt_val (*fn)(rt_val *args, int64_t nargs); const char *name; int64_t nparams, ndefaults; rt_val *defaults; const char *const *pnames; rt_val env; int has_env; const rt_sig *sig; int32_t co_flags; };
+typedef void (*rt_fn_ptr)(void);
+struct rt_func { rt_val (*fn)(rt_val *args, int64_t nargs); const char *name; int64_t nparams, ndefaults; rt_val *defaults; const char *const *pnames; rt_val env; int has_env; const rt_sig *sig; int32_t co_flags; const char *pnames_packed; uint8_t call_kind; };
 struct rt_bound { rt_val self; rt_val fn; };                           /* o.m as a value; calling it calls fn with self prepended */
 #define RT_IT_BYTES 32              /* bytes / bytearray / memoryview: u.by, pos = the next index (live for a bytearray) */
 
@@ -1567,6 +1568,20 @@ void rt_gc_cic_dirty(rt_call_ic *ic);
 void rt_gc_sic_dirty(rt_setattr_ic *ic);
 
 /* ---------- function values and calls ---------- */
+typedef struct {
+    rt_func **dst;
+    rt_fn_ptr fn;
+    const char *name;
+    const char *pnames_packed;
+    const rt_sig *sig;
+    rt_val *defaults;
+    int16_t nparams;
+    int16_t ndefaults;
+    uint16_t co_flags;
+    uint8_t call_kind;
+} rt_func_desc;
+void rt_funcs_init(const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots);
+void rt_class_define_descs(rt_class *c, const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots);
 rt_func *rt_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults);
 rt_func *rt_func_new_pn(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults, const char *const *pnames);
 rt_func *rt_func_new_sig(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults, const char *const *pnames, const rt_sig *sig);

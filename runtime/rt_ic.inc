@@ -18,13 +18,13 @@ static inline rt_val call_ic_dispatch(rt_val recv, const rt_class *c, const rt_c
     const rt_func *fn = e->fn;
     switch (e->kind) {
     case RT_CIC_DIRECT:
-        if (nargs == 0 && fn->nparams == 1) return fn->fn(&recv, 1);
+        if (nargs == 0 && fn->nparams == 1) return rt_func_dispatch(fn, &recv, 1);
         if (fn->nparams == nargs + 1) {
             rt_val sbuf[16];
             rt_val *av = nargs < 16 ? sbuf : rt_alloc((size_t)(nargs + 1) * sizeof(rt_val));
             av[0] = recv;
             for (int64_t i = 0; i < nargs; i++) av[i + 1] = args[i];
-            return fn->fn(av, nargs + 1);
+            return rt_func_dispatch(fn, av, nargs + 1);
         }
         /* fall through */
     case RT_CIC_FUNC: {
@@ -146,12 +146,12 @@ static rt_val rt_val_getattr_ic_mt(rt_val o, const rt_name *name, rt_attr_ic *ic
                     default: break;
                     }
                 } else if ((uint32_t)(e->ep_shape >> 32) == ep) {
-                    if (e->kind == RT_AIC_PROPERTY) { rt_obj_unlock(ob); return rt_val_func_ptr(e->val)->fn(&o, 1); }
+                    if (e->kind == RT_AIC_PROPERTY) { rt_obj_unlock(ob); return rt_func_dispatch(rt_val_func_ptr(e->val), &o, 1); }
                     if (e->kind == RT_AIC_PROPERTY_ENV) {
                         const rt_func *fn = rt_val_func_ptr(e->val);
                         rt_obj_unlock(ob);
                         rt_val av[2] = { fn->env, o };
-                        return fn->fn(av, 2);
+                        return rt_func_dispatch(fn, av, 2);
                     }
                     if (e->kind == RT_AIC_PROPERTY_CALL) { rt_obj_unlock(ob); return call_func(rt_val_func_ptr(e->val), &o, 1); }
                 }
@@ -181,8 +181,8 @@ static rt_val rt_val_getattr_ic_mt(rt_val o, const rt_name *name, rt_attr_ic *ic
                     ic->e[0].next = (uint8_t)((slot + 1) & 3);
                     rt_gc_aic_dirty(ic);
                     rt_ic_write_end(ic);
-                    if (pkind == RT_AIC_PROPERTY) return fget->fn(&o, 1);
-                    if (pkind == RT_AIC_PROPERTY_ENV) { rt_val av[2] = { fget->env, o }; return fget->fn(av, 2); }
+                    if (pkind == RT_AIC_PROPERTY) return rt_func_dispatch(fget, &o, 1);
+                    if (pkind == RT_AIC_PROPERTY_ENV) { rt_val av[2] = { fget->env, o }; return rt_func_dispatch(fget, av, 2); }
                     return call_func(fget, &o, 1);
                 }
             } else {
@@ -354,11 +354,11 @@ rt_val rt_val_getattr_ic(rt_val o, const rt_name *name, rt_attr_ic *ic)
                 }
             } else if ((uint32_t)(e0->ep_shape >> 32) == ep) {
                 uint8_t k0 = e0->kind;
-                if (k0 == RT_AIC_PROPERTY) return rt_val_func_ptr(e0->val)->fn(&o, 1);
+                if (k0 == RT_AIC_PROPERTY) return rt_func_dispatch(rt_val_func_ptr(e0->val), &o, 1);
                 if (k0 == RT_AIC_PROPERTY_ENV) {
                     const rt_func *fn = rt_val_func_ptr(e0->val);
                     rt_val av[2] = { fn->env, o };
-                    return fn->fn(av, 2);
+                    return rt_func_dispatch(fn, av, 2);
                 }
                 if (k0 == RT_AIC_PROPERTY_CALL) return call_func(rt_val_func_ptr(e0->val), &o, 1);
             }
@@ -384,11 +384,11 @@ rt_val rt_val_getattr_ic(rt_val o, const rt_name *name, rt_attr_ic *ic)
             default: break;
             }
         } else if ((uint32_t)(e->ep_shape >> 32) == ep) {
-            if (e->kind == RT_AIC_PROPERTY) return rt_val_func_ptr(e->val)->fn(&o, 1);
+            if (e->kind == RT_AIC_PROPERTY) return rt_func_dispatch(rt_val_func_ptr(e->val), &o, 1);
             if (e->kind == RT_AIC_PROPERTY_ENV) {
                 const rt_func *fn = rt_val_func_ptr(e->val);
                 rt_val av[2] = { fn->env, o };
-                return fn->fn(av, 2);
+                return rt_func_dispatch(fn, av, 2);
             }
             if (e->kind == RT_AIC_PROPERTY_CALL) return call_func(rt_val_func_ptr(e->val), &o, 1);
         }
@@ -414,10 +414,10 @@ rt_val rt_val_getattr_ic(rt_val o, const rt_name *name, rt_attr_ic *ic)
                     ne->offset = 0; ne->present_offset = -1;
                     ic->e[0].next = (uint8_t)((slot + 1) & 3);
                     rt_gc_aic_dirty(ic);
-                    if (pkind == RT_AIC_PROPERTY) return fget->fn(&o, 1);
+                    if (pkind == RT_AIC_PROPERTY) return rt_func_dispatch(fget, &o, 1);
                     if (pkind == RT_AIC_PROPERTY_ENV) {
                         rt_val av[2] = { fget->env, o };
-                        return fget->fn(av, 2);
+                        return rt_func_dispatch(fget, av, 2);
                     }
                     return call_func(fget, &o, 1);
                 }
