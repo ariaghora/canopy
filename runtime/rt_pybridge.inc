@@ -56,6 +56,38 @@ typedef struct {
     pyb_cb_root *root;
 } CanopyCallableObject;
 
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+    pyb_cb_root *root;
+} CanopyInstObject;
+
+typedef struct pyb_cls_cache_ent {
+    rt_class *cls;
+    PyObject *py_type;
+} pyb_cls_cache_ent;
+
+static pyb_cls_cache_ent *pyb_cls_cache;
+static size_t pyb_cls_cache_len;
+static size_t pyb_cls_cache_cap;
+
+/* Per-call container identity map (guarded by GIL; saved/cleared across callback releases).
+ * Preserves dict/list/object identity across CPython calls (e.g. pydantic_core._schema_gather). */
+typedef struct pyb_alias_ent {
+    void *rt_ptr;
+    PyObject *py_obj;
+    rt_val orig;
+} pyb_alias_ent;
+
+typedef struct pyb_alias_ctx {
+    struct pyb_alias_ctx *prev;
+    pyb_alias_ent *ents;
+    size_t len;
+    size_t cap;
+} pyb_alias_ctx;
+
+static pyb_alias_ctx *pyb_cur_alias;
+
 /* ---------- configuration & lazy initialization state ---------- */
 
 static int pyb_inited;
@@ -68,6 +100,8 @@ static int64_t pyb_cfg_npaths;
 
 static const rt_pybridge_ops_t pyb_ops_table;
 static PyTypeObject CanopyCallableType;
+static PyTypeObject CanopyMetaType;
+static PyTypeObject CanopyInstType;
 
 static rt_val pyb_py_to_rt(PyObject *obj, int depth);
 static PyObject *pyb_rt_to_py(rt_val v, int depth);
@@ -267,10 +301,101 @@ static PyObject *pyb_exc_class_for_name(const char *name)
     return PyExc_RuntimeError;
 }
 
+static pyb_cb_root *pyb_cb_root_new(rt_val fn)
+{
+    pyb_cb_root *r = (pyb_cb_root *)malloc(sizeof *r);
+    if (!r) return NULL;
+    r->fn = fn;
+    PYB_LOCK(pyb_list_mu);
+    r->prev = NULL;
+    r->next = pyb_cb_head;
+    if (pyb_cb_head) pyb_cb_head->prev = r;
+    pyb_cb_head = r;
+    PYB_UNLOCK(pyb_list_mu);
+    return r;
+}
+
+static void pyb_cb_root_free(pyb_cb_root *r)
+{
+    if (!r) return;
+    PYB_LOCK(pyb_list_mu);
+    if (r->prev) r->prev->next = r->next;
+    else pyb_cb_head = r->next;
+    if (r->next) r->next->prev = r->prev;
+    PYB_UNLOCK(pyb_list_mu);
+    free(r);
+}
+
+static void pyb_alias_push(pyb_alias_ctx *ctx)
+{
+    ctx->prev = pyb_cur_alias;
+    ctx->ents = NULL;
+    ctx->len = 0;
+    ctx->cap = 0;
+    pyb_cur_alias = ctx;
+}
+
+static void pyb_alias_pop(pyb_alias_ctx *ctx)
+{
+    pyb_cur_alias = ctx->prev;
+    free(ctx->ents);
+    ctx->ents = NULL;
+    ctx->len = 0;
+    ctx->cap = 0;
+}
+
+static PyObject *pyb_alias_find_rt(void *rt_ptr)
+{
+    if (!pyb_cur_alias || !rt_ptr) return NULL;
+    for (size_t i = 0; i < pyb_cur_alias->len; i++) {
+        if (pyb_cur_alias->ents[i].rt_ptr == rt_ptr) {
+            PyObject *o = pyb_cur_alias->ents[i].py_obj;
+            Py_INCREF(o);
+            return o;
+        }
+    }
+    return NULL;
+}
+
+static void pyb_alias_record(void *rt_ptr, PyObject *py_obj, rt_val orig)
+{
+    if (!pyb_cur_alias || !rt_ptr || !py_obj) return;
+    if (pyb_cur_alias->len >= pyb_cur_alias->cap) {
+        size_t ncap = pyb_cur_alias->cap ? pyb_cur_alias->cap * 2 : 16;
+        pyb_alias_ent *ne = (pyb_alias_ent *)realloc(pyb_cur_alias->ents, ncap * sizeof *ne);
+        if (!ne) return;
+        pyb_cur_alias->ents = ne;
+        pyb_cur_alias->cap = ncap;
+    }
+    pyb_cur_alias->ents[pyb_cur_alias->len].rt_ptr = rt_ptr;
+    pyb_cur_alias->ents[pyb_cur_alias->len].py_obj = py_obj;
+    pyb_cur_alias->ents[pyb_cur_alias->len].orig = orig;
+    pyb_cur_alias->len++;
+}
+
+static int pyb_alias_find_py(PyObject *py_obj, rt_val *out)
+{
+    if (!pyb_cur_alias || !py_obj) return 0;
+    for (size_t i = 0; i < pyb_cur_alias->len; i++) {
+        if (pyb_cur_alias->ents[i].py_obj == py_obj) {
+            *out = pyb_cur_alias->ents[i].orig;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static PyObject *pyb_call_rt_val(rt_val fn, PyObject *args, PyObject *kwargs);
+
 static PyObject *pyb_cb_call(PyObject *self_obj, PyObject *args, PyObject *kwargs)
 {
     CanopyCallableObject *self = (CanopyCallableObject *)self_obj;
     rt_val fn = self->root ? self->root->fn : rt_val_none();
+    return pyb_call_rt_val(fn, args, kwargs);
+}
+
+static PyObject *pyb_call_rt_val(rt_val fn, PyObject *args, PyObject *kwargs)
+{
     Py_ssize_t npos = PyTuple_GET_SIZE(args);
     rt_val pbuf[16];
     rt_val *cpos = npos <= 16 ? pbuf : (rt_val *)rt_alloc((size_t)npos * sizeof(rt_val));
@@ -298,6 +423,8 @@ static PyObject *pyb_cb_call(PyObject *self_obj, PyObject *args, PyObject *kwarg
 
     /* Release the GIL while executing native Canopy callback code so re-entrant
      * bridge calls and concurrent Canopy threads never deadlock. */
+    pyb_alias_ctx *saved_alias = pyb_cur_alias;
+    pyb_cur_alias = NULL;
     PyThreadState *saved = PyEval_SaveThread();
     rt_val res = rt_val_none();
     rt_val caught = rt_val_none();
@@ -313,6 +440,7 @@ static PyObject *pyb_cb_call(PyObject *self_obj, PyObject *args, PyObject *kwarg
         had_exc = 1;
     }
     PyEval_RestoreThread(saved);
+    pyb_cur_alias = saved_alias;
 
     if (had_exc) {
         /* If this Canopy exception originated from Python, re-raise the original Python exception. */
@@ -352,20 +480,281 @@ static PyObject *pyb_make_callback_proxy(rt_val fn)
 {
     CanopyCallableObject *obj = PyObject_New(CanopyCallableObject, &CanopyCallableType);
     if (!obj) return NULL;
-    pyb_cb_root *r = (pyb_cb_root *)malloc(sizeof *r);
+    pyb_cb_root *r = pyb_cb_root_new(fn);
     if (!r) {
         Py_DECREF(obj);
         return PyErr_NoMemory();
     }
-    r->fn = fn;
-    PYB_LOCK(pyb_list_mu);
-    r->prev = NULL;
-    r->next = pyb_cb_head;
-    if (pyb_cb_head) pyb_cb_head->prev = r;
-    pyb_cb_head = r;
-    PYB_UNLOCK(pyb_list_mu);
     obj->root = r;
     return (PyObject *)obj;
+}
+
+static rt_class *pyb_cls_cache_find_py(PyObject *py_type)
+{
+    for (size_t i = 0; i < pyb_cls_cache_len; i++) {
+        if (pyb_cls_cache[i].py_type == py_type) return pyb_cls_cache[i].cls;
+    }
+    return NULL;
+}
+
+static PyObject *pyb_cls_cache_find_rt(rt_class *c)
+{
+    for (size_t i = 0; i < pyb_cls_cache_len; i++) {
+        if (pyb_cls_cache[i].cls == c) return pyb_cls_cache[i].py_type;
+    }
+    return NULL;
+}
+
+static PyObject *pyb_meta_call(PyObject *self_obj, PyObject *args, PyObject *kwargs)
+{
+    rt_class *c = pyb_cls_cache_find_py(self_obj);
+    if (c) return pyb_call_rt_val(rt_val_class(c), args, kwargs);
+    return PyType_Type.tp_call(self_obj, args, kwargs);
+}
+
+static PyObject *pyb_meta_getattro(PyObject *self_obj, PyObject *name)
+{
+    PyObject *res = PyType_Type.tp_getattro(self_obj, name);
+    if (res || !PyErr_ExceptionMatches(PyExc_AttributeError)) return res;
+    rt_class *c = pyb_cls_cache_find_py(self_obj);
+    if (!c) return NULL;
+    Py_ssize_t klen = 0;
+    const char *ks = PyUnicode_AsUTF8AndSize(name, &klen);
+    if (!ks) return NULL;
+    PyErr_Clear();
+    rt_str kcopy = pyb_copy_str(ks, (int64_t)klen);
+    const rt_name *nm = rt_name_intern(kcopy);
+    rt_val miss = rt_val_dummy();
+    rt_val out = miss;
+    int had_exc = 0;
+    rt_val caught = rt_val_none();
+    pyb_alias_ctx *saved_alias = pyb_cur_alias;
+    pyb_cur_alias = NULL;
+    PyThreadState *saved = PyEval_SaveThread();
+    rt_try t;
+    rt_try_push(&t);
+    if (RT_SETJMP(t.jb) == 0) {
+        out = rt_val_getattr_default(rt_val_class(c), nm, miss);
+        rt_try_pop(&t);
+    } else {
+        caught = rt_try_caught(&t);
+        had_exc = 1;
+    }
+    PyEval_RestoreThread(saved);
+    pyb_cur_alias = saved_alias;
+    if (had_exc) {
+        const char *ename = rt_val_is_obj(caught) && rt_val_obj_ptr(caught)->cls ? rt_val_obj_ptr(caught)->cls->name : "RuntimeError";
+        rt_str emsg = rt_val_to_str(caught);
+        PyObject *pe = pyb_exc_class_for_name(ename);
+        PyObject *ps = PyUnicode_FromStringAndSize(emsg.p ? emsg.p : "", (Py_ssize_t)emsg.len);
+        if (ps) { PyErr_SetObject(pe, ps); Py_DECREF(ps); } else { PyErr_SetString(pe, ""); }
+        return NULL;
+    }
+    if (rt_val_is_dummy(out)) {
+        PyErr_Format(PyExc_AttributeError, "type object '%s' has no attribute '%U'", c->name ? c->name : "CanopyClass", name);
+        return NULL;
+    }
+    return pyb_rt_to_py(out, 0);
+}
+
+static void pyb_inst_dealloc(PyObject *self_obj)
+{
+    CanopyInstObject *self = (CanopyInstObject *)self_obj;
+    Py_XDECREF(self->dict);
+    self->dict = NULL;
+    pyb_cb_root_free(self->root);
+    self->root = NULL;
+    Py_TYPE(self_obj)->tp_free(self_obj);
+}
+
+static PyObject *pyb_inst_call(PyObject *self_obj, PyObject *args, PyObject *kwargs)
+{
+    CanopyInstObject *self = (CanopyInstObject *)self_obj;
+    if (self->root) return pyb_call_rt_val(self->root->fn, args, kwargs);
+    PyErr_Format(PyExc_TypeError, "'%s' object is not callable", Py_TYPE(self_obj)->tp_name);
+    return NULL;
+}
+
+static PyObject *pyb_inst_getattro(PyObject *self_obj, PyObject *name)
+{
+    PyObject *res = PyObject_GenericGetAttr(self_obj, name);
+    if (res || !PyErr_ExceptionMatches(PyExc_AttributeError)) return res;
+    CanopyInstObject *self = (CanopyInstObject *)self_obj;
+    if (!self->root) return NULL;
+    Py_ssize_t klen = 0;
+    const char *ks = PyUnicode_AsUTF8AndSize(name, &klen);
+    if (!ks) return NULL;
+    PyErr_Clear();
+    rt_str kcopy = pyb_copy_str(ks, (int64_t)klen);
+    const rt_name *nm = rt_name_intern(kcopy);
+    rt_val miss = rt_val_dummy();
+    rt_val out = miss;
+    int had_exc = 0;
+    rt_val caught = rt_val_none();
+    pyb_alias_ctx *saved_alias = pyb_cur_alias;
+    pyb_cur_alias = NULL;
+    PyThreadState *saved = PyEval_SaveThread();
+    rt_try t;
+    rt_try_push(&t);
+    if (RT_SETJMP(t.jb) == 0) {
+        out = rt_val_getattr_default(self->root->fn, nm, miss);
+        rt_try_pop(&t);
+    } else {
+        caught = rt_try_caught(&t);
+        had_exc = 1;
+    }
+    PyEval_RestoreThread(saved);
+    pyb_cur_alias = saved_alias;
+    if (had_exc) {
+        const char *ename = rt_val_is_obj(caught) && rt_val_obj_ptr(caught)->cls ? rt_val_obj_ptr(caught)->cls->name : "RuntimeError";
+        rt_str emsg = rt_val_to_str(caught);
+        PyObject *pe = pyb_exc_class_for_name(ename);
+        PyObject *ps = PyUnicode_FromStringAndSize(emsg.p ? emsg.p : "", (Py_ssize_t)emsg.len);
+        if (ps) { PyErr_SetObject(pe, ps); Py_DECREF(ps); } else { PyErr_SetString(pe, ""); }
+        return NULL;
+    }
+    if (rt_val_is_dummy(out)) {
+        PyErr_Format(PyExc_AttributeError, "'%s' object has no attribute '%U'", Py_TYPE(self_obj)->tp_name, name);
+        return NULL;
+    }
+    return pyb_rt_to_py(out, 0);
+}
+
+static PyObject *pyb_inst_repr(PyObject *self_obj)
+{
+    CanopyInstObject *self = (CanopyInstObject *)self_obj;
+    if (!self->root) return PyBaseObject_Type.tp_repr(self_obj);
+    pyb_alias_ctx *saved_alias = pyb_cur_alias;
+    pyb_cur_alias = NULL;
+    PyThreadState *saved = PyEval_SaveThread();
+    rt_str rs = rt_val_repr(self->root->fn);
+    PyEval_RestoreThread(saved);
+    pyb_cur_alias = saved_alias;
+    return PyUnicode_FromStringAndSize(rs.p ? rs.p : "", (Py_ssize_t)rs.len);
+}
+
+static PyTypeObject CanopyMetaType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "canopy.ClassMetaProxy",
+    .tp_call = pyb_meta_call,
+    .tp_getattro = pyb_meta_getattro,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+};
+
+static PyTypeObject CanopyInstType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "canopy.ObjectProxy",
+    .tp_basicsize = sizeof(CanopyInstObject),
+    .tp_dealloc = pyb_inst_dealloc,
+    .tp_repr = pyb_inst_repr,
+    .tp_call = pyb_inst_call,
+    .tp_getattro = pyb_inst_getattro,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_dictoffset = (Py_ssize_t)offsetof(CanopyInstObject, dict),
+};
+
+static PyObject *pyb_make_class_proxy(rt_class *c, int depth)
+{
+    PyObject *existing = pyb_cls_cache_find_rt(c);
+    if (existing) {
+        Py_INCREF(existing);
+        return existing;
+    }
+    PyObject *base = NULL;
+    if (depth < 16 && c->nbases > 0 && c->bases && c->bases[0] && !rt_class_is_builtin(c->bases[0]) && c->bases[0] != c) {
+        base = pyb_make_class_proxy(c->bases[0], depth + 1);
+        if (!base) return NULL;
+    } else {
+        base = (PyObject *)&CanopyInstType;
+        Py_INCREF(base);
+    }
+    PyObject *py_name = PyUnicode_FromString(c->name ? c->name : "CanopyClass");
+    PyObject *bases = PyTuple_Pack(1, base);
+    Py_DECREF(base);
+    PyObject *ns = PyDict_New();
+    if (!py_name || !bases || !ns) {
+        Py_XDECREF(py_name);
+        Py_XDECREF(bases);
+        Py_XDECREF(ns);
+        return NULL;
+    }
+    if (c->qual) {
+        PyObject *pq = PyUnicode_FromString(c->qual);
+        if (pq) { PyDict_SetItemString(ns, "__qualname__", pq); Py_DECREF(pq); }
+    }
+    PyObject *args3 = PyTuple_Pack(3, py_name, bases, ns);
+    Py_DECREF(py_name);
+    Py_DECREF(bases);
+    Py_DECREF(ns);
+    if (!args3) return NULL;
+    PyObject *py_cls = PyType_Type.tp_call((PyObject *)&CanopyMetaType, args3, NULL);
+    Py_DECREF(args3);
+    if (!py_cls) return NULL;
+    if (pyb_cls_cache_len >= pyb_cls_cache_cap) {
+        size_t ncap = pyb_cls_cache_cap ? pyb_cls_cache_cap * 2 : 32;
+        pyb_cls_cache_ent *nc = (pyb_cls_cache_ent *)realloc(pyb_cls_cache, ncap * sizeof *nc);
+        if (!nc) { Py_DECREF(py_cls); return PyErr_NoMemory(); }
+        pyb_cls_cache = nc;
+        pyb_cls_cache_cap = ncap;
+    }
+    pyb_cls_cache[pyb_cls_cache_len].cls = c;
+    pyb_cls_cache[pyb_cls_cache_len].py_type = py_cls;
+    pyb_cls_cache_len++;
+    Py_INCREF(py_cls);
+    return py_cls;
+}
+
+static PyObject *pyb_make_inst_proxy(rt_val v, int depth)
+{
+    rt_obj *o = rt_val_obj_ptr(v);
+    PyObject *aliased = pyb_alias_find_rt(o);
+    if (aliased) return aliased;
+    PyObject *py_type = pyb_make_class_proxy(o->cls, 0);
+    if (!py_type) return NULL;
+    CanopyInstObject *inst = (CanopyInstObject *)PyType_GenericAlloc((PyTypeObject *)py_type, 0);
+    Py_DECREF(py_type);
+    if (!inst) return NULL;
+    inst->root = pyb_cb_root_new(v);
+    if (!inst->root) { Py_DECREF(inst); return PyErr_NoMemory(); }
+    pyb_alias_record(o, (PyObject *)inst, v);
+    inst->dict = PyDict_New();
+    if (!inst->dict) { Py_DECREF(inst); return NULL; }
+    pyb_alias_ctx *saved_alias = pyb_cur_alias;
+    pyb_cur_alias = NULL;
+    PyThreadState *saved = PyEval_SaveThread();
+    rt_val dv = rt_val_getattr_default(v, rt_wk(RT_WK_DICT), rt_val_none());
+    rt_val pfs = rt_val_dummy(), pex = rt_val_dummy(), ppr = rt_val_dummy();
+    (void)rt_obj_extra_get(o, rt_name_c("__pydantic_fields_set__"), &pfs);
+    (void)rt_obj_extra_get(o, rt_name_c("__pydantic_extra__"), &pex);
+    (void)rt_obj_extra_get(o, rt_name_c("__pydantic_private__"), &ppr);
+    PyEval_RestoreThread(saved);
+    pyb_cur_alias = saved_alias;
+    if (rt_val_is_dict(dv)) {
+        rt_dict *d = rt_val_dict_ptr(dv);
+        for (int64_t i = 0; i < d->nent; i++) {
+            if (rt_val_is_dummy(d->ent[i].key) || !rt_val_is_str(d->ent[i].key)) continue;
+            const rt_str *ks = rt_val_str_ptr(d->ent[i].key);
+            PyObject *pk = PyUnicode_FromStringAndSize(ks->p ? ks->p : "", (Py_ssize_t)ks->len);
+            if (!pk) { Py_DECREF(inst); return NULL; }
+            PyObject *pv = pyb_rt_to_py(d->ent[i].value, depth + 1);
+            if (!pv) { Py_DECREF(pk); Py_DECREF(inst); return NULL; }
+            int rc = PyDict_SetItem(inst->dict, pk, pv);
+            Py_DECREF(pk);
+            Py_DECREF(pv);
+            if (rc < 0) { Py_DECREF(inst); return NULL; }
+        }
+    }
+    static const char *const pslots[3] = { "__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__" };
+    rt_val pvals[3] = { pfs, pex, ppr };
+    for (int i = 0; i < 3; i++) {
+        if (rt_val_is_dummy(pvals[i])) continue;
+        PyObject *pv = pyb_rt_to_py(pvals[i], depth + 1);
+        if (!pv) { Py_DECREF(inst); return NULL; }
+        int rc = PyDict_SetItemString(inst->dict, pslots[i], pv);
+        Py_DECREF(pv);
+        if (rc < 0) { Py_DECREF(inst); return NULL; }
+    }
+    return (PyObject *)inst;
 }
 
 /* ---------- exception bridging (CPython PyErr -> Canopy rt_raise_val) ---------- */
@@ -584,6 +973,14 @@ static void pyb_ensure_init(void)
         if (PyType_Ready(&CanopyCallableType) < 0) {
             PyErr_Clear();
         }
+        CanopyMetaType.tp_base = &PyType_Type;
+        if (PyType_Ready(&CanopyMetaType) < 0) {
+            PyErr_Clear();
+        }
+        CanopyInstType.tp_new = PyType_GenericNew;
+        if (PyType_Ready(&CanopyInstType) < 0) {
+            PyErr_Clear();
+        }
         /* Append any discovered search paths / site-packages not already on sys.path. */
         if (pyb_cfg_paths && pyb_cfg_npaths > 0) {
             PyObject *sys_path = PySys_GetObject("path");
@@ -707,8 +1104,11 @@ static PyObject *pyb_rt_to_py(rt_val v, int depth)
     }
     case RT_T_LIST: {
         rt_list *l = rt_val_list_ptr(v);
+        PyObject *aliased = pyb_alias_find_rt(l);
+        if (aliased) return aliased;
         PyObject *pl = PyList_New((Py_ssize_t)l->len);
         if (!pl) return NULL;
+        pyb_alias_record(l, pl, v);
         if (l->kind == RT_LIST_INT) {
             for (int64_t i = 0; i < l->len; i++) {
                 PyObject *it = PyLong_FromLongLong((long long)l->u.i[i]);
@@ -737,8 +1137,11 @@ static PyObject *pyb_rt_to_py(rt_val v, int depth)
     }
     case RT_T_DICT: {
         rt_dict *d = rt_val_dict_ptr(v);
+        PyObject *aliased = pyb_alias_find_rt(d);
+        if (aliased) return aliased;
         PyObject *pd = PyDict_New();
         if (!pd) return NULL;
+        pyb_alias_record(d, pd, v);
         for (int64_t i = 0; i < d->nent; i++) {
             if (rt_val_is_dummy(d->ent[i].key)) continue;
             PyObject *pk = pyb_rt_to_py(d->ent[i].key, depth + 1);
@@ -810,12 +1213,15 @@ static PyObject *pyb_rt_to_py(rt_val v, int depth)
             Py_INCREF(pe);
             return pe;
         }
+        if (rt_val_obj_ptr(v)->cls && !rt_class_is_builtin(rt_val_obj_ptr(v)->cls)) {
+            return pyb_make_inst_proxy(v, depth);
+        }
         return pyb_make_callback_proxy(v);
     }
     case RT_T_CLASS: {
         PyObject *bt = pyb_builtin_class_to_py(rt_val_class_ptr(v));
         if (bt) { Py_INCREF(bt); return bt; }
-        return pyb_make_callback_proxy(v);
+        return pyb_make_class_proxy(rt_val_class_ptr(v), 0);
     }
     case RT_T_FUNC:
     case RT_T_BOUND:
@@ -881,6 +1287,35 @@ static rt_val pyb_py_to_rt(PyObject *obj, int depth)
         CanopyCallableObject *cb = (CanopyCallableObject *)obj;
         return cb->root ? cb->root->fn : rt_val_none();
     }
+    if (PyType_Check(obj)) {
+        rt_class *c = pyb_cls_cache_find_py(obj);
+        if (c) return rt_val_class(c);
+    }
+    if (PyObject_TypeCheck(obj, &CanopyInstType)) {
+        CanopyInstObject *inst = (CanopyInstObject *)obj;
+        if (inst->root) return inst->root->fn;
+        rt_class *c = pyb_cls_cache_find_py((PyObject *)Py_TYPE(obj));
+        if (c) {
+            (void)rt_class_is_subclass(c, &rt_type_object);
+            rt_obj *ro = rt_obj_new(c, c->size ? c->size : sizeof(rt_obj));
+            rt_val rv = rt_val_obj(ro);
+            inst->root = pyb_cb_root_new(rv);
+            if (inst->dict && PyDict_Check(inst->dict)) {
+                PyObject *k, *v;
+                Py_ssize_t pos = 0;
+                while (PyDict_Next(inst->dict, &pos, &k, &v)) {
+                    Py_ssize_t klen = 0;
+                    const char *ks = PyUnicode_AsUTF8AndSize(k, &klen);
+                    if (!ks) { PyErr_Clear(); continue; }
+                    rt_str kcopy = pyb_copy_str(ks, (int64_t)klen);
+                    const rt_name *nm = rt_name_intern(kcopy);
+                    rt_val cv = pyb_py_to_rt(v, depth + 1);
+                    rt_obj_extra_put(ro, nm, cv);
+                }
+            }
+            return rv;
+        }
+    }
     if (PyLong_CheckExact(obj)) return pyb_pylong_to_rt(obj);
     if (PyFloat_CheckExact(obj)) return rt_val_float(PyFloat_AS_DOUBLE(obj));
     if (PyComplex_CheckExact(obj)) return rt_val_complex(PyComplex_RealAsDouble(obj), PyComplex_ImagAsDouble(obj));
@@ -908,6 +1343,10 @@ static rt_val pyb_py_to_rt(PyObject *obj, int depth)
             return rt_val_tuple(t);
         }
         if (PyList_CheckExact(obj)) {
+            rt_val aliased;
+            if (pyb_alias_find_py(obj, &aliased)) {
+                return aliased;
+            }
             Py_ssize_t n = PyList_GET_SIZE(obj);
             rt_list *l = rt_list_new();
             for (Py_ssize_t i = 0; i < n; i++) {
@@ -916,6 +1355,10 @@ static rt_val pyb_py_to_rt(PyObject *obj, int depth)
             return rt_val_list(l);
         }
         if (PyDict_CheckExact(obj)) {
+            rt_val aliased;
+            if (pyb_alias_find_py(obj, &aliased)) {
+                return aliased;
+            }
             rt_dict *d = rt_dict_new();
             PyObject *k, *v;
             Py_ssize_t pos = 0;
@@ -1168,30 +1611,38 @@ static void pyb_delattr(rt_val v, const rt_name *n)
 
 static rt_val pyb_call_impl(PyObject *callable, rt_val *args, int64_t nargs, const char *const *kn, rt_val *kv, int64_t nkw, PyGILState_STATE gstate)
 {
+    pyb_alias_ctx alias;
+    pyb_alias_push(&alias);
     PyObject *ptup = PyTuple_New((Py_ssize_t)nargs);
-    if (!ptup) pyb_raise_from_pyerr(gstate);
+    if (!ptup) { pyb_alias_pop(&alias); pyb_raise_from_pyerr(gstate); }
     for (int64_t i = 0; i < nargs; i++) {
         PyObject *pa = pyb_rt_to_py(args[i], 0);
-        if (!pa) { Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
+        if (!pa) { pyb_alias_pop(&alias); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
         PyTuple_SET_ITEM(ptup, (Py_ssize_t)i, pa);
     }
     PyObject *pkw = NULL;
     if (nkw > 0) {
         pkw = PyDict_New();
-        if (!pkw) { Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
+        if (!pkw) { pyb_alias_pop(&alias); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
         for (int64_t i = 0; i < nkw; i++) {
             PyObject *pv = pyb_rt_to_py(kv[i], 0);
-            if (!pv) { Py_DECREF(pkw); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
+            if (!pv) { pyb_alias_pop(&alias); Py_DECREF(pkw); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
             int rc = PyDict_SetItemString(pkw, kn[i], pv);
             Py_DECREF(pv);
-            if (rc < 0) { Py_DECREF(pkw); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
+            if (rc < 0) { pyb_alias_pop(&alias); Py_DECREF(pkw); Py_DECREF(ptup); pyb_raise_from_pyerr(gstate); }
         }
     }
     PyObject *res = PyObject_Call(callable, ptup, pkw);
+    if (!res) {
+        pyb_alias_pop(&alias);
+        Py_DECREF(ptup);
+        Py_XDECREF(pkw);
+        pyb_raise_from_pyerr(gstate);
+    }
+    rt_val out = pyb_py_to_rt(res, 0);
+    pyb_alias_pop(&alias);
     Py_DECREF(ptup);
     Py_XDECREF(pkw);
-    if (!res) pyb_raise_from_pyerr(gstate);
-    rt_val out = pyb_py_to_rt(res, 0);
     Py_DECREF(res);
     PyGILState_Release(gstate);
     return out;
@@ -1217,18 +1668,26 @@ static rt_val pyb_call_method(rt_val recv, const rt_name *n, rt_val *args, int64
     PyObject *obj = rt_val_pyobj_ptr(recv)->py;
     PyObject *meth = PyObject_GetAttrString(obj, n->s.p);
     if (!meth) pyb_raise_from_pyerr(gstate);
+    pyb_alias_ctx alias;
+    pyb_alias_push(&alias);
     PyObject *ptup = PyTuple_New((Py_ssize_t)nargs);
-    if (!ptup) { Py_DECREF(meth); pyb_raise_from_pyerr(gstate); }
+    if (!ptup) { pyb_alias_pop(&alias); Py_DECREF(meth); pyb_raise_from_pyerr(gstate); }
     for (int64_t i = 0; i < nargs; i++) {
         PyObject *pa = pyb_rt_to_py(args[i], 0);
-        if (!pa) { Py_DECREF(ptup); Py_DECREF(meth); pyb_raise_from_pyerr(gstate); }
+        if (!pa) { pyb_alias_pop(&alias); Py_DECREF(ptup); Py_DECREF(meth); pyb_raise_from_pyerr(gstate); }
         PyTuple_SET_ITEM(ptup, (Py_ssize_t)i, pa);
     }
     PyObject *res = PyObject_Call(meth, ptup, NULL);
+    if (!res) {
+        pyb_alias_pop(&alias);
+        Py_DECREF(ptup);
+        Py_DECREF(meth);
+        pyb_raise_from_pyerr(gstate);
+    }
+    rt_val out = pyb_py_to_rt(res, 0);
+    pyb_alias_pop(&alias);
     Py_DECREF(ptup);
     Py_DECREF(meth);
-    if (!res) pyb_raise_from_pyerr(gstate);
-    rt_val out = pyb_py_to_rt(res, 0);
     Py_DECREF(res);
     PyGILState_Release(gstate);
     return out;
