@@ -8172,7 +8172,7 @@ ld_collect_sync_items :: proc(mi: int, stmt: u32, items: ^[dynamic]Ld_Sync_Item)
 	case .Import, .Import_From:
 		if site, known := ld_sites[stmt]; known {
 			for b in site.binds {
-				if b.name == 0 || b.name == u32(Name_Id.Dunder_Name) {
+				if (b.name == 0 && b.kind != .Star) || b.name == u32(Name_Id.Dunder_Name) {
 					continue
 				}
 				switch b.kind {
