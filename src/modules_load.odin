@@ -187,6 +187,36 @@ ld_all_reachable: bool
 ld_attr_refs:     map[u32]bool // names read as `x.name` anywhere
 ld_mod_refs:      map[u64]bool // (module, name) read as a plain name inside that module (ld_ref_key)
 ld_globals_mods:  map[int]bool // modules that call globals(): all of their own functions are reachable (globals() reaches no other module)
+
+Ld_Attr_Key :: struct {
+	mi:   int,
+	base: u32,
+	attr: u32,
+}
+
+Ld_Attr_Chain :: struct {
+	mi:     int,
+	base:   u32,
+	segs:   [dynamic]u32, // attribute names in order (len >= 2)
+	as_val: bool,         // true if the whole chain is in value position
+}
+
+Ld_Esc_Name :: struct {
+	mi:   int,
+	name: string,
+}
+
+ld_name_attr_refs:      map[Ld_Attr_Key]bool    // (mi, base, attr) for `base.attr` in module mi
+ld_name_attr_vals:      map[Ld_Attr_Key]bool    // (mi, base, attr) for `base.attr` in value position in module mi
+ld_val_names:           map[u64]bool            // (mi, name) for plain Name read in value position
+ld_attr_chains:         [dynamic]Ld_Attr_Chain  // attribute chains of len >= 2 (`a.b.c`)
+ld_escaped_mod_names:   [dynamic]Ld_Esc_Name    // string-literal module names passed to import_module/__import__/sys.modules[...]
+ld_direct_escaped_mods: map[int]bool            // modules explicitly escaped (e.g. sys.modules[__name__])
+ld_resolved_mod_attrs:  map[u64]bool            // (target_mi, attr) resolved from multi-hop chains a.b.c
+ld_chain_escaped_mods:  map[int]bool            // modules escaped via multi-hop chains or escaped_mod_names
+ld_mod_aliases_by_site: map[u64][dynamic]int    // (site_mi, bound_name) -> target module(s)
+ld_chains_resolved:     int
+ld_esc_names_resolved:  int
 ld_in_all_assign: bool // scanning the value of `__all__ = ...`: a globals() there only reads names (types.py builds __all__ from it), it calls nothing
 ld_needs_rewrite: bool
 ld_cur:           int // the module whose text `source` holds while loading and scanning (-1: none)
@@ -2827,6 +2857,8 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
+	saved_chains := len(ld_attr_chains)
+	saved_esc_names := len(ld_escaped_mod_names)
 	saved_ext_notes := len(ext_missing_notes)
 	prev_allow_c := ld_guarded_allow_c
 	prev_missing_ext := ld_guarded_missing_ext
@@ -2879,6 +2911,45 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_mrefs {
 			delete_key(&ld_mod_refs, k)
 		}
+		drop_vnames := make([dynamic]u64, 0, 16, context.temp_allocator)
+		for k in ld_val_names {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_vnames, k)
+			}
+		}
+		for k in drop_vnames {
+			delete_key(&ld_val_names, k)
+		}
+		drop_narefs := make([dynamic]Ld_Attr_Key, 0, 16, context.temp_allocator)
+		for k in ld_name_attr_refs {
+			if k.mi >= saved_mods {
+				append(&drop_narefs, k)
+			}
+		}
+		for k in drop_narefs {
+			delete_key(&ld_name_attr_refs, k)
+		}
+		drop_navals := make([dynamic]Ld_Attr_Key, 0, 16, context.temp_allocator)
+		for k in ld_name_attr_vals {
+			if k.mi >= saved_mods {
+				append(&drop_navals, k)
+			}
+		}
+		for k in drop_navals {
+			delete_key(&ld_name_attr_vals, k)
+		}
+		drop_emods := make([dynamic]int, 0, 4, context.temp_allocator)
+		for k in ld_direct_escaped_mods {
+			if k >= saved_mods {
+				append(&drop_emods, k)
+			}
+		}
+		for k in drop_emods {
+			delete_key(&ld_direct_escaped_mods, k)
+		}
+		resize(&ld_attr_chains, saved_chains)
+		resize(&ld_escaped_mod_names, saved_esc_names)
+		ld_sites_gen += 1
 		ld_all_reachable = saved_all_reachable
 		resize(&ext_missing_notes, saved_ext_notes)
 		return -1, missing_ext
@@ -2923,13 +2994,51 @@ ld_sites_gen:           int
 ld_importers_gen:       int
 ld_importers_by_target: map[int][dynamic]Ld_Imp_Edge
 
+Ld_Alias_Entry :: struct {
+	name:   u32,
+	target: int,
+}
+
+ld_add_site_alias :: proc(site_mi: int, name: u32, target: int, own_aliases: ^map[int][dynamic]Ld_Alias_Entry) -> bool {
+	key := ld_ref_key(site_mi, name)
+	if existing, ok := ld_mod_aliases_by_site[key]; ok {
+		for t in existing {
+			if t == target {
+				return false
+			}
+		}
+	} else {
+		ld_mod_aliases_by_site[key] = make([dynamic]int, 0, 2)
+	}
+	append(&ld_mod_aliases_by_site[key], target)
+	if site_mi not_in own_aliases^ {
+		own_aliases[site_mi] = make([dynamic]Ld_Alias_Entry, 0, 4, context.temp_allocator)
+	}
+	append(&own_aliases[site_mi], Ld_Alias_Entry{name = name, target = target})
+	if target not_in ld_importers_by_target {
+		ld_importers_by_target[target] = make([dynamic]Ld_Imp_Edge, 0, 4)
+	}
+	append(&ld_importers_by_target[target], Ld_Imp_Edge{site_mi = site_mi, kind = .Alias, name = name})
+	return true
+}
+
 ld_ensure_importers :: proc() {
 	if ld_importers_gen == ld_sites_gen {
 		return
 	}
 	clear(&ld_importers_by_target)
+	clear(&ld_mod_aliases_by_site)
+	clear(&ld_resolved_mod_attrs)
+	clear(&ld_chain_escaped_mods)
+	ld_chains_resolved = 0
+	ld_esc_names_resolved = 0
+	own_aliases := make(map[int][dynamic]Ld_Alias_Entry, 32, context.temp_allocator)
 	for _, site in ld_sites {
 		for b in site.binds {
+			if b.kind == .Alias {
+				ld_add_site_alias(site.mi, b.name, b.target, &own_aliases)
+				continue
+			}
 			if b.kind != .Attr && b.kind != .Star {
 				continue
 			}
@@ -2940,21 +3049,137 @@ ld_ensure_importers :: proc() {
 			append(edges, Ld_Imp_Edge{site_mi = site.mi, kind = b.kind, attr = b.attr, name = b.name})
 		}
 	}
+	// Propagate module aliases re-exported through `from a import b` or `from a import *`.
+	for _ in 0 ..< 6 {
+		changed := false
+		for _, site in ld_sites {
+			for b in site.binds {
+				if b.kind == .Attr {
+					if targets, ok := ld_mod_aliases_by_site[ld_ref_key(b.target, b.attr)]; ok {
+						for t in targets {
+							if ld_add_site_alias(site.mi, b.name, t, &own_aliases) {
+								changed = true
+							}
+						}
+					}
+				} else if b.kind == .Star {
+					if entries, ok := own_aliases[b.target]; ok {
+						for ae in entries {
+							if ld_add_site_alias(site.mi, ae.name, ae.target, &own_aliases) {
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 	ld_importers_gen = ld_sites_gen
 }
 
+ld_sync_attr_reach :: proc() {
+	ld_ensure_importers()
+	for ld_chains_resolved < len(ld_attr_chains) {
+		ch := ld_attr_chains[ld_chains_resolved]
+		ld_chains_resolved += 1
+		starts, ok := ld_mod_aliases_by_site[ld_ref_key(ch.mi, ch.base)]
+		if !ok || len(starts) == 0 {
+			continue
+		}
+		cur_mods := make([dynamic]int, 0, len(starts), context.temp_allocator)
+		for m in starts {
+			append(&cur_mods, m)
+		}
+		for seg in ch.segs {
+			next_mods := make([dynamic]int, 0, 2, context.temp_allocator)
+			for m in cur_mods {
+				ld_resolved_mod_attrs[ld_ref_key(m, seg)] = true
+				if sub, is_sub := ld_child_module(m, seg); is_sub {
+					append(&next_mods, sub)
+				}
+				if aliased, has_a := ld_mod_aliases_by_site[ld_ref_key(m, seg)]; has_a {
+					for t in aliased {
+						append(&next_mods, t)
+					}
+				}
+			}
+			cur_mods = next_mods
+			if len(cur_mods) == 0 {
+				break
+			}
+		}
+		if ch.as_val && len(cur_mods) > 0 {
+			for m in cur_mods {
+				ld_chain_escaped_mods[m] = true
+			}
+		}
+	}
+	for ld_esc_names_resolved < len(ld_escaped_mod_names) {
+		en := ld_escaped_mod_names[ld_esc_names_resolved]
+		ld_esc_names_resolved += 1
+		if target, ok := ld_by_name[intern(en.name)]; ok {
+			ld_chain_escaped_mods[target] = true
+		}
+	}
+}
+
+// Has module `mi` escaped as a first-class value (assigned, passed as an argument, returned,
+// stored in a container, looked up via sys.modules / import_module, or self-replaced)?
+// Only an escaped module can have its attributes reached through an unqualified `x.attr` access.
+ld_mod_escaped :: proc(mi: int) -> bool {
+	ld_sync_attr_reach()
+	if ld_direct_escaped_mods[mi] || ld_chain_escaped_mods[mi] || ld_modules[mi].self_replaced {
+		return true
+	}
+	if edges, ok := ld_importers_by_target[mi]; ok {
+		for e in edges {
+			if e.kind != .Alias {
+				continue
+			}
+			if ld_val_names[ld_ref_key(e.site_mi, e.name)] {
+				return true
+			}
+			if pedges, pok := ld_importers_by_target[e.site_mi]; pok {
+				for pe in pedges {
+					if pe.kind == .Alias && ld_name_attr_vals[Ld_Attr_Key{pe.site_mi, pe.name, e.name}] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if p := ld_modules[mi].parent; p >= 0 {
+		leaf := ld_modules[mi].name_text
+		if dot := strings.last_index_byte(leaf, '.'); dot >= 0 {
+			leaf = leaf[dot + 1:]
+		}
+		leaf_id := intern(leaf)
+		if pedges, pok := ld_importers_by_target[p]; pok {
+			for pe in pedges {
+				if pe.kind == .Alias && ld_name_attr_vals[Ld_Attr_Key{pe.site_mi, pe.name, leaf_id}] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Is the global `name` of module `mi` read as a plain name inside `mi`, or imported by name (`from mi import name`, `from mi import *`) into a
-// module that reads it? A plain name is qualified by its module: an unrelated global of the same name in another module (`coroutine` in
-// _collections_abc and types.coroutine) reaches nothing.
+// module that reads it, or accessed on an alias of `mi` (`alias.name`, `pkg.mi.name`)?
+// Both plain names and attribute accesses are qualified by module: an unrelated `x.main` (such as `pytest.main`) reaches no `random.main`.
 ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
-	if ld_mod_refs[ld_ref_key(mi, name)] {
+	if depth == 0 {
+		ld_sync_attr_reach()
+	}
+	if ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] {
 		return true
 	}
 	if depth >= 6 {
 		return false
-	}
-	if depth == 0 {
-		ld_ensure_importers()
 	}
 	if edges, ok := ld_importers_by_target[mi]; ok {
 		for e in edges {
@@ -2962,6 +3187,9 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 				return true
 			}
 			if e.kind == .Star && ld_mod_ref(e.site_mi, name, depth + 1) {
+				return true
+			}
+			if e.kind == .Alias && ld_name_attr_refs[Ld_Attr_Key{e.site_mi, e.name, name}] {
 				return true
 			}
 		}
@@ -2975,9 +3203,9 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 	}
 	if f.cls == 0 {
 		// PEP 562: a module's __getattr__ runs when an attribute of the module is missing
-		return ld_attr_refs[f.name] || ld_mod_ref(f.mi, f.name, 0) || intern_get(f.name) == "__getattr__"
+		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0) || intern_get(f.name) == "__getattr__"
 	}
-	return ld_refs[f.name] || ld_attr_refs[f.cls] || ld_mod_ref(f.mi, f.cls, 0)
+	return ld_refs[f.name] || (ld_mod_escaped(f.mi) && ld_attr_refs[f.cls]) || ld_mod_ref(f.mi, f.cls, 0)
 }
 
 // Scan the bodies of the functions that the names seen so far can reach, until nothing new is reached.
@@ -3160,7 +3388,33 @@ ld_scan_params :: proc(ref: u32) {
 	}
 }
 
-ld_scan_expr :: proc(n: u32) {
+ld_resolve_esc_mod_name :: proc(mi: int, raw: string) -> string {
+	if len(raw) == 0 || raw[0] != '.' {
+		return raw
+	}
+	dots := 0
+	for dots < len(raw) && raw[dots] == '.' {
+		dots += 1
+	}
+	pkg := ld_modules[mi].pkg
+	if pkg == "" {
+		return ""
+	}
+	for _ in 1 ..< dots {
+		if dot := strings.last_index_byte(pkg, '.'); dot >= 0 {
+			pkg = pkg[:dot]
+		} else {
+			return ""
+		}
+	}
+	rest := raw[dots:]
+	if rest == "" {
+		return pkg
+	}
+	return strings.concatenate({pkg, ".", rest})
+}
+
+ld_scan_expr :: proc(n: u32, as_val := true) {
 	if n == 0 {
 		return
 	}
@@ -3169,17 +3423,37 @@ ld_scan_expr :: proc(n: u32) {
 	case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
 		return
 	case .Name:
+		cur := max(ld_cur, 0)
 		ld_refs[nd.a] = true
-		ld_mod_refs[ld_ref_key(max(ld_cur, 0), nd.a)] = true
+		ld_mod_refs[ld_ref_key(cur, nd.a)] = true
+		if as_val {
+			ld_val_names[ld_ref_key(cur, nd.a)] = true
+		}
 		if (intern_get(nd.a) == "globals" || intern_get(nd.a) == "locals" || intern_get(nd.a) == "dir") && !ld_in_all_assign {
 			if ld_globals_mods == nil {
 				ld_globals_mods = make(map[int]bool)
 			}
-			ld_globals_mods[max(ld_cur, 0)] = true
+			ld_globals_mods[cur] = true
 		}
-	case .Unary, .Starred:
+	case .Unary:
 		ld_scan_expr(nd.a)
-	case .Binary, .Bool_Op, .Subscript, .Super, .Walrus:
+	case .Starred:
+		ld_scan_expr(nd.a, as_val)
+	case .Binary, .Bool_Op, .Super:
+		ld_scan_expr(nd.a)
+		ld_scan_expr(nd.b)
+	case .Walrus:
+		ld_scan_expr(nd.a, false)
+		ld_scan_expr(nd.b)
+	case .Subscript:
+		if nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "modules" {
+			cur := max(ld_cur, 0)
+			if nodes[nd.b].kind == .Str_Lit {
+				append(&ld_escaped_mod_names, Ld_Esc_Name{mi = cur, name = intern_get(nodes[nd.b].a)})
+			} else if nodes[nd.b].kind == .Name && nodes[nd.b].a == u32(Name_Id.Dunder_Name) {
+				ld_direct_escaped_mods[cur] = true
+			}
+		}
 		ld_scan_expr(nd.a)
 		ld_scan_expr(nd.b)
 	case .Compare:
@@ -3193,6 +3467,25 @@ ld_scan_expr :: proc(n: u32) {
 		ld_scan_expr(nd.b)
 		ld_scan_expr(nd.c)
 	case .Call:
+		callee := nodes[nd.a]
+		is_dyn_imp := false
+		if callee.kind == .Name {
+			cn := intern_get(callee.a)
+			is_dyn_imp = cn == "import_module" || cn == "__import__"
+		} else if callee.kind == .Attribute {
+			cn := intern_get(callee.b)
+			is_dyn_imp = cn == "import_module" || cn == "__import__"
+		}
+		if is_dyn_imp {
+			args := list_get(nd.b)
+			if len(args) > 0 && nodes[args[0]].kind == .Str_Lit {
+				cur := max(ld_cur, 0)
+				resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[args[0]].a))
+				if resolved != "" {
+					append(&ld_escaped_mod_names, Ld_Esc_Name{mi = cur, name = resolved})
+				}
+			}
+		}
 		ld_scan_expr(nd.a)
 		for arg in list_get(nd.b) {
 			ld_scan_expr(arg)
@@ -3201,7 +3494,11 @@ ld_scan_expr :: proc(n: u32) {
 		for k := 0; k + 1 < len(kw); k += 2 {
 			ld_scan_expr(kw[k + 1])
 		}
-	case .List_Display, .Tuple_Display, .Set_Display:
+	case .List_Display, .Tuple_Display:
+		for item in list_get(nd.a) {
+			ld_scan_expr(item, as_val)
+		}
+	case .Set_Display:
 		for item in list_get(nd.a) {
 			ld_scan_expr(item)
 		}
@@ -3212,13 +3509,43 @@ ld_scan_expr :: proc(n: u32) {
 			ld_scan_expr(words[i + 1])
 		}
 	case .Attribute:
-		ld_refs[nd.b] = true
-		ld_attr_refs[nd.b] = true
-		ld_scan_expr(nd.a)
+		cur := max(ld_cur, 0)
+		if nodes[nd.a].kind == .Name {
+			base := nodes[nd.a].a
+			ld_refs[nd.b] = true
+			ld_attr_refs[nd.b] = true
+			ld_name_attr_refs[Ld_Attr_Key{cur, base, nd.b}] = true
+			if as_val {
+				ld_name_attr_vals[Ld_Attr_Key{cur, base, nd.b}] = true
+			}
+			ld_scan_expr(nd.a, false)
+		} else {
+			rev := make([dynamic]u32, 0, 4, context.temp_allocator)
+			cur_n := n
+			for nodes[cur_n].kind == .Attribute {
+				seg := nodes[cur_n].b
+				ld_refs[seg] = true
+				ld_attr_refs[seg] = true
+				append(&rev, seg)
+				cur_n = nodes[cur_n].a
+			}
+			if nodes[cur_n].kind == .Name {
+				base := nodes[cur_n].a
+				segs := make([dynamic]u32, len(rev))
+				for i := 0; i < len(rev); i += 1 {
+					segs[i] = rev[len(rev) - 1 - i]
+				}
+				ld_name_attr_refs[Ld_Attr_Key{cur, base, segs[0]}] = true
+				append(&ld_attr_chains, Ld_Attr_Chain{mi = cur, base = base, segs = segs, as_val = as_val})
+				ld_scan_expr(cur_n, false)
+			} else {
+				ld_scan_expr(cur_n, true)
+			}
+		}
 	case .List_Comp, .Gen_Exp:
 		for cl in list_get(nd.b) {
 			cf := nodes[cl]
-			ld_scan_expr(cf.a)
+			ld_scan_expr(cf.a, false)
 			ld_scan_expr(cf.b)
 			for cond in list_get(cf.c) {
 				ld_scan_expr(cond)
@@ -3361,14 +3688,14 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		if nodes[nd.a].kind == .Name && ctx.func == 0 && intern_get(nodes[nd.a].a) == "__all__" {
 			ld_in_all_assign = true
 		}
-		ld_scan_expr(nd.a)
+		ld_scan_expr(nd.a, false)
 		ld_scan_expr(nd.b)
 		ld_in_all_assign = false
 		for t in list_get(nd.c) {
-			ld_scan_expr(t)
+			ld_scan_expr(t, false)
 		}
 	case .Ann_Assign:
-		ld_scan_expr(nd.a)
+		ld_scan_expr(nd.a, false)
 		ld_scan_expr(nd.b)
 		ld_scan_expr(nd.c)
 	case .Aug_Assign, .Assert, .Raise:
@@ -3379,7 +3706,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			return
 		}
 		for t in list_get(nd.a) {
-			ld_scan_expr(t)
+			ld_scan_expr(t, false)
 		}
 	case .If:
 		switch ld_main_guard(ctx.mi, nd.a) {
@@ -3396,7 +3723,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		ld_scan_expr(nd.a)
 		ld_scan_stmts(inner, nd.b)
 	case .For:
-		ld_scan_expr(nd.a)
+		ld_scan_expr(nd.a, false)
 		ld_scan_expr(nd.b)
 		ld_scan_stmts(inner, nd.c)
 	case .Try:
@@ -6764,6 +7091,17 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_refs)
 	clear(&ld_attr_refs)
 	clear(&ld_mod_refs)
+	clear(&ld_name_attr_refs)
+	clear(&ld_name_attr_vals)
+	clear(&ld_val_names)
+	clear(&ld_attr_chains)
+	clear(&ld_escaped_mod_names)
+	clear(&ld_direct_escaped_mods)
+	clear(&ld_resolved_mod_attrs)
+	clear(&ld_chain_escaped_mods)
+	clear(&ld_mod_aliases_by_site)
+	ld_chains_resolved = 0
+	ld_esc_names_resolved = 0
 	clear(&ld_pre)
 	clear(&ld_guard_cache)
 	clear(&ld_helper_cache)
