@@ -1,4 +1,8 @@
 TimeoutError = TimeoutError
+builtin_str = str
+str = str
+bytes = bytes
+basestring = (str, bytes)
 
 class CancelledError(BaseException):
     pass
