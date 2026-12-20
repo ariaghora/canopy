@@ -306,6 +306,42 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
         rt_raw_setattr(e, rt_name_c("path"), rt_val_none());
         rt_raw_setattr(e, rt_name_c("msg"), nargs == 1 ? args[0] : rt_val_none());
     }
+    if (rt_class_is_subclass(c, &rt_exc_NameError)) {
+        rt_val nm = rt_val_none();
+        if (nargs >= 1 && rt_val_is_str(args[0])) {
+            const rt_str *s = rt_val_str_ptr(args[0]);
+            const char *q1 = NULL;
+            if (s->p && s->len >= 7 && memcmp(s->p, "name '", 6) == 0) q1 = s->p + 6;
+            else if (s->p && s->len >= 31 && memcmp(s->p, "cannot access local variable '", 30) == 0) q1 = s->p + 30;
+            if (q1) {
+                const char *end = s->p + s->len;
+                const char *q2 = (const char *)memchr(q1, '\'', (size_t)(end - q1));
+                if (q2 && q2 > q1) nm = rt_val_str(make_str(q1, (size_t)(q2 - q1)));
+            }
+        }
+        rt_raw_setattr(e, rt_name_c("name"), nm);
+    }
+    if (rt_class_is_subclass(c, &rt_exc_AttributeError)) {
+        rt_val nm = rt_val_none();
+        if (nargs >= 1 && rt_val_is_str(args[0])) {
+            const rt_str *s = rt_val_str_ptr(args[0]);
+            const char *needle = "has no attribute '";
+            const size_t nlen = 18;
+            if (s->p && (size_t)s->len > nlen) {
+                for (int64_t i = 0; i + (int64_t)nlen < s->len; i++) {
+                    if (memcmp(s->p + i, needle, nlen) == 0) {
+                        const char *q1 = s->p + i + nlen;
+                        const char *end = s->p + s->len;
+                        const char *q2 = (const char *)memchr(q1, '\'', (size_t)(end - q1));
+                        if (q2 && q2 > q1) nm = rt_val_str(make_str(q1, (size_t)(q2 - q1)));
+                        break;
+                    }
+                }
+            }
+        }
+        rt_raw_setattr(e, rt_name_c("name"), nm);
+        rt_raw_setattr(e, rt_name_c("obj"), rt_val_none());
+    }
     return e;
 }
 
