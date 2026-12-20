@@ -60,7 +60,6 @@
 #include "rt_core_warnings.c"
 #include "rt_core_ast.c"
 #include "rt_core_marshal.c"
-#include "rt_core_ctypes.c"
 #include "rt_core_select.c"
 #include "rt_core_posixsubprocess.c"
 #include "rt_core_termios.c"
@@ -92,4 +91,7 @@
 #endif
 #ifdef CANOPY_WITH_HASHLIB
 #include "rt_core_hashlib.c"
+#endif
+#ifdef CANOPY_WITH_CTYPES
+#include "rt_core_ctypes.c"
 #endif

@@ -194,7 +194,6 @@ RT_UNITS := [?]Rt_Unit {
 	{"rt_core_warnings", "rt_core_warnings.c", {"rt_core_warnings.c", "rt_core_warnings.inc"}},
 	{"rt_core_ast", "rt_core_ast.c", {"rt_core_ast.c", "rt_core_ast.inc"}},
 	{"rt_core_marshal", "rt_core_marshal.c", {"rt_core_marshal.c", "rt_core_marshal.inc"}},
-	{"rt_core_ctypes", "rt_core_ctypes.c", {"rt_core_ctypes.c", "rt_core_ctypes.inc"}},
 	{"rt_core_select", "rt_core_select.c", {"rt_core_select.c", "rt_core_select.inc"}},
 	{"rt_core_posixsubprocess", "rt_core_posixsubprocess.c", {"rt_core_posixsubprocess.c", "rt_core_posixsubprocess.inc"}},
 	{"rt_core_termios", "rt_core_termios.c", {"rt_core_termios.c", "rt_core_termios.inc"}},
@@ -285,6 +284,16 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		header        = "openssl/evp.h",
 		probe_c       = "#include <openssl/core_names.h>\n#include <openssl/evp.h>\n#include <openssl/params.h>\nint main(void) { return EVP_sha256() == 0; }\n",
 	},
+	{
+		unit          = {"rt_core_ctypes", "rt_core_ctypes.c", {"rt_core_ctypes.c", "rt_core_ctypes.inc"}},
+		native_mod    = "_ctypes",
+		define        = "CANOPY_WITH_CTYPES",
+		pkg_name      = "libffi",
+		fallback_libs = {"-lffi"},
+		homebrew_pkg  = "libffi",
+		header        = "ffi.h",
+		probe_c       = "#include <ffi.h>\nint main(void) { ffi_cif cif; return ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 0, &ffi_type_void, 0) != FFI_OK; }\n",
+	},
 }
 
 Ext_Lib_Flags :: struct {
@@ -332,6 +341,20 @@ ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string, homebre
 		append(&libs, ..fallback_libs)
 		res.cflags = cflags[:]
 		res.libs = libs[:]
+	}
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		if pkg_name == "libffi" {
+			has_dl := false
+			for l in res.libs {
+				if l == "-ldl" { has_dl = true; break }
+			}
+			if !has_dl {
+				libs := make([dynamic]string, 0, len(res.libs) + 1)
+				append(&libs, ..res.libs)
+				append(&libs, "-ldl")
+				res.libs = libs[:]
+			}
+		}
 	}
 	return res
 }

@@ -38,8 +38,8 @@ COMPILERS = {
         "cc": "gcc",
         "flags": "-std=c11 -pedantic-errors -Wall -Wextra -Werror -O2",
         "rt_defs": ("-DCANOPY_WITH_SQLITE3 -DCANOPY_WITH_PYEXPAT -DCANOPY_WITH_ZLIB "
-                    "-DCANOPY_WITH_BZ2 -DCANOPY_WITH_LZMA -DCANOPY_WITH_SSL -DCANOPY_WITH_HASHLIB"),
-        "libs": "-lm -lpthread -lsqlite3 -lexpat -lz -lbz2 -llzma -lssl -lcrypto",
+                    "-DCANOPY_WITH_BZ2 -DCANOPY_WITH_LZMA -DCANOPY_WITH_SSL -DCANOPY_WITH_HASHLIB -DCANOPY_WITH_CTYPES"),
+        "libs": "-lm -lpthread -ldl -lsqlite3 -lexpat -lz -lbz2 -llzma -lssl -lcrypto -lffi",
         "dockerfile": "",
     },
     "tcc": {

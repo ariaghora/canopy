@@ -1,11 +1,11 @@
-/* canopy runtime: native core `_ctypes` (CPython 3.15.3 Modules/_ctypes, pure ISO C11, no libffi).
+/* canopy runtime: native core `_ctypes` (CPython 3.15.3 Modules/_ctypes, on-demand libffi).
  * Included by rt_core_ctypes.c (and rt.c amalgamation). Decoupled via rt_reg_mod__ctypes() so
  * programs that never import _ctypes or ctypes link zero bytes of this translation unit.
  * Supports C scalar data types (_SimpleCData), sizeof, alignment, Structure, Union, Array, _Pointer,
  * CField, byref, addressof, resize, cast, memmove, memset, string_at, wstring_at, memoryview_at,
- * from_buffer, from_buffer_copy, from_address, and big/little-endian byte swapping.
- * Dynamic foreign function calls (CDLL/dlopen non-None, dlsym, dlclose, CFuncPtr calls to non-builtin
- * addresses) raise NotImplementedError("ctypes foreign function calls are not supported without libffi").
+ * from_buffer, from_buffer_copy, from_address, big/little-endian byte swapping, dynamic CDLL/dlopen/
+ * dlsym/dlclose/in_dll, libffi foreign calls (scalars, pointers, structs, varargs, use_errno, errcheck),
+ * and CFUNCTYPE Python-to-C callback closures via ffi_closure_alloc / ffi_prep_closure_loc.
  * Plain ISO C11 only: zero compiler extensions, warning-free under -std=c11 -pedantic-errors -Wall -Wextra -Werror. */
 
 #include <errno.h>
@@ -78,6 +78,7 @@ typedef struct ct_stginfo {
     rt_val restype;
     rt_val argtypes;
     int64_t flags;
+    ffi_type *ffi_t;
 } ct_stginfo;
 
 typedef struct rt_cdata {
@@ -138,6 +139,20 @@ typedef struct ct_arr_cache_ent {
     rt_class *arr_cls;
 } ct_arr_cache_ent;
 
+typedef struct ct_closure_rec {
+    ffi_closure *closure;
+    void *code_ptr;
+    ffi_cif cif;
+    ffi_type **arg_ffis;
+    ffi_type *ret_ffi;
+    rt_class **arg_classes;
+    rt_class *ret_class;
+    int nargs;
+    int flags;
+    rt_val callable;
+    rt_val restype;
+} ct_closure_rec;
+
 /* Global GC-rooted state */
 static ct_stg_entry *ct_stg_tab;
 static size_t ct_stg_cap;
@@ -146,6 +161,12 @@ static size_t ct_stg_len;
 static ct_arr_cache_ent *ct_arr_cache;
 static size_t ct_arr_cap;
 static size_t ct_arr_len;
+
+static ct_closure_rec **ct_closures;
+static size_t ct_closures_cap;
+static size_t ct_closures_len;
+
+static rt_rlock ct_lock = RT_RLOCK_INIT;
 
 static int ct_errno_val;
 static int ct_roots_ready;
@@ -177,11 +198,6 @@ static rt_val ct_read_cdata_val(rt_class *cls, unsigned char *ptr, rt_val base, 
 static void ct_write_cdata_val(rt_class *cls, unsigned char *ptr, rt_val owner, rt_val val);
 static void ct_struct_set_fields(rt_class *cls, ct_stginfo *stg, rt_val fields_val, int is_union);
 
-static _Noreturn void ct_ffi_not_impl(void)
-{
-    rt_fail("NotImplementedError", "ctypes foreign function calls are not supported without libffi");
-}
-
 static int ct_host_little_endian(void)
 {
     uint16_t u = 1;
@@ -196,6 +212,7 @@ static void ct_ensure_roots(void)
     ct_roots_ready = 1;
     rt_gc_add_root(&ct_stg_tab, sizeof ct_stg_tab);
     rt_gc_add_root(&ct_arr_cache, sizeof ct_arr_cache);
+    rt_gc_add_root(&ct_closures, sizeof ct_closures);
 }
 
 /* ---------- StgInfo hash table (rt_class* -> ct_stginfo*) ---------- */
@@ -228,6 +245,7 @@ static void ct_stg_grow(size_t ncap)
 static void ct_stg_put(rt_class *cls, ct_stginfo *stg)
 {
     ct_ensure_roots();
+    rt_lock_acquire(&ct_lock);
     if (ct_stg_cap == 0) ct_stg_grow(64u);
     else if ((ct_stg_len + 1u) * 2u > ct_stg_cap) ct_stg_grow(ct_stg_cap * 2u);
     size_t h = ct_ptr_hash(cls) & (ct_stg_cap - 1u);
@@ -235,6 +253,7 @@ static void ct_stg_put(rt_class *cls, ct_stginfo *stg)
     if (!ct_stg_tab[h].cls) ct_stg_len++;
     ct_stg_tab[h].cls = cls;
     ct_stg_tab[h].stg = stg;
+    rt_lock_release(&ct_lock);
 }
 
 static ct_stginfo *ct_stg_get_exact(rt_class *cls)
@@ -1029,11 +1048,39 @@ static rt_val ct_meta_from_param(rt_val *a, int64_t n)
     rt_fail_fmt("TypeError", "expected %s instance instead of %s", cls->name, tag_name(val));
 }
 
+static const char *ct_extract_cstr_name(rt_val v, const char *ctx)
+{
+    if (rt_val_is_str(v)) {
+        const rt_str *s = rt_val_str_ptr(v);
+        char *buf = rt_alloc((size_t)s->len + 1u);
+        if (s->len > 0) memcpy(buf, s->p, (size_t)s->len);
+        buf[s->len] = '\0';
+        return buf;
+    }
+    if (rt_val_is_bytes(v)) {
+        const rt_bytes *b = rt_val_bytes_ptr(v);
+        char *buf = rt_alloc((size_t)b->len + 1u);
+        if (b->len > 0) memcpy(buf, b->p, (size_t)b->len);
+        buf[b->len] = '\0';
+        return buf;
+    }
+    rt_fail_fmt("TypeError", "%s must be str or bytes, not %s", ctx, tag_name(v));
+}
+
 static rt_val ct_meta_in_dll(rt_val *a, int64_t n)
 {
-    (void)a;
-    (void)n;
-    ct_ffi_not_impl();
+    if (n != 3) rt_fail_fmt("TypeError", "in_dll() takes exactly 2 arguments (%lld given)", (long long)(n - 1));
+    if (!rt_val_is_class(a[0])) rt_fail("TypeError", "in_dll() requires a ctypes type");
+    rt_class *cls = rt_val_class_ptr(a[0]);
+    ct_stginfo *stg = ct_stg_of(cls);
+    if (!stg) rt_fail("TypeError", "abstract class");
+    rt_val hval = rt_val_getattr(a[1], rt_name_c("_handle"));
+    void *handle = (void *)(uintptr_t)ct_to_u64_wrap(hval);
+    const char *name = ct_extract_cstr_name(a[2], "symbol name");
+    void *sym = dlsym(handle, name);
+    if (!sym) rt_fail_fmt("ValueError", "symbol '%s' not found", name);
+    rt_cdata *cd = ct_cdata_alloc(cls, (unsigned char *)sym, stg->size, a[1]);
+    return rt_val_obj(&cd->hdr);
 }
 
 /* ---------- _CData base methods & properties ---------- */
@@ -2188,6 +2235,475 @@ static void *ct_arg_as_ptr(rt_val v)
     rt_fail("TypeError", "cannot be converted to pointer");
 }
 
+/* ---------- libffi type mapping, calls, and closure callbacks ---------- */
+
+static ffi_type *ct_ffi_type_for_stg(ct_stginfo *stg);
+
+static ffi_type *ct_ffi_type_for_simple(const ct_stginfo *stg)
+{
+    if (stg->typecode[1] != '\0') {
+        rt_fail("TypeError", "complex ctypes types are not supported in FFI calls");
+    }
+    switch (stg->typecode[0]) {
+    case '?': return &ffi_type_uint8;
+    case 'c': return &ffi_type_schar;
+    case 'b': return &ffi_type_sint8;
+    case 'B': return &ffi_type_uint8;
+    case 'h': return &ffi_type_sint16;
+    case 'H': return &ffi_type_uint16;
+    case 'i': return &ffi_type_sint;
+    case 'I': return &ffi_type_uint;
+    case 'l': return &ffi_type_slong;
+    case 'L': return &ffi_type_ulong;
+    case 'q': return &ffi_type_sint64;
+    case 'Q': return &ffi_type_uint64;
+    case 'f': return &ffi_type_float;
+    case 'd': return &ffi_type_double;
+    case 'g': return &ffi_type_longdouble;
+    case 'u':
+        if (sizeof(wchar_t) == 2) return &ffi_type_uint16;
+        return &ffi_type_sint32;
+    case 'z':
+    case 'Z':
+    case 'P':
+    case 'O':
+        return &ffi_type_pointer;
+    default:
+        return &ffi_type_sint;
+    }
+}
+
+static size_t ct_ffi_count_flat_elems(ct_stginfo *stg)
+{
+    if (!stg) return 0;
+    if (stg->kind == CT_KIND_ARRAY) {
+        ct_stginfo *es = ct_stg_of(stg->proto);
+        if (stg->length <= 0) return 0;
+        return (size_t)stg->length * ct_ffi_count_flat_elems(es);
+    }
+    return 1u;
+}
+
+static void ct_ffi_fill_flat_elems(ct_stginfo *stg, ffi_type **out, size_t *pos)
+{
+    if (!stg) return;
+    if (stg->kind == CT_KIND_ARRAY) {
+        ct_stginfo *es = ct_stg_of(stg->proto);
+        for (int64_t i = 0; i < stg->length; i++) {
+            ct_ffi_fill_flat_elems(es, out, pos);
+        }
+        return;
+    }
+    out[(*pos)++] = ct_ffi_type_for_stg(stg);
+}
+
+static ffi_type *ct_ffi_make_opaque_struct(int64_t size, int64_t align)
+{
+    ffi_type *chunk = &ffi_type_uint8;
+    int64_t csz = 1;
+    if (align >= 8 && size > 0 && (size % 8) == 0) { chunk = &ffi_type_uint64; csz = 8; }
+    else if (align >= 4 && size > 0 && (size % 4) == 0) { chunk = &ffi_type_uint32; csz = 4; }
+    else if (align >= 2 && size > 0 && (size % 2) == 0) { chunk = &ffi_type_uint16; csz = 2; }
+    size_t cnt = (size > 0) ? (size_t)(size / csz) : 1u;
+    ffi_type *ft = (ffi_type *)malloc(sizeof(ffi_type));
+    ffi_type **elems = (ffi_type **)malloc((cnt + 1u) * sizeof(ffi_type *));
+    if (!ft || !elems) rt_fail("MemoryError", "out of memory");
+    for (size_t i = 0; i < cnt; i++) elems[i] = chunk;
+    elems[cnt] = NULL;
+    ft->size = 0;
+    ft->alignment = 0;
+    ft->type = FFI_TYPE_STRUCT;
+    ft->elements = elems;
+    return ft;
+}
+
+static ffi_type *ct_ffi_type_for_stg(ct_stginfo *stg)
+{
+    if (!stg) return &ffi_type_pointer;
+    switch (stg->kind) {
+    case CT_KIND_SIMPLE:
+        return ct_ffi_type_for_simple(stg);
+    case CT_KIND_POINTER:
+    case CT_KIND_FUNCPTR:
+    case CT_KIND_ARRAY:
+        return &ffi_type_pointer;
+    case CT_KIND_UNION:
+        if (stg->ffi_t) return stg->ffi_t;
+        rt_lock_acquire(&ct_lock);
+        if (!stg->ffi_t) stg->ffi_t = ct_ffi_make_opaque_struct(stg->size, stg->align);
+        rt_lock_release(&ct_lock);
+        return stg->ffi_t;
+    case CT_KIND_STRUCT: {
+        if (stg->ffi_t) return stg->ffi_t;
+        rt_lock_acquire(&ct_lock);
+        if (!stg->ffi_t) {
+            int use_opaque = (stg->pack > 0);
+            size_t total = 0;
+            for (int64_t i = 0; i < stg->nfields && !use_opaque; i++) {
+                if (stg->fields[i].is_bitfield) { use_opaque = 1; break; }
+                ct_stginfo *fstg = ct_stg_of(stg->fields[i].ctype);
+                total += ct_ffi_count_flat_elems(fstg);
+            }
+            if (use_opaque || total == 0) {
+                stg->ffi_t = ct_ffi_make_opaque_struct(stg->size, stg->align);
+            } else {
+                ffi_type *ft = (ffi_type *)malloc(sizeof(ffi_type));
+                ffi_type **elems = (ffi_type **)malloc((total + 1u) * sizeof(ffi_type *));
+                if (!ft || !elems) { rt_lock_release(&ct_lock); rt_fail("MemoryError", "out of memory"); }
+                size_t pos = 0;
+                for (int64_t i = 0; i < stg->nfields; i++) {
+                    ct_stginfo *fstg = ct_stg_of(stg->fields[i].ctype);
+                    ct_ffi_fill_flat_elems(fstg, elems, &pos);
+                }
+                elems[pos] = NULL;
+                ft->size = 0;
+                ft->alignment = 0;
+                ft->type = FFI_TYPE_STRUCT;
+                ft->elements = elems;
+                stg->ffi_t = ft;
+            }
+        }
+        rt_lock_release(&ct_lock);
+        return stg->ffi_t;
+    }
+    default:
+        return &ffi_type_pointer;
+    }
+}
+
+static int ct_is_small_int_simple(const ct_stginfo *stg, int *is_signed_out)
+{
+    if (!stg || stg->kind != CT_KIND_SIMPLE || stg->typecode[1] != '\0') return 0;
+    switch (stg->typecode[0]) {
+    case '?': *is_signed_out = 0; return sizeof(_Bool) < sizeof(ffi_arg);
+    case 'c': *is_signed_out = 1; return sizeof(signed char) < sizeof(ffi_arg);
+    case 'b': *is_signed_out = 1; return sizeof(signed char) < sizeof(ffi_arg);
+    case 'B': *is_signed_out = 0; return sizeof(unsigned char) < sizeof(ffi_arg);
+    case 'h': *is_signed_out = 1; return sizeof(short) < sizeof(ffi_arg);
+    case 'H': *is_signed_out = 0; return sizeof(unsigned short) < sizeof(ffi_arg);
+    case 'i': *is_signed_out = 1; return sizeof(int) < sizeof(ffi_arg);
+    case 'I': *is_signed_out = 0; return sizeof(unsigned int) < sizeof(ffi_arg);
+    case 'u': *is_signed_out = (sizeof(wchar_t) == 4); return sizeof(wchar_t) < sizeof(ffi_arg);
+    default: return 0;
+    }
+}
+
+static rt_val ct_ffi_ret_to_py(rt_val restype, const unsigned char *ret_buf)
+{
+    if (rt_val_is_none(restype)) return rt_val_none();
+    if (rt_val_is_class(restype)) {
+        rt_class *cls = rt_val_class_ptr(restype);
+        ct_stginfo *stg = ct_stg_of(cls);
+        if (stg) {
+            unsigned char unpacked[64];
+            const unsigned char *src = ret_buf;
+            int is_signed = 0;
+            if (ct_is_small_int_simple(stg, &is_signed)) {
+                memset(unpacked, 0, sizeof unpacked);
+                if (is_signed) {
+                    ffi_sarg sv = 0;
+                    memcpy(&sv, ret_buf, sizeof sv);
+                    switch (stg->typecode[0]) {
+                    case 'c': case 'b': { signed char v = (signed char)sv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'h': { short v = (short)sv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'i': { int v = (int)sv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'u': { wchar_t v = (wchar_t)sv; memcpy(unpacked, &v, sizeof v); break; }
+                    default: break;
+                    }
+                } else {
+                    ffi_arg uv = 0;
+                    memcpy(&uv, ret_buf, sizeof uv);
+                    switch (stg->typecode[0]) {
+                    case '?': { _Bool v = (uv != 0); memcpy(unpacked, &v, sizeof v); break; }
+                    case 'B': { unsigned char v = (unsigned char)uv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'H': { unsigned short v = (unsigned short)uv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'I': { unsigned int v = (unsigned int)uv; memcpy(unpacked, &v, sizeof v); break; }
+                    case 'u': { wchar_t v = (wchar_t)uv; memcpy(unpacked, &v, sizeof v); break; }
+                    default: break;
+                    }
+                }
+                src = unpacked;
+            }
+            if (stg->kind == CT_KIND_SIMPLE && stg->direct_simple) {
+                return ct_simple_read(stg, src);
+            }
+            rt_cdata *res = ct_cdata_alloc(cls, NULL, stg->size, rt_val_none());
+            if (stg->size > 0) memcpy(res->b_ptr, src, (size_t)stg->size);
+            if (stg->kind == CT_KIND_FUNCPTR) {
+                uintptr_t fp = 0;
+                memcpy(&fp, src, sizeof fp);
+                res->fn_addr = fp;
+            }
+            return rt_val_obj(&res->hdr);
+        }
+    }
+    /* Non-ctypes callable restype: CPython converts raw c_int return and calls restype(res). */
+    ffi_sarg sv = 0;
+    memcpy(&sv, ret_buf, sizeof sv);
+    rt_val iv = rt_val_int((int64_t)(int)sv);
+    return rt_val_call(restype, &iv, 1);
+}
+
+static void ct_ffi_py_to_ret(rt_class *ret_cls, rt_val py_ret, void *ret_buf)
+{
+    if (!ret_cls) return;
+    ct_stginfo *stg = ct_stg_of(ret_cls);
+    if (!stg) return;
+    unsigned char tmp[64];
+    unsigned char *dst = (stg->size <= (int64_t)sizeof tmp) ? tmp : (unsigned char *)ret_buf;
+    if (dst == tmp) memset(tmp, 0, sizeof tmp);
+    ct_write_cdata_val(ret_cls, dst, rt_val_none(), py_ret);
+    int is_signed = 0;
+    if (ct_is_small_int_simple(stg, &is_signed)) {
+        if (is_signed) {
+            ffi_sarg sv = 0;
+            switch (stg->typecode[0]) {
+            case 'c': case 'b': { signed char v; memcpy(&v, dst, sizeof v); sv = (ffi_sarg)v; break; }
+            case 'h': { short v; memcpy(&v, dst, sizeof v); sv = (ffi_sarg)v; break; }
+            case 'i': { int v; memcpy(&v, dst, sizeof v); sv = (ffi_sarg)v; break; }
+            case 'u': { wchar_t v; memcpy(&v, dst, sizeof v); sv = (ffi_sarg)v; break; }
+            default: break;
+            }
+            memcpy(ret_buf, &sv, sizeof sv);
+        } else {
+            ffi_arg uv = 0;
+            switch (stg->typecode[0]) {
+            case '?': { _Bool v; memcpy(&v, dst, sizeof v); uv = (ffi_arg)(v != 0); break; }
+            case 'B': { unsigned char v; memcpy(&v, dst, sizeof v); uv = (ffi_arg)v; break; }
+            case 'H': { unsigned short v; memcpy(&v, dst, sizeof v); uv = (ffi_arg)v; break; }
+            case 'I': { unsigned int v; memcpy(&v, dst, sizeof v); uv = (ffi_arg)v; break; }
+            case 'u': { wchar_t v; memcpy(&v, dst, sizeof v); uv = (ffi_arg)v; break; }
+            default: break;
+            }
+            memcpy(ret_buf, &uv, sizeof uv);
+        }
+        return;
+    }
+    if (dst == tmp && stg->size > 0) {
+        memcpy(ret_buf, tmp, (size_t)stg->size);
+    }
+}
+
+static void ct_closure_trampoline(ffi_cif *cif, void *ret, void **args, void *userdata)
+{
+    (void)cif;
+    ct_closure_rec *rec = (ct_closure_rec *)userdata;
+    rt_val py_args_stack[16];
+    rt_val *py_args = (rec->nargs <= 16) ? py_args_stack : (rt_val *)rt_alloc((size_t)rec->nargs * sizeof(rt_val));
+    for (int i = 0; i < rec->nargs; i++) {
+        rt_class *ac = rec->arg_classes[i];
+        ct_stginfo *astg = ct_stg_of(ac);
+        if (astg && astg->kind == CT_KIND_SIMPLE && astg->direct_simple) {
+            py_args[i] = ct_simple_read(astg, (const unsigned char *)args[i]);
+        } else if (astg) {
+            rt_cdata *cd = ct_cdata_alloc(ac, NULL, astg->size, rt_val_none());
+            if (astg->size > 0) memcpy(cd->b_ptr, args[i], (size_t)astg->size);
+            if (astg->kind == CT_KIND_FUNCPTR) {
+                uintptr_t fp = 0;
+                memcpy(&fp, args[i], sizeof fp);
+                cd->fn_addr = fp;
+            }
+            py_args[i] = rt_val_obj(&cd->hdr);
+        } else {
+            py_args[i] = rt_val_none();
+        }
+    }
+    if (rec->flags & CT_FUNCFLAG_USE_ERRNO) {
+        ct_errno_val = errno;
+    }
+    rt_val py_ret = rt_val_call(rec->callable, py_args, (int64_t)rec->nargs);
+    if (rec->ret_class) {
+        ct_ffi_py_to_ret(rec->ret_class, py_ret, ret);
+    }
+    if (rec->flags & CT_FUNCFLAG_USE_ERRNO) {
+        errno = ct_errno_val;
+    }
+}
+
+typedef struct ct_arg_slot {
+    union {
+        int64_t i64;
+        uint64_t u64;
+        int i32;
+        double f64;
+        float f32;
+        void *ptr;
+        unsigned char bytes[64];
+    } u;
+    rt_val keep;
+} ct_arg_slot;
+
+static void ct_ffi_prepare_arg(rt_val arg, rt_val expected_type, int is_vararg,
+                               ffi_type **ft_out, void **vp_out, ct_arg_slot *slot)
+{
+    slot->keep = arg;
+    if (!rt_val_is_dummy(expected_type) && !rt_val_is_none(expected_type)) {
+        /* Convert using expected_type.from_param(arg) when available */
+        rt_val conv = arg;
+        if (rt_val_is_class(expected_type)) {
+            rt_class *ec = rt_val_class_ptr(expected_type);
+            ct_stginfo *estg = ct_stg_of(ec);
+            if (estg && estg->kind == CT_KIND_FUNCPTR && rt_val_is_none(arg)) {
+                slot->u.ptr = NULL;
+                *ft_out = &ffi_type_pointer;
+                *vp_out = &slot->u.ptr;
+                return;
+            }
+            if (estg && estg->kind == CT_KIND_SIMPLE && estg->typecode[1] == '\0' && estg->typecode[0] == 'P') {
+                slot->u.ptr = ct_arg_as_ptr(arg);
+                *ft_out = &ffi_type_pointer;
+                *vp_out = &slot->u.ptr;
+                return;
+            }
+            if (estg && estg->kind == CT_KIND_SIMPLE && estg->typecode[1] == '\0' && estg->typecode[0] == 'z') {
+                if (rt_val_is_none(arg)) {
+                    slot->u.ptr = NULL;
+                } else if (rt_val_is_bytes(arg) || rt_val_is_bytearray(arg)) {
+                    rt_bytes *b = rt_val_bytes_ptr(arg);
+                    char *nb = rt_alloc((size_t)b->len + 1u);
+                    if (b->len > 0) memcpy(nb, b->p, (size_t)b->len);
+                    nb[b->len] = '\0';
+                    slot->u.ptr = nb;
+                } else if (rt_val_is_int(arg) || rt_val_is_bool(arg) || rt_val_is_big(arg)) {
+                    slot->u.ptr = (void *)(uintptr_t)ct_to_u64_wrap(arg);
+                } else {
+                    slot->u.ptr = ct_arg_as_ptr(arg);
+                }
+                *ft_out = &ffi_type_pointer;
+                *vp_out = &slot->u.ptr;
+                return;
+            }
+            rt_val fp_args[2] = { expected_type, arg };
+            conv = ct_meta_from_param(fp_args, 2);
+            slot->keep = conv;
+            if (rt_val_is_obj(conv) && rt_val_obj_ptr(conv)->cls == &ct_carg_class) {
+                slot->u.ptr = (void *)((rt_carg *)rt_val_obj_ptr(conv))->ptr;
+                *ft_out = &ffi_type_pointer;
+                *vp_out = &slot->u.ptr;
+                return;
+            }
+            if (ct_is_cdata_obj(conv)) {
+                rt_cdata *cd = (rt_cdata *)rt_val_obj_ptr(conv);
+                ct_stginfo *cstg = ct_stg_of(cd->hdr.cls);
+                if (cstg && cstg->kind == CT_KIND_ARRAY) {
+                    slot->u.ptr = (void *)cd->b_ptr;
+                    *ft_out = &ffi_type_pointer;
+                    *vp_out = &slot->u.ptr;
+                    return;
+                }
+                if (cstg && cstg->kind == CT_KIND_FUNCPTR) {
+                    slot->u.ptr = (void *)cd->fn_addr;
+                    *ft_out = &ffi_type_pointer;
+                    *vp_out = &slot->u.ptr;
+                    return;
+                }
+                *ft_out = ct_ffi_type_for_stg(estg ? estg : cstg);
+                *vp_out = (void *)cd->b_ptr;
+                return;
+            }
+        } else {
+            rt_val fp = rt_val_getattr_default(expected_type, rt_name_c("from_param"), rt_val_dummy());
+            if (!rt_val_is_dummy(fp)) {
+                conv = rt_val_call(fp, &arg, 1);
+                slot->keep = conv;
+            }
+        }
+        arg = conv;
+    }
+
+    /* Untyped / vararg / converted-from_param value */
+    if (rt_val_is_obj(arg) && !ct_is_cdata_obj(arg) && rt_val_obj_ptr(arg)->cls != &ct_carg_class) {
+        rt_val ap;
+        if (rt_obj_extra_get(rt_val_obj_ptr(arg), rt_name_c("_as_parameter_"), &ap)) {
+            ct_ffi_prepare_arg(ap, rt_val_dummy(), is_vararg, ft_out, vp_out, slot);
+            return;
+        }
+    }
+    if (rt_val_is_none(arg)) {
+        slot->u.ptr = NULL;
+        *ft_out = &ffi_type_pointer;
+        *vp_out = &slot->u.ptr;
+        return;
+    }
+    if (rt_val_is_int(arg) || rt_val_is_bool(arg) || rt_val_is_big(arg)) {
+        slot->u.i32 = (int)ct_to_i64(arg);
+        *ft_out = &ffi_type_sint;
+        *vp_out = &slot->u.i32;
+        return;
+    }
+    if (rt_val_is_float(arg)) {
+        slot->u.f64 = ct_to_double(arg);
+        *ft_out = &ffi_type_double;
+        *vp_out = &slot->u.f64;
+        return;
+    }
+    if (rt_val_is_bytes(arg) || rt_val_is_bytearray(arg)) {
+        rt_bytes *b = rt_val_bytes_ptr(arg);
+        char *nb = rt_alloc((size_t)b->len + 1u);
+        if (b->len > 0) memcpy(nb, b->p, (size_t)b->len);
+        nb[b->len] = '\0';
+        slot->u.ptr = nb;
+        *ft_out = &ffi_type_pointer;
+        *vp_out = &slot->u.ptr;
+        return;
+    }
+    if (rt_val_is_str(arg)) {
+        const rt_str *s = rt_val_str_ptr(arg);
+        int64_t wlen = ct_str_to_wchars(*s, NULL, 0);
+        wchar_t *wb = (wchar_t *)rt_alloc((size_t)(wlen + 1) * sizeof(wchar_t));
+        ct_str_to_wchars(*s, wb, wlen);
+        wb[wlen] = (wchar_t)0;
+        slot->u.ptr = wb;
+        *ft_out = &ffi_type_pointer;
+        *vp_out = &slot->u.ptr;
+        return;
+    }
+    if (rt_val_is_obj(arg) && rt_val_obj_ptr(arg)->cls == &ct_carg_class) {
+        slot->u.ptr = (void *)((rt_carg *)rt_val_obj_ptr(arg))->ptr;
+        *ft_out = &ffi_type_pointer;
+        *vp_out = &slot->u.ptr;
+        return;
+    }
+    if (ct_is_cdata_obj(arg)) {
+        rt_cdata *cd = (rt_cdata *)rt_val_obj_ptr(arg);
+        ct_stginfo *stg = ct_stg_of(cd->hdr.cls);
+        if (stg && stg->kind == CT_KIND_ARRAY) {
+            slot->u.ptr = (void *)cd->b_ptr;
+            *ft_out = &ffi_type_pointer;
+            *vp_out = &slot->u.ptr;
+            return;
+        }
+        if (stg && stg->kind == CT_KIND_FUNCPTR) {
+            slot->u.ptr = (void *)cd->fn_addr;
+            *ft_out = &ffi_type_pointer;
+            *vp_out = &slot->u.ptr;
+            return;
+        }
+        if (is_vararg && stg && stg->kind == CT_KIND_SIMPLE && stg->typecode[1] == '\0') {
+            /* C default argument promotions for variadic arguments */
+            if (stg->typecode[0] == 'f') {
+                float fv; memcpy(&fv, cd->b_ptr, sizeof fv);
+                slot->u.f64 = (double)fv;
+                *ft_out = &ffi_type_double;
+                *vp_out = &slot->u.f64;
+                return;
+            }
+            if (stg->typecode[0] == 'b' || stg->typecode[0] == 'B' || stg->typecode[0] == 'h' ||
+                stg->typecode[0] == 'H' || stg->typecode[0] == 'c' || stg->typecode[0] == '?') {
+                rt_val pv = ct_simple_read(stg, cd->b_ptr);
+                slot->u.i32 = (int)ct_to_i64(pv);
+                *ft_out = &ffi_type_sint;
+                *vp_out = &slot->u.i32;
+                return;
+            }
+        }
+        *ft_out = ct_ffi_type_for_stg(stg);
+        *vp_out = (void *)cd->b_ptr;
+        return;
+    }
+    rt_fail_fmt("TypeError", "Don't know how to convert parameter of type %s", tag_name(arg));
+}
+
 /* ---------- PyCFuncPtrType & CFuncPtr ---------- */
 
 static rt_val ct_funcptr_meta_new(rt_val *a, int64_t n)
@@ -2231,10 +2747,89 @@ static rt_val ct_funcptr_init(rt_val *a, int64_t n)
         return rt_val_none();
     }
     if (rt_val_is_tuple(spec)) {
-        ct_ffi_not_impl();
+        rt_tuple *tup = rt_val_tuple_ptr(spec);
+        if (tup->len != 2) rt_fail("TypeError", "tuple must have 2 elements (name, dll)");
+        rt_val name_v = tup->items[0];
+        rt_val dll_v = tup->items[1];
+        rt_val hval = rt_val_getattr(dll_v, rt_name_c("_handle"));
+        void *handle = (void *)(uintptr_t)ct_to_u64_wrap(hval);
+        const char *sym_name = ct_extract_cstr_name(name_v, "function name");
+        void *sym = dlsym(handle, sym_name);
+        if (!sym) {
+            const char *err = dlerror();
+            if (err) rt_fail("AttributeError", err);
+            rt_fail_fmt("AttributeError", "function '%s' not found", sym_name);
+        }
+        cd->fn_addr = (uintptr_t)sym;
+        memcpy(cd->b_ptr, &cd->fn_addr, sizeof cd->fn_addr);
+        ct_keep_ref(a[0], dll_v);
+        return rt_val_none();
     }
     if (rt_val_is_func(spec) || rt_val_is_bound(spec) || rt_val_is_class(spec) || rt_val_is_obj(spec)) {
         cd->fn_callable = spec;
+        ct_stginfo *stg = ct_stg_of(cd->hdr.cls);
+        if (stg) {
+            int nargs = 0;
+            rt_class **arg_classes = NULL;
+            ffi_type **arg_ffis = NULL;
+            if (rt_val_is_tuple(stg->argtypes) || rt_val_is_list(stg->argtypes)) {
+                rt_iter it = rt_val_iter(stg->argtypes);
+                rt_val tmp_list = rt_iter_collect(it);
+                rt_list *lst = rt_val_list_ptr(tmp_list);
+                nargs = (int)lst->len;
+                if (nargs > 0) {
+                    arg_classes = (rt_class **)malloc((size_t)nargs * sizeof(rt_class *));
+                    arg_ffis = (ffi_type **)malloc((size_t)nargs * sizeof(ffi_type *));
+                    if (!arg_classes || !arg_ffis) rt_fail("MemoryError", "out of memory");
+                    for (int i = 0; i < nargs; i++) {
+                        rt_val av = rt_list_item(lst, i);
+                        if (!rt_val_is_class(av)) rt_fail("TypeError", "argtypes items must be ctypes types");
+                        arg_classes[i] = rt_val_class_ptr(av);
+                        arg_ffis[i] = ct_ffi_type_for_stg(ct_stg_of(arg_classes[i]));
+                    }
+                }
+            }
+            rt_class *ret_class = NULL;
+            ffi_type *ret_ffi = &ffi_type_void;
+            if (!rt_val_is_none(stg->restype) && rt_val_is_class(stg->restype)) {
+                ret_class = rt_val_class_ptr(stg->restype);
+                ret_ffi = ct_ffi_type_for_stg(ct_stg_of(ret_class));
+            }
+            ct_closure_rec *rec = (ct_closure_rec *)rt_alloc(sizeof(ct_closure_rec));
+            memset(rec, 0, sizeof *rec);
+            rec->arg_ffis = arg_ffis;
+            rec->ret_ffi = ret_ffi;
+            rec->arg_classes = arg_classes;
+            rec->ret_class = ret_class;
+            rec->nargs = nargs;
+            rec->flags = (int)stg->flags;
+            rec->callable = spec;
+            rec->restype = stg->restype;
+            if (ffi_prep_cif(&rec->cif, FFI_DEFAULT_ABI, (unsigned)nargs, ret_ffi, arg_ffis) != FFI_OK) {
+                rt_fail("RuntimeError", "ffi_prep_cif failed for ctypes callback");
+            }
+            void *code_ptr = NULL;
+            rec->closure = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &code_ptr);
+            if (!rec->closure) rt_fail("MemoryError", "ffi_closure_alloc failed");
+            rec->code_ptr = code_ptr;
+            if (ffi_prep_closure_loc(rec->closure, &rec->cif, ct_closure_trampoline, rec, code_ptr) != FFI_OK) {
+                ffi_closure_free(rec->closure);
+                rt_fail("RuntimeError", "ffi_prep_closure_loc failed for ctypes callback");
+            }
+            ct_ensure_roots();
+            rt_lock_acquire(&ct_lock);
+            if (ct_closures_len == ct_closures_cap) {
+                size_t nc = ct_closures_cap ? ct_closures_cap * 2u : 16u;
+                ct_closure_rec **nt = (ct_closure_rec **)rt_alloc(nc * sizeof(ct_closure_rec *));
+                if (ct_closures_len > 0) memcpy(nt, ct_closures, ct_closures_len * sizeof(ct_closure_rec *));
+                ct_closures = nt;
+                ct_closures_cap = nc;
+            }
+            ct_closures[ct_closures_len++] = rec;
+            rt_lock_release(&ct_lock);
+            cd->fn_addr = (uintptr_t)code_ptr;
+            memcpy(cd->b_ptr, &cd->fn_addr, sizeof cd->fn_addr);
+        }
         return rt_val_none();
     }
     rt_fail("TypeError", "argument must be callable, integer address, or (name, dll) tuple");
@@ -2322,7 +2917,103 @@ static rt_val ct_funcptr_call(rt_val *a, int64_t n)
         return by_val(RT_T_MEMVIEW, mv);
     }
 
-    ct_ffi_not_impl();
+    if (cd->fn_addr == 0) {
+        if (!rt_val_is_none(cd->fn_callable)) {
+            return rt_val_call(cd->fn_callable, args, nargs);
+        }
+        rt_fail("ValueError", "NULL function pointer");
+    }
+
+    ct_stginfo *stg = ct_stg_of(cd->hdr.cls);
+    rt_val restype = !rt_val_is_dummy(cd->fn_restype) ? cd->fn_restype : (stg ? stg->restype : rt_val_none());
+    rt_val argtypes = !rt_val_is_dummy(cd->fn_argtypes) ? cd->fn_argtypes : (stg ? stg->argtypes : rt_val_none());
+    int64_t flags = stg ? stg->flags : CT_FUNCFLAG_CDECL;
+
+    int64_t nfixed = -1;
+    rt_list *argtype_list = NULL;
+    if (!rt_val_is_none(argtypes) && !rt_val_is_dummy(argtypes)) {
+        rt_iter it = rt_val_iter(argtypes);
+        rt_val col = rt_iter_collect(it);
+        argtype_list = rt_val_list_ptr(col);
+        nfixed = argtype_list->len;
+        if (nargs < nfixed) {
+            rt_fail_fmt("TypeError", "this function takes at least %lld arguments (%lld given)",
+                        (long long)nfixed, (long long)nargs);
+        }
+    }
+    if (nargs > CT_MAX_ARGCOUNT) {
+        rt_fail("TypeError", "too many arguments for ctypes call");
+    }
+
+    ffi_type *arg_ffis_stack[16];
+    void *arg_ptrs_stack[16];
+    ct_arg_slot slots_stack[16];
+    ffi_type **arg_ffis = (nargs <= 16) ? arg_ffis_stack : (ffi_type **)rt_alloc((size_t)nargs * sizeof(ffi_type *));
+    void **arg_ptrs = (nargs <= 16) ? arg_ptrs_stack : (void **)rt_alloc((size_t)nargs * sizeof(void *));
+    ct_arg_slot *slots = (nargs <= 16) ? slots_stack : (ct_arg_slot *)rt_alloc((size_t)nargs * sizeof(ct_arg_slot));
+
+    for (int64_t i = 0; i < nargs; i++) {
+        rt_val expected = (argtype_list && i < nfixed) ? rt_list_item(argtype_list, i) : rt_val_dummy();
+        int is_va = (argtype_list && i >= nfixed) ? 1 : 0;
+        ct_ffi_prepare_arg(args[i], expected, is_va, &arg_ffis[i], &arg_ptrs[i], &slots[i]);
+    }
+
+    ffi_type *ret_ffi = &ffi_type_void;
+    int64_t ret_sz = (int64_t)sizeof(ffi_arg);
+    if (!rt_val_is_none(restype)) {
+        if (rt_val_is_class(restype)) {
+            ct_stginfo *rstg = ct_stg_of(rt_val_class_ptr(restype));
+            if (rstg) {
+                ret_ffi = ct_ffi_type_for_stg(rstg);
+                if (rstg->size > ret_sz) ret_sz = rstg->size;
+            } else {
+                ret_ffi = &ffi_type_sint;
+            }
+        } else {
+            ret_ffi = &ffi_type_sint;
+        }
+    }
+
+    ffi_cif cif;
+    ffi_status st;
+    if (argtype_list && nargs > nfixed) {
+        st = ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)nargs, ret_ffi, arg_ffis);
+    } else {
+        st = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, (unsigned)nargs, ret_ffi, arg_ffis);
+    }
+    if (st != FFI_OK) rt_fail("RuntimeError", "ffi_prep_cif failed");
+
+    union {
+        ffi_arg a;
+        long double ld;
+        unsigned char b[64];
+    } ret_stack;
+    unsigned char *ret_buf = (ret_sz <= (int64_t)sizeof ret_stack) ? ret_stack.b : (unsigned char *)rt_alloc((size_t)ret_sz);
+    memset(ret_buf, 0, (size_t)ret_sz);
+
+    void (*fn_ptr)(void) = NULL;
+    void *raw_addr = (void *)cd->fn_addr;
+    memcpy(&fn_ptr, &raw_addr, sizeof fn_ptr);
+
+    int saved_errno = 0;
+    if (flags & CT_FUNCFLAG_USE_ERRNO) {
+        errno = ct_errno_val;
+    }
+    rt_gc_detach_guard dg;
+    rt_gc_detach_enter(&dg);
+    ffi_call(&cif, fn_ptr, ret_buf, arg_ptrs);
+    saved_errno = errno;
+    rt_gc_detach_leave(&dg);
+    if (flags & CT_FUNCFLAG_USE_ERRNO) {
+        ct_errno_val = saved_errno;
+    }
+
+    rt_val result = ct_ffi_ret_to_py(restype, ret_buf);
+    if (!rt_val_is_none(cd->fn_errcheck) && !rt_val_is_dummy(cd->fn_errcheck)) {
+        rt_val ec_args[3] = { result, a[0], a[1] };
+        result = rt_val_call(cd->fn_errcheck, ec_args, 3);
+    }
+    return result;
 }
 
 static rt_val ct_funcptr_bool(rt_val *a, int64_t n)
@@ -2528,15 +3219,74 @@ static rt_val ct_fn_buffer_info(rt_val *a, int64_t n)
 static rt_val ct_fn_dlopen(rt_val *a, int64_t n)
 {
     if (n < 1 || n > 2) rt_fail_fmt("TypeError", "dlopen() takes 1 or 2 arguments (%lld given)", (long long)n);
-    if (rt_val_is_none(a[0])) return rt_val_int(0);
-    ct_ffi_not_impl();
+    int mode = (n >= 2) ? (int)ct_to_i64(a[1]) : CT_RTLD_LOCAL;
+    if ((mode & (RTLD_LAZY | RTLD_NOW)) == 0) mode |= RTLD_LAZY;
+    const char *path = NULL;
+    if (!rt_val_is_none(a[0])) {
+        path = ct_extract_cstr_name(a[0], "library name");
+    }
+    void *h = dlopen(path, mode);
+    if (!h) {
+        const char *err = dlerror();
+        rt_fail("OSError", err ? err : "dlopen failed");
+    }
+    return ct_u64_val((uint64_t)(uintptr_t)h);
 }
 
-static rt_val ct_fn_ffi_stub(rt_val *a, int64_t n)
+static rt_val ct_fn_dlsym(rt_val *a, int64_t n)
 {
-    (void)a;
-    (void)n;
-    ct_ffi_not_impl();
+    if (n != 2) rt_fail_fmt("TypeError", "dlsym() takes exactly 2 arguments (%lld given)", (long long)n);
+    void *h = (void *)(uintptr_t)ct_to_u64_wrap(a[0]);
+    const char *name = ct_extract_cstr_name(a[1], "symbol name");
+    void *sym = dlsym(h, name);
+    if (!sym) {
+        const char *err = dlerror();
+        rt_fail("OSError", err ? err : "symbol not found");
+    }
+    return ct_u64_val((uint64_t)(uintptr_t)sym);
+}
+
+static rt_val ct_fn_dlclose(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "dlclose() takes exactly 1 argument (%lld given)", (long long)n);
+    void *h = (void *)(uintptr_t)ct_to_u64_wrap(a[0]);
+    if (dlclose(h) != 0) {
+        const char *err = dlerror();
+        rt_fail("OSError", err ? err : "dlclose failed");
+    }
+    return rt_val_none();
+}
+
+static rt_val ct_fn_call_function(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "call_function() takes exactly 2 arguments (%lld given)", (long long)n);
+    uintptr_t addr = (uintptr_t)ct_to_u64_wrap(a[0]);
+    if (!addr) rt_fail("ValueError", "NULL function pointer");
+    if (!rt_val_is_tuple(a[1])) rt_fail("TypeError", "arguments must be a tuple");
+    rt_tuple *tup = rt_val_tuple_ptr(a[1]);
+    int64_t nargs = tup->len;
+    ffi_type *arg_ffis_stack[16];
+    void *arg_ptrs_stack[16];
+    ct_arg_slot slots_stack[16];
+    ffi_type **arg_ffis = (nargs <= 16) ? arg_ffis_stack : (ffi_type **)rt_alloc((size_t)nargs * sizeof(ffi_type *));
+    void **arg_ptrs = (nargs <= 16) ? arg_ptrs_stack : (void **)rt_alloc((size_t)nargs * sizeof(void *));
+    ct_arg_slot *slots = (nargs <= 16) ? slots_stack : (ct_arg_slot *)rt_alloc((size_t)nargs * sizeof(ct_arg_slot));
+    for (int64_t i = 0; i < nargs; i++) {
+        ct_ffi_prepare_arg(tup->items[i], rt_val_dummy(), 0, &arg_ffis[i], &arg_ptrs[i], &slots[i]);
+    }
+    ffi_cif cif;
+    if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, (unsigned)nargs, &ffi_type_sint, arg_ffis) != FFI_OK) {
+        rt_fail("RuntimeError", "ffi_prep_cif failed");
+    }
+    ffi_sarg r = 0;
+    void (*fn_ptr)(void) = NULL;
+    void *raw_addr = (void *)addr;
+    memcpy(&fn_ptr, &raw_addr, sizeof fn_ptr);
+    rt_gc_detach_guard dg;
+    rt_gc_detach_enter(&dg);
+    ffi_call(&cif, fn_ptr, &r, arg_ptrs);
+    rt_gc_detach_leave(&dg);
+    return rt_val_int((int64_t)(int)r);
 }
 
 static rt_val ct_fn_pyobj_from_ptr(rt_val *a, int64_t n)
@@ -2958,10 +3708,10 @@ static rt_func ctf_mod_get_errno = { .fn = ct_fn_get_errno, .name = "get_errno",
 static rt_func ctf_mod_set_errno = { .fn = ct_fn_set_errno, .name = "set_errno", .nparams = -1, .has_env = RT_FUNC_NOBIND };
 static rt_func ctf_mod_buffer_info = { .fn = ct_fn_buffer_info, .name = "buffer_info", .nparams = -1, .has_env = RT_FUNC_NOBIND };
 static rt_func ctf_mod_dlopen = { .fn = ct_fn_dlopen, .name = "dlopen", .nparams = -1, .has_env = RT_FUNC_NOBIND };
-static rt_func ctf_mod_dlsym = { .fn = ct_fn_ffi_stub, .name = "dlsym", .nparams = -1, .has_env = RT_FUNC_NOBIND };
-static rt_func ctf_mod_dlclose = { .fn = ct_fn_ffi_stub, .name = "dlclose", .nparams = -1, .has_env = RT_FUNC_NOBIND };
-static rt_func ctf_mod_call_function = { .fn = ct_fn_ffi_stub, .name = "call_function", .nparams = -1, .has_env = RT_FUNC_NOBIND };
-static rt_func ctf_mod_call_cdecl = { .fn = ct_fn_ffi_stub, .name = "call_cdeclfunction", .nparams = -1, .has_env = RT_FUNC_NOBIND };
+static rt_func ctf_mod_dlsym = { .fn = ct_fn_dlsym, .name = "dlsym", .nparams = -1, .has_env = RT_FUNC_NOBIND };
+static rt_func ctf_mod_dlclose = { .fn = ct_fn_dlclose, .name = "dlclose", .nparams = -1, .has_env = RT_FUNC_NOBIND };
+static rt_func ctf_mod_call_function = { .fn = ct_fn_call_function, .name = "call_function", .nparams = -1, .has_env = RT_FUNC_NOBIND };
+static rt_func ctf_mod_call_cdecl = { .fn = ct_fn_call_function, .name = "call_cdeclfunction", .nparams = -1, .has_env = RT_FUNC_NOBIND };
 static rt_func ctf_mod_pyobj = { .fn = ct_fn_pyobj_from_ptr, .name = "PyObj_FromPtr", .nparams = -1, .has_env = RT_FUNC_NOBIND };
 static rt_func ctf_mod_incref = { .fn = ct_fn_py_incref_decref, .name = "Py_INCREF", .nparams = -1, .has_env = RT_FUNC_NOBIND };
 static rt_func ctf_mod_decref = { .fn = ct_fn_py_incref_decref, .name = "Py_DECREF", .nparams = -1, .has_env = RT_FUNC_NOBIND };
