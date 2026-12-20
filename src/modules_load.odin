@@ -328,7 +328,7 @@ LD_BLOCKED :: [?]string{}
 
 // Lib modules canopy cannot compile yet (docs/GAPS.md): a function-level import of one of them, written in a CPython Lib
 // module, raises ImportError when it runs, and the rest of the program compiles. A program's own code gets the compile error.
-LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "subprocess", "http.cookiejar", "ftplib", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter"}
+LD_LAZY_UNCOMPILABLE :: [?]string{"inspect", "subprocess", "http.cookiejar", "ftplib", "traceback", "tracemalloc", "linecache", "sysconfig", "runpy", "multiprocessing", "concurrent.futures.process", "concurrent.futures.interpreter", "cffi._shimmed_dist_utils"}
 
 // Pure-Python Lib wrappers around C extensions canopy does not implement: inside a Lib try/except ImportError, run the except branch.
 LD_GUARDED_C_WRAPPERS :: [?]string{}
@@ -5294,7 +5294,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 			ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", prefix))
 			return -1
 		}
-		if (ctx.func != 0 || .Lazy in nodes[stmt].flags) && ld_in_lib(found_file.path) && ld_allows_c_fallback(ctx.mi) {
+		if (ctx.func != 0 || .Lazy in nodes[stmt].flags) && (ld_in_lib(found_file.path) || found_file.third_party) && ld_allows_c_fallback(ctx.mi) {
 			for lazy in LD_LAZY_UNCOMPILABLE {
 				if (k == 0 && lazy == part) || lazy == prefix {
 					progress_clear()
@@ -5302,7 +5302,11 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 					if ctx.func == 0 && .Lazy in nodes[stmt].flags {
 						site.lazy_deferred = true
 					}
-					ld_site_fail(site, "ImportError", fmt.aprintf("canopy cannot compile Lib/%s.py yet", prefix))
+					if found_file.third_party {
+						ld_site_fail(site, "ImportError", fmt.aprintf("canopy cannot compile '%s' yet (%s)", prefix, found_file.path))
+					} else {
+						ld_site_fail(site, "ImportError", fmt.aprintf("canopy cannot compile Lib/%s.py yet", prefix))
+					}
 					return -1
 				}
 			}
