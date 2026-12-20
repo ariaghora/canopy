@@ -1977,6 +1977,8 @@ void rt_reg_mod__ast(void);
 void rt_reg_mod__warnings(void);
 void rt_reg_mod_marshal(void);
 void rt_reg_mod__ctypes(void);
+void rt_reg_mod__cffi_backend(void);
+rt_val rt_cffi_load_ext(rt_str mod_name, rt_str so_path, rt_str init_sym);
 void rt_reg_mod_select(void);
 void rt_reg_mod__posixsubprocess(void);
 void rt_reg_mod__socket(void);

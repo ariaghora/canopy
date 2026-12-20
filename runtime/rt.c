@@ -95,3 +95,6 @@
 #ifdef CANOPY_WITH_CTYPES
 #include "rt_core_ctypes.c"
 #endif
+#ifdef CANOPY_WITH_CFFI_BACKEND
+#include "rt_core_cffi_backend.c"
+#endif
