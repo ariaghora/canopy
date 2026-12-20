@@ -765,6 +765,7 @@ static cffi_prim_desc cffi_prim_info(int pid)
     case CFFI_PRIM_CHAR32:      d.name = "char32_t"; d.size = 4; d.align = 4; d.is_wchar = 1; d.is_signed = 0; break;
     default:                    break;
     }
+    if (d.align <= 0) d.align = (d.size > 0) ? d.size : 1;
     return d;
 }
 
