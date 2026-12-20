@@ -1517,6 +1517,7 @@ struct EvNode {
             EvNode **items;
             int len;
             int star_pos;       /* 0 = no EV_N_STARRED item; k > 0 = first star at index k - 1 */
+            int *local_slots;   /* optional flat slot array when len >= 4 and all items are EV_VAR_LOCAL */
         } seq;
         struct {
             EvDictEntry *entries;
@@ -5983,11 +5984,28 @@ static void ev_scope_resolve(EvScope *sc, EvNode *n, int in_loop)
     case EV_N_TUPLE:
     case EV_N_SET:
         n->u.seq.star_pos = 0;
+        n->u.seq.local_slots = NULL;
         for (int i = 0; i < n->u.seq.len; i++) {
             if (n->u.seq.items[i]->kind == EV_N_STARRED && n->u.seq.star_pos == 0) {
                 n->u.seq.star_pos = i + 1;
             }
             ev_scope_resolve(sc, n->u.seq.items[i], in_loop);
+        }
+        if ((n->kind == EV_N_TUPLE || n->kind == EV_N_LIST) && n->u.seq.star_pos == 0 && n->u.seq.len >= 4) {
+            int all_local = 1;
+            for (int i = 0; i < n->u.seq.len; i++) {
+                EvNode *it = n->u.seq.items[i];
+                if (it->kind != EV_N_NAME || it->u.name.var_kind != EV_VAR_LOCAL) {
+                    all_local = 0;
+                    break;
+                }
+            }
+            if (all_local) {
+                int *ls = (int *)rt_alloc_atomic((size_t)n->u.seq.len * sizeof(int));
+                for (int i = 0; i < n->u.seq.len; i++) ls[i] = n->u.seq.items[i]->u.name.slot;
+                n->u.seq.local_slots = ls;
+                rt_gc_wb(&n->u.seq.local_slots);
+            }
         }
         break;
     case EV_N_DICT:
@@ -6056,6 +6074,14 @@ static void ev_scope_upgrade_cells(EvScope *sc, EvNode *n)
     case EV_N_TUPLE:
     case EV_N_SET:
         for (int i = 0; i < n->u.seq.len; i++) ev_scope_upgrade_cells(sc, n->u.seq.items[i]);
+        if ((n->kind == EV_N_TUPLE || n->kind == EV_N_LIST) && n->u.seq.local_slots) {
+            for (int i = 0; i < n->u.seq.len; i++) {
+                if (sc->is_cell[n->u.seq.local_slots[i]]) {
+                    n->u.seq.local_slots = NULL;
+                    break;
+                }
+            }
+        }
         break;
     case EV_N_EXPR_STMT:
     case EV_N_RETURN:
@@ -7083,6 +7109,17 @@ static void ev_del_name(EvFrame *F, EvNode *n)
     }
 }
 
+static inline rt_val ev_eval_leaf(EvFrame *F, EvNode *n)
+{
+    if (n->kind == EV_N_NAME && n->u.name.var_kind == EV_VAR_LOCAL) {
+        rt_val v = F->slots[n->u.name.slot];
+        if (!rt_val_is_dummy(v)) return v;
+    } else if (n->kind == EV_N_CONST) {
+        return n->u.constant;
+    }
+    return ev_eval_expr(F, n);
+}
+
 static inline rt_val ev_eval_fast(EvFrame *F, EvNode *n)
 {
     if (n->kind == EV_N_NAME && n->u.name.var_kind == EV_VAR_LOCAL) {
@@ -7090,6 +7127,15 @@ static inline rt_val ev_eval_fast(EvFrame *F, EvNode *n)
         if (!rt_val_is_dummy(v)) return v;
     } else if (n->kind == EV_N_CONST) {
         return n->u.constant;
+    } else if (n->kind == EV_N_BINOP) {
+        EvOp op = n->u.op.op;
+        if (op == EV_OP_ADD || op == EV_OP_SUB || op == EV_OP_MUL) {
+            rt_val a = ev_eval_leaf(F, n->u.op.a);
+            rt_val b = ev_eval_leaf(F, n->u.op.b);
+            if (op == EV_OP_ADD) return rt_vadd(a, b);
+            if (op == EV_OP_SUB) return rt_vsub(a, b);
+            return rt_vmul(a, b);
+        }
     }
     return ev_eval_expr(F, n);
 }
@@ -7154,9 +7200,14 @@ static void ev_assign_target(EvFrame *F, EvNode *t, rt_val val)
         if (star < 0 && rt_val_is_tuple(val)) {
             const rt_tuple *tup = rt_val_tuple_ptr(val);
             if (tup->len == n) {
-                EvNode **items = t->u.seq.items;
                 const rt_val *src = tup->items;
                 rt_val *slots = F->slots;
+                const int *ls = t->u.seq.local_slots;
+                if (ls) {
+                    for (int i = 0; i < n; i++) slots[ls[i]] = src[i];
+                    return;
+                }
+                EvNode **items = t->u.seq.items;
                 for (int i = 0; i < n; i++) {
                     EvNode *it = items[i];
                     if (it->kind == EV_N_NAME && it->u.name.var_kind == EV_VAR_LOCAL) {
@@ -7297,12 +7348,12 @@ static rt_val ev_apply_augop(EvOp op, rt_val lhs, rt_val rhs)
 static inline rt_val ev_apply_cmp(EvOp op, rt_val a, rt_val b)
 {
     switch (op) {
-    case EV_OP_EQ:    return rt_val_richcmp(RT_PYCMP_EQ, a, b);
-    case EV_OP_NE:    return rt_val_richcmp(RT_PYCMP_NE, a, b);
-    case EV_OP_LT:    return rt_val_richcmp(RT_PYCMP_LT, a, b);
-    case EV_OP_LE:    return rt_val_richcmp(RT_PYCMP_LE, a, b);
-    case EV_OP_GT:    return rt_val_richcmp(RT_PYCMP_GT, a, b);
-    case EV_OP_GE:    return rt_val_richcmp(RT_PYCMP_GE, a, b);
+    case EV_OP_EQ:    return rt_val_both_int(a, b) ? rt_val_bool(a.bits == b.bits) : rt_val_richcmp(RT_PYCMP_EQ, a, b);
+    case EV_OP_NE:    return rt_val_both_int(a, b) ? rt_val_bool(a.bits != b.bits) : rt_val_richcmp(RT_PYCMP_NE, a, b);
+    case EV_OP_LT:    return rt_val_both_int(a, b) ? rt_val_bool(rt_val_i48(a) < rt_val_i48(b)) : rt_val_richcmp(RT_PYCMP_LT, a, b);
+    case EV_OP_LE:    return rt_val_both_int(a, b) ? rt_val_bool(rt_val_i48(a) <= rt_val_i48(b)) : rt_val_richcmp(RT_PYCMP_LE, a, b);
+    case EV_OP_GT:    return rt_val_both_int(a, b) ? rt_val_bool(rt_val_i48(a) > rt_val_i48(b)) : rt_val_richcmp(RT_PYCMP_GT, a, b);
+    case EV_OP_GE:    return rt_val_both_int(a, b) ? rt_val_bool(rt_val_i48(a) >= rt_val_i48(b)) : rt_val_richcmp(RT_PYCMP_GE, a, b);
     case EV_OP_IN:    return rt_val_bool(rt_val_contains(b, a));
     case EV_OP_NOTIN: return rt_val_bool(!rt_val_contains(b, a));
     case EV_OP_IS:    return rt_val_bool(rt_val_is(a, b));
@@ -8009,8 +8060,8 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
         }
     }
     case EV_N_BINOP: {
-        rt_val a = ev_eval_fast(F, n->u.op.a);
-        rt_val b = ev_eval_fast(F, n->u.op.b);
+        rt_val a = ev_eval_leaf(F, n->u.op.a);
+        rt_val b = ev_eval_leaf(F, n->u.op.b);
         return ev_apply_binop(n->u.op.op, a, b);
     }
     case EV_N_BOOLOP: {
