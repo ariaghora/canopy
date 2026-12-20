@@ -1685,16 +1685,16 @@ def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
     tier_tu_cache = {f.name for f in cache.glob("tu-*.o")}
     tier_rt_cache = {f.name for f in cache.glob("rt-*.o")}
     calls_tier = [l for l in log_tier.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
-    tu0_calls = [l for l in calls_tier if "/tu0.c " in l]
     rt_base_calls = [l for l in calls_tier if "/rt_base.c " in l]
     rt_eval_calls = [l for l in calls_tier if "/rt_core_eval.c " in l]
-    if not tu0_calls or " -O2 " not in tu0_calls[0] or "-fvisibility=hidden" in tu0_calls[0]:
-        return Result("smoke", name, "fail", f"expected tu0 at -O2 without -fvisibility=hidden, got: {tu0_calls}")
+    tu_calls_tier = [l for l in calls_tier if "/tu" in l and ".c " in l]
+    main_tu_calls = [l for l in tu_calls_tier if " -O2 " in l and "-fvisibility=hidden" not in l]
+    if len(main_tu_calls) != 1:
+        return Result("smoke", name, "fail", f"expected exactly 1 main TU at -O2 without -fvisibility=hidden, got {len(main_tu_calls)}: {main_tu_calls}")
     if not rt_base_calls or " -O2 " not in rt_base_calls[0] or "-fvisibility=hidden" not in rt_base_calls[0]:
         return Result("smoke", name, "fail", f"expected rt_base.c at -O2 -fvisibility=hidden, got: {rt_base_calls}")
     if not rt_eval_calls or (" -Oz " not in rt_eval_calls[0] and " -Os " not in rt_eval_calls[0]) or "-fvisibility=hidden" not in rt_eval_calls[0]:
         return Result("smoke", name, "fail", f"expected rt_core_eval.c at -Oz/-Os -fvisibility=hidden, got: {rt_eval_calls}")
-    tu_calls_tier = [l for l in calls_tier if "/tu" in l and "/tu0.c " not in l]
     has_o2_tu = any(" -O2 " in l and "-fvisibility=hidden" in l for l in tu_calls_tier)
     has_size_tu = any((" -Oz " in l or " -Os " in l) and "-fvisibility=hidden" in l for l in tu_calls_tier)
     if not (has_o2_tu and has_size_tu):
