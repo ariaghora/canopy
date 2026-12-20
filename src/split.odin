@@ -40,9 +40,9 @@ Split_Item :: struct {
 }
 
 Split_Decl :: struct {
-	name:     string,
-	text:     string,
-	mentions: []string, // the identifiers of `text`
+	name:          string,
+	text:          string,
+	mention_decls: []int, // indices into `pool` directly referenced by `text`
 	droppable: bool, // a variable or function of the main file (`py_...`): the file of another module does not need it
 }
 
@@ -130,32 +130,87 @@ split_ident_byte :: proc(c: u8) -> bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// The distinct identifiers of `text` (a word may sit inside a string or a comment: that only adds a declaration).
-split_idents :: proc(text: string, allocator := context.allocator) -> []string {
-	seen := make(map[string]struct{}, 16, context.temp_allocator)
-	out := make([dynamic]string, 0, 16, allocator)
+// Fast lookup table: 0 = non-ident, 1 = ident-start ([A-Za-z_]), 2 = digit ([0-9]).
+split_ident_table: [256]u8
+split_ident_table_ready: bool
+
+split_ensure_ident_table :: proc() {
+	if split_ident_table_ready {
+		return
+	}
+	for c in 'a' ..= 'z' {
+		split_ident_table[u8(c)] = 1
+	}
+	for c in 'A' ..= 'Z' {
+		split_ident_table[u8(c)] = 1
+	}
+	split_ident_table['_'] = 1
+	for c in '0' ..= '9' {
+		split_ident_table[u8(c)] = 2
+	}
+	split_ident_table_ready = true
+}
+
+// Collect distinct `pool` indices referenced by identifiers in `text`, skipping C string literals and
+// using the exact 2-byte prefix filter `prefix2` to reject ~85% of non-pool identifiers in 1 cycle.
+split_scan_pool_refs :: proc(
+	text: string,
+	by_name: ^map[string][dynamic]int,
+	prefix2: []bool,
+	min_len: int,
+	seen_pool: []bool,
+	out: ^[dynamic]int,
+) {
+	tbl := &split_ident_table
+	n := len(text)
 	i := 0
-	for i < len(text) {
+	for i < n {
 		c := text[i]
-		if split_ident_byte(c) && !(c >= '0' && c <= '9') {
+		kind := tbl[c]
+		if kind == 1 {
 			start := i
-			for i < len(text) && split_ident_byte(text[i]) {
+			i += 1
+			for i < n && tbl[text[i]] != 0 {
 				i += 1
 			}
-			word := text[start:i]
-			if word not_in seen {
-				seen[word] = {}
-				append(&out, word)
+			wlen := i - start
+			if wlen >= min_len {
+				p2 := (u32(c) << 8) | (u32(text[start + 1]) if wlen >= 2 else 0)
+				if prefix2[p2] {
+					word := text[start:i]
+					if list, found := by_name[word]; found {
+						for idx in list {
+							if !seen_pool[idx] {
+								seen_pool[idx] = true
+								append(out, idx)
+							}
+						}
+					}
+				}
 			}
-		} else if c >= '0' && c <= '9' {
-			for i < len(text) && split_ident_byte(text[i]) {
+		} else if c == '"' {
+			// Skip C string literal contents (cannot contain C declaration references).
+			i += 1
+			for i < n {
+				sc := text[i]
+				if sc == '\\' {
+					i += 2
+				} else if sc == '"' {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+		} else if kind == 2 {
+			i += 1
+			for i < n && tbl[text[i]] != 0 {
 				i += 1
 			}
 		} else {
 			i += 1
 		}
 	}
-	return out[:]
 }
 
 // The identifier that ends `text` before trailing spaces ("", when there is none).
@@ -241,14 +296,69 @@ split_add_decl :: proc(pool: ^[dynamic]Split_Decl, by_name: ^map[string][dynamic
 }
 
 Split_Mentions_Ctx :: struct {
-	pool: []Split_Decl,
+	pool:    []Split_Decl,
+	by_name: ^map[string][dynamic]int,
+	prefix2: []bool,
+	min_len: int,
 }
 
 split_mentions_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
 	_ = worker_id
 	ctx := (^Split_Mentions_Ctx)(user_data)
+	tbl := &split_ident_table
+	deps := make([dynamic]int, 0, 16, context.temp_allocator)
 	for i in start ..< end {
-		ctx.pool[i].mentions = split_idents(ctx.pool[i].text, context.allocator)
+		clear(&deps)
+		text := ctx.pool[i].text
+		n := len(text)
+		p := 0
+		for p < n {
+			c := text[p]
+			kind := tbl[c]
+			if kind == 1 {
+				s := p
+				p += 1
+				for p < n && tbl[text[p]] != 0 {
+					p += 1
+				}
+				wlen := p - s
+				if wlen >= ctx.min_len {
+					p2 := (u32(c) << 8) | (u32(text[s + 1]) if wlen >= 2 else 0)
+					if ctx.prefix2[p2] {
+						word := text[s:p]
+						if list, found := ctx.by_name[word]; found {
+							for idx in list {
+								if idx == i {
+									continue
+								}
+								dup := false
+								for prev in deps {
+									if prev == idx {
+										dup = true
+										break
+									}
+								}
+								if !dup {
+									append(&deps, idx)
+								}
+							}
+						}
+					}
+				}
+			} else if kind == 2 {
+				p += 1
+				for p < n && tbl[text[p]] != 0 {
+					p += 1
+				}
+			} else {
+				p += 1
+			}
+		}
+		if len(deps) > 0 {
+			out := make([]int, len(deps), context.allocator)
+			copy(out, deps[:])
+			ctx.pool[i].mention_decls = out
+		}
 	}
 }
 
@@ -257,6 +367,8 @@ Split_Units_Ctx :: struct {
 	items:         []Split_Item,
 	pool:          []Split_Decl,
 	by_name:       ^map[string][dynamic]int,
+	prefix2:       []bool,
+	min_len:       int,
 	owners:        []int,
 	owner_buckets: [][]int,
 	out:           []Split_Unit,
@@ -265,34 +377,38 @@ Split_Units_Ctx :: struct {
 split_build_unit_text :: proc(
 	preamble: []string,
 	pool: []Split_Decl,
-	by_name: ^map[string][dynamic]int,
-	body_idents: []string,
+	seed_decls: []int,
 	body_text: string,
 	o: int,
 	drop_main: bool,
 ) -> (text: string, saw_droppable: bool) {
 	need := make([]bool, len(pool), context.temp_allocator)
-	visited := make(map[string]struct{}, len(body_idents) * 2 + 16, context.temp_allocator)
-	work := make([dynamic]string, 0, len(body_idents) + 32, context.temp_allocator)
-	append(&work, ..body_idents)
-	for len(work) > 0 {
-		tok := pop(&work)
-		if tok in visited {
+	work := make([dynamic]int, 0, len(seed_decls) + 32, context.temp_allocator)
+	for idx in seed_decls {
+		if need[idx] {
 			continue
 		}
-		visited[tok] = {}
-		if list, found := by_name[tok]; found {
-			for idx in list {
-				if !need[idx] {
-					if drop_main && o != 0 && pool[idx].droppable {
-						continue
-					}
-					need[idx] = true
-					if pool[idx].droppable {
-						saw_droppable = true
-					}
-					append(&work, ..pool[idx].mentions)
+		if drop_main && o != 0 && pool[idx].droppable {
+			continue
+		}
+		need[idx] = true
+		if pool[idx].droppable {
+			saw_droppable = true
+		}
+		append(&work, idx)
+	}
+	for len(work) > 0 {
+		idx := pop(&work)
+		for dep in pool[idx].mention_decls {
+			if !need[dep] {
+				if drop_main && o != 0 && pool[dep].droppable {
+					continue
 				}
+				need[dep] = true
+				if pool[dep].droppable {
+					saw_droppable = true
+				}
+				append(&work, dep)
 			}
 		}
 	}
@@ -322,6 +438,8 @@ split_build_unit_text :: proc(
 split_units_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
 	_ = worker_id
 	ctx := (^Split_Units_Ctx)(user_data)
+	seen_pool := make([]bool, len(ctx.pool), context.temp_allocator)
+	seed_decls := make([dynamic]int, 0, 128, context.temp_allocator)
 	for oi in start ..< end {
 		o := ctx.owners[oi]
 		bucket := ctx.owner_buckets[oi]
@@ -334,13 +452,17 @@ split_units_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 			strings.write_string(&body, ctx.items[item_idx].body)
 		}
 		body_text := strings.to_string(body)
-		body_idents := split_idents(body_text, context.temp_allocator)
+		clear(&seed_decls)
+		split_scan_pool_refs(body_text, ctx.by_name, ctx.prefix2, ctx.min_len, seen_pool, &seed_decls)
+		for idx in seed_decls {
+			seen_pool[idx] = false
+		}
 
-		text0, saw_droppable := split_build_unit_text(ctx.preamble, ctx.pool, ctx.by_name, body_idents, body_text, o, false)
+		text0, saw_droppable := split_build_unit_text(ctx.preamble, ctx.pool, seed_decls[:], body_text, o, false)
 		if o == 0 || !saw_droppable {
 			ctx.out[oi] = Split_Unit{owner = o, text = text0}
 		} else {
-			text1, _ := split_build_unit_text(ctx.preamble, ctx.pool, ctx.by_name, body_idents, body_text, o, true)
+			text1, _ := split_build_unit_text(ctx.preamble, ctx.pool, seed_decls[:], body_text, o, true)
 			if text0 == text1 {
 				ctx.out[oi] = Split_Unit{owner = o, text = text0}
 			} else {
@@ -350,20 +472,70 @@ split_units_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 	}
 }
 
+// Read the next line starting at `pos` in `s` without allocating. `end_nl` is the byte offset just past '\n' (or len(s)).
+split_next_line :: proc(s: string, pos: int) -> (line: string, line_end: int, next_pos: int) {
+	n := len(s)
+	i := pos
+	for i < n && s[i] != '\n' {
+		i += 1
+	}
+	le := i
+	if le > pos && s[le - 1] == '\r' {
+		le -= 1
+	}
+	np := i + 1 if i < n else n
+	return s[pos:le], le, np
+}
+
+// Build a zero-copy slice of `c_text` when `front` is empty and no CRLF conversion is needed; otherwise assemble once.
+split_make_body :: proc(c_text: string, front: []string, body_start, body_end: int, had_cr: bool) -> string {
+	has_nl := body_end > body_start && c_text[body_end - 1] == '\n'
+	if len(front) == 0 && !had_cr && has_nl {
+		return c_text[body_start:body_end]
+	}
+	cap_hint := (body_end - body_start) + 2
+	for f in front {
+		cap_hint += len(f) + 1
+	}
+	sb := strings.builder_make_len_cap(0, cap_hint)
+	for f in front {
+		strings.write_string(&sb, f)
+		strings.write_byte(&sb, '\n')
+	}
+	if !had_cr {
+		strings.write_string(&sb, c_text[body_start:body_end])
+		if !has_nl {
+			strings.write_byte(&sb, '\n')
+		}
+	} else {
+		for k in body_start ..< body_end {
+			if c_text[k] != '\r' {
+				strings.write_byte(&sb, c_text[k])
+			}
+		}
+		if !has_nl {
+			strings.write_byte(&sb, '\n')
+		}
+	}
+	return strings.to_string(sb)
+}
+
 // Cut `c_text` into one file per module. ok = false: the text has a shape that is not handled, compile it as one file.
 split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
-	lines := strings.split_lines(c_text)
-	preamble := make([dynamic]string)
-	items := make([dynamic]Split_Item)
+	split_ensure_ident_table()
+	n_text := len(c_text)
+	preamble := make([dynamic]string, 0, 8)
+	items := make([dynamic]Split_Item, 0, max(64, n_text / 1024))
 	front := make([dynamic]string) // `#define` lines and comments that wait for the item they belong to
-	i := 0
-	for i < len(lines) {
+	pos := 0
+	for pos < n_text {
 		if (len(items) & 255) == 0 && progress_stage_due() {
-			progress_stage_update("splitting C (%d/%d lines)", i, len(lines))
+			progress_stage_update("splitting C (%d/%d KB)", pos / 1024, n_text / 1024)
 		}
-		line := lines[i]
+		line_start := pos
+		line, line_end, next_pos := split_next_line(c_text, pos)
 		if line == "" {
-			i += 1
+			pos = next_pos
 			continue
 		}
 		if strings.has_prefix(line, "#include") || strings.has_prefix(line, "#pragma") || strings.has_prefix(line, "#define RT_SINGLE_THREADED") {
@@ -371,12 +543,12 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 				return nil, false
 			}
 			append(&preamble, line)
-			i += 1
+			pos = next_pos
 			continue
 		}
 		if strings.has_prefix(line, "#define") {
 			append(&front, line)
-			i += 1
+			pos = next_pos
 			continue
 		}
 		if strings.has_prefix(line, "#undef") {
@@ -386,7 +558,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 			}
 			last := &items[len(items) - 1]
 			last.body = strings.concatenate({last.body, line, "\n"})
-			i += 1
+			pos = next_pos
 			continue
 		}
 		if strings.has_prefix(line, "#") || strings.has_prefix(line, "}") || line[0] == ' ' || line[0] == '\t' {
@@ -397,18 +569,34 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 				return nil, false
 			}
 			append(&front, line)
-			i += 1
+			pos = next_pos
 			continue
 		}
 		sig := split_unstatic(line)
-		end := i // the last line of the item
+		body_start := line_start + (len(line) - len(sig))
+		had_cr := line_end + 1 < next_pos
+		end_line := line
+		end_line_end := line_end
+		block_next := next_pos
 		is_block := strings.has_suffix(sig, "{")
 		if is_block {
-			end = i + 1
-			for end < len(lines) && !strings.has_prefix(lines[end], "}") {
-				end += 1
+			cur := next_pos
+			found_close := false
+			for cur < n_text {
+				el, ele, enp := split_next_line(c_text, cur)
+				if ele + 1 < enp {
+					had_cr = true
+				}
+				cur = enp
+				if len(el) > 0 && el[0] == '}' {
+					end_line = el
+					end_line_end = ele
+					block_next = enp
+					found_close = true
+					break
+				}
 			}
-			if end >= len(lines) {
+			if !found_close {
 				return nil, false
 			}
 		} else if !strings.has_suffix(sig, ";") {
@@ -417,13 +605,17 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 		item: Split_Item
 		switch {
 		case is_block && strings.has_prefix(sig, "struct ") && strings.has_suffix(sig, " {") && strings.count(sig, " ") == 2:
-			if lines[end] != "};" {
+			if end_line != "};" {
 				return nil, false
+			}
+			decl_str := c_text[line_start:end_line_end]
+			if had_cr {
+				decl_str, _ = strings.remove_all(decl_str, "\r")
 			}
 			item = Split_Item {
 				kind = .Type,
 				name = sig[len("struct "):len(sig) - 2],
-				decl = strings.join(lines[i:end + 1], "\n"),
+				decl = decl_str,
 			}
 		case is_block && strings.has_suffix(sig, ") {"):
 			p := strings.index_byte(sig, '(')
@@ -434,31 +626,23 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 			if name == "" {
 				return nil, false
 			}
-			parts := make([dynamic]string)
-			append(&parts, ..front[:])
-			append(&parts, sig)
-			append(&parts, ..lines[i + 1:end + 1])
 			item = Split_Item {
 				kind  = .Func,
 				name  = name,
-				body  = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
+				body  = split_make_body(c_text, front[:], body_start, block_next, had_cr),
 				decl  = strings.concatenate({sig[:len(sig) - 2], ";"}),
 			}
 			clear(&front)
 		case is_block && strings.has_suffix(sig, " = {"):
 			head := sig[:len(sig) - len(" = {")]
 			name := split_var_name(head)
-			if name == "" || strings.contains(head, "(") || !strings.has_suffix(lines[end], ";") {
+			if name == "" || strings.contains(head, "(") || !strings.has_suffix(end_line, ";") {
 				return nil, false
 			}
-			parts := make([dynamic]string)
-			append(&parts, ..front[:])
-			append(&parts, sig)
-			append(&parts, ..lines[i + 1:end + 1])
 			item = Split_Item {
 				kind = .Var,
 				name = name,
-				body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
+				body = split_make_body(c_text, front[:], body_start, block_next, had_cr),
 				decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 			}
 			clear(&front)
@@ -471,13 +655,10 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 				if name == "" || strings.contains(head, "(") {
 					return nil, false
 				}
-				parts := make([dynamic]string)
-				append(&parts, ..front[:])
-				append(&parts, sig)
 				item = Split_Item {
 					kind = .Var,
 					name = name,
-					body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
+					body = split_make_body(c_text, front[:], body_start, block_next, had_cr),
 					decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 				}
 				clear(&front)
@@ -496,13 +677,10 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 				if name == "" || p >= 0 {
 					return nil, false
 				}
-				parts := make([dynamic]string)
-				append(&parts, ..front[:])
-				append(&parts, sig)
 				item = Split_Item {
 					kind = .Var,
 					name = name,
-					body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
+					body = split_make_body(c_text, front[:], body_start, block_next, had_cr),
 					decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 				}
 				clear(&front)
@@ -522,7 +700,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 			item.owner = -2
 		}
 		append(&items, item)
-		i = end + 1
+		pos = block_next
 	}
 	if len(front) > 0 || len(preamble) == 0 {
 		return nil, false
@@ -557,7 +735,20 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 		owner_buckets[oi] = owner_map[o][:]
 	}
 
-	mentions_ctx := Split_Mentions_Ctx{pool = pool[:]}
+	prefix2 := make([]bool, 65536, context.temp_allocator)
+	min_len := max(int)
+	for name in by_name {
+		if len(name) == 0 {
+			continue
+		}
+		if len(name) < min_len {
+			min_len = len(name)
+		}
+		p2 := (u32(name[0]) << 8) | (u32(name[1]) if len(name) >= 2 else 0)
+		prefix2[p2] = true
+	}
+
+	mentions_ctx := Split_Mentions_Ctx{pool = pool[:], by_name = &by_name, prefix2 = prefix2, min_len = min_len}
 	par_for(len(pool), 256, 64, .Stage, &mentions_ctx, split_mentions_worker)
 
 	out := make([]Split_Unit, len(owners))
@@ -569,6 +760,8 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 		items         = items[:],
 		pool          = pool[:],
 		by_name       = &by_name,
+		prefix2       = prefix2,
+		min_len       = min_len,
 		owners        = owners,
 		owner_buckets = owner_buckets,
 		out           = out,
