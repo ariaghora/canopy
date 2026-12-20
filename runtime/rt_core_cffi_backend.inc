@@ -3312,9 +3312,7 @@ static rt_val cffi_fn_init_external_module(rt_val *a, int64_t n)
 
 rt_val rt_cffi_load_ext(rt_str mod_name, rt_str so_path, rt_str init_sym)
 {
-    rt_val existing;
     cffi_init_classes();
-    if (rt_dict_lookup(rt_sys_modules(), rt_val_str(mod_name), &existing)) return existing;
     char *path_c = (char *)rt_alloc((size_t)so_path.len + 1u);
     char *sym_c = (char *)rt_alloc((size_t)init_sym.len + 1u);
     memcpy(path_c, so_path.p, (size_t)so_path.len);
