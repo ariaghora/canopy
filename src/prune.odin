@@ -80,6 +80,7 @@ Prune_Log :: struct {
 	rt_opaque:              [dynamic]int,
 	rt_hier_opaque:         [dynamic]int,
 	rt_cls_attr_read:       [dynamic]int,
+	static_hier_slots:      [dynamic]int,
 	all_reflection:         bool,
 	computed_read_refl:     bool, // unconstrained getattr/hasattr/dir/__dict__ on unknown Value: only affects already-used/escaping classes
 	computed_set_refl:      bool, // unconstrained setattr/delattr on unknown Value: only affects @property / data descriptors of used classes
@@ -102,6 +103,7 @@ Prune_State :: struct {
 	global_dyn_attrs:       map[u32]bool,
 	global_attr_prefixes:   map[string]bool,
 	rt_hier_marked:         []bool,
+	static_sub_cids:        [][dynamic]int, // static cid -> direct static subclass cids
 	all_reflection:         bool,
 	computed_read_refl:     bool,
 	computed_set_refl:      bool,
@@ -116,6 +118,7 @@ Prune_State :: struct {
 	changed:                bool,
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
+	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
 	cur_self_name:          u32, // first parameter interned name (`self`/`cls`) of current runtime class method
 	mro_loop_name:          u32, // loop var interned name in `for cls in self.__class__.__mro__:`
 	mro_loop_rc:            int, // owning rt_classes idx for `mro_loop_sym` (-1 otherwise)
@@ -1217,6 +1220,16 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	}
 
 	scan_block(st, &cbody_var_to_rc, linked, stmts)
+	// Also link runtime classes defined inside dynamic module init functions (`__canopy_init_m*`).
+	for ii in 0 ..< len(ck_insts) {
+		if !st.inst_orig_used[ii] {
+			continue
+		}
+		fn := nodes[ck_insts[ii].node]
+		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+			scan_block(st, &cbody_var_to_rc, linked, list_get(fn.c))
+		}
+	}
 	// Any cbody not linked to a plain module-level assignment (e.g. local class in a function, decorated class)
 	// is conservatively marked used so its dunders stay reachable once its cbody runs.
 	for i in 0 ..< len(st.rt_classes) {
@@ -1549,6 +1562,27 @@ pr_mark_rt_hierarchy_opaque :: proc(st: ^Prune_State, rc_idx: int) {
 	}
 }
 
+pr_mark_static_hierarchy_slots :: proc(st: ^Prune_State, cid: int) {
+	if cid < 0 || cid >= len(classes) {
+		return
+	}
+	if st.log != nil {
+		if !st.cls_all_slots[cid] {
+			append(&st.log.static_hier_slots, cid)
+		}
+		return
+	}
+	if st.cls_all_slots[cid] {
+		return
+	}
+	pr_mark_cls_all_slots(st, cid)
+	if cid < len(st.static_sub_cids) {
+		for sub in st.static_sub_cids[cid] {
+			pr_mark_static_hierarchy_slots(st, sub)
+		}
+	}
+}
+
 // Resolves whether expression `obj` is a receiver whose reflection can be soundly scoped
 // (returns true if handled without falling back to global `all_reflection`).
 pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool {
@@ -1579,6 +1613,13 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 			is_lib_or_tp := source_is_combined && (ld_in_lib(path_at(pos)) || strings.contains(path_at(pos), "site-packages"))
 			if is_lib_or_tp || !st.rt_classes[st.cur_rt_cls].has_cls_attr_read {
 				pr_mark_rt_hierarchy_opaque(st, st.cur_rt_cls)
+				return true
+			}
+		}
+		if st.cur_static_cid >= 0 && st.cur_self_name != 0 && on.a == st.cur_self_name {
+			is_lib_or_tp := source_is_combined && (ld_in_lib(path_at(pos)) || strings.contains(path_at(pos), "site-packages"))
+			if is_lib_or_tp {
+				pr_mark_static_hierarchy_slots(st, st.cur_static_cid)
 				return true
 			}
 		}
@@ -2563,10 +2604,15 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		cm := cmethods[item.idx]
 		fn := nodes[cm.node]
 		saved_ret := st.cur_ret_type
+		saved_scid, saved_self := st.cur_static_cid, st.cur_self_name
 		st.cur_ret_type = Type_Id(types[symbols[cm.sym].type].a)
+		st.cur_static_cid = int(cm.cls)
+		params := list_get(fn.b)
+		st.cur_self_name = params[0] if len(params) >= 3 else 0
 		pr_scan_params_defaults(st, fn.b)
 		pr_scan_stmts(st, fn.c)
 		st.cur_ret_type = saved_ret
+		st.cur_static_cid, st.cur_self_name = saved_scid, saved_self
 		return
 	}
 	if rc_idx, is_cb := st.cbody_of_inst[item.idx]; is_cb {
@@ -2575,7 +2621,9 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		inst := ck_insts[item.idx]
 		fn := nodes[inst.node]
 		saved_ret := st.cur_ret_type
+		saved_scid := st.cur_static_cid
 		saved_rc, saved_self := st.cur_rt_cls, st.cur_self_name
+		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
 		if owner_rc, has_owner := st.rt_owner_of_inst[item.idx]; has_owner {
 			st.cur_rt_cls = owner_rc
@@ -2597,6 +2645,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		pr_scan_params_defaults(st, fn.b)
 		pr_scan_stmts(st, fn.c)
 		st.cur_ret_type = saved_ret
+		st.cur_static_cid = saved_scid
 		st.cur_rt_cls, st.cur_self_name = saved_rc, saved_self
 	}
 }
@@ -2669,6 +2718,9 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		for rc_idx in lg.rt_cls_attr_read {
 			pr_mark_rt_cls_attr_read(st, rc_idx)
 		}
+		for cid in lg.static_hier_slots {
+			pr_mark_static_hierarchy_slots(st, cid)
+		}
 	}
 }
 
@@ -2705,6 +2757,7 @@ prune_program :: proc() {
 		rt_alias_stmt     = make(map[u32]int, 16, context.temp_allocator),
 		rt_owner_of_inst  = make(map[int]int, 64, context.temp_allocator),
 		cur_rt_cls        = -1,
+		cur_static_cid    = -1,
 		mro_loop_rc       = -1,
 		dict_id           = intern("__dict__"),
 		subclasses_id     = intern("__subclasses__"),
@@ -2734,6 +2787,17 @@ prune_program :: proc() {
 	top_stmts := list_get(nodes[module_root].a)
 	pr_link_rt_class_sites(&st, top_stmts)
 	st.rt_hier_marked = make([]bool, len(st.rt_classes), context.temp_allocator)
+	st.static_sub_cids = make([][dynamic]int, n_classes, context.temp_allocator)
+	for cid in 0 ..< n_classes {
+		st.static_sub_cids[cid].allocator = context.temp_allocator
+	}
+	for cid in 0 ..< n_classes {
+		for b in classes[cid].bases {
+			if b.cid >= 0 && b.cid < n_classes {
+				append(&st.static_sub_cids[b.cid], cid)
+			}
+		}
+	}
 
 	// Root 1: module top-level statements.
 	st.cur_ret_type = TY_INVALID
