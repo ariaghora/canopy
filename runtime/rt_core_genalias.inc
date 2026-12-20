@@ -30,7 +30,7 @@ static void ga_put_c(ga_buf *b, const char *s) { ga_put(b, s, strlen(s)); }
 static void ga_repr_item(ga_buf *b, rt_val v)
 {
     extern int rt_class_is_builtin(rt_class *c);
-    if (rt_val_is_class(v)) {                                  /* _Py_typing_type_repr: module.qualname, or the bare qualname for builtins */
+    if (rt_val_is_class(v) || (rt_val_is_pyobj(v) && rt_pybridge_ops && rt_pybridge_ops->is_type(v))) { /* _Py_typing_type_repr: module.qualname, or the bare qualname for builtins */
         rt_val qual = rt_val_getattr_default(v, ga_nm("__qualname__"), rt_val_getattr(v, ga_nm("__name__")));
         rt_val mod = rt_val_getattr_default(v, ga_nm("__module__"), rt_val_none());
         if (rt_val_is_str(mod) && !(rt_val_str_ptr(mod)->len == 8 && memcmp(rt_val_str_ptr(mod)->p, "builtins", 8) == 0)) {

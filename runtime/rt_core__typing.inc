@@ -156,7 +156,7 @@ static void typ_format_type_repr(typ_buf *b, rt_val v)
         typ_put_c(b, "None");
         return;
     }
-    if (rt_val_is_class(v)) {
+    if (rt_val_is_class(v) || (rt_val_is_pyobj(v) && rt_pybridge_ops && rt_pybridge_ops->is_type(v))) {
         rt_val qual = rt_val_getattr_default(v, rt_name_c("__qualname__"), rt_val_getattr(v, rt_name_c("__name__")));
         rt_val mod = rt_val_getattr_default(v, rt_name_c("__module__"), rt_val_none());
         if (rt_val_is_str(mod) && !(rt_val_str_ptr(mod)->len == 8 && memcmp(rt_val_str_ptr(mod)->p, "builtins", 8) == 0)) {
@@ -164,7 +164,8 @@ static void typ_format_type_repr(typ_buf *b, rt_val v)
             typ_put_c(b, ".");
         }
         if (rt_val_is_str(qual)) typ_put_str(b, *rt_val_str_ptr(qual));
-        else typ_put_c(b, rt_val_class_ptr(v)->name);
+        else if (rt_val_is_class(v)) typ_put_c(b, rt_val_class_ptr(v)->name);
+        else typ_put_str(b, rt_val_repr(v));
         return;
     }
     if (typ_is_typealias(v)) {
@@ -211,7 +212,7 @@ static void typ_collect_one(rt_val item, rt_list *out)
         for (int64_t i = 0; i < rt_val_list_ptr(item)->len; i++) typ_collect_one(rt_list_item(rt_val_list_ptr(item), i), out);
         return;
     }
-    if (rt_val_is_class(item)) return;
+    if (rt_val_is_class(item) || (rt_val_is_pyobj(item) && rt_pybridge_ops && rt_pybridge_ops->is_type(item))) return;
     rt_val miss;
     memset(&miss, 0, sizeof miss);
     miss = rt_val_dummy();
@@ -263,7 +264,7 @@ static rt_val typ_subst_rec(rt_val item, rt_tuple *params, rt_tuple *args)
         }
         return rt_val_tuple(nt);
     }
-    if (rt_val_is_class(item)) return item;
+    if (rt_val_is_class(item) || (rt_val_is_pyobj(item) && rt_pybridge_ops && rt_pybridge_ops->is_type(item))) return item;
     rt_val miss;
     memset(&miss, 0, sizeof miss);
     miss = rt_val_dummy();
@@ -336,6 +337,7 @@ static bool typ_union_item_eq(rt_val a, rt_val b)
 static bool typ_is_unionable(rt_val v)
 {
     if (rt_val_is_none(v) || rt_val_is_class(v)) return true;
+    if (rt_val_is_pyobj(v) && rt_pybridge_ops && rt_pybridge_ops->is_unionable(v)) return true;
     if (typ_is_union(v) || typ_is_genalias(v) || typ_is_typevar(v) || typ_is_paramspec(v) || typ_is_typealias(v)) return true;
     if (rt_val_is_obj(v)) {
         rt_val miss;
@@ -353,7 +355,7 @@ static bool typ_is_unionable(rt_val v)
 static void typ_union_flatten_add(rt_list *out, rt_val item)
 {
     if (rt_val_is_none(item)) item = rt_val_class(&rt_type_NoneType);
-    if (typ_is_union(item)) {
+    if (typ_is_union(item) || (rt_val_is_pyobj(item) && rt_pybridge_ops && rt_pybridge_ops->is_union(item))) {
         rt_val sub = rt_val_getattr(item, rt_name_c("__args__"));
         if (rt_val_is_tuple(sub)) {
             for (int64_t i = 0; i < rt_val_tuple_ptr(sub)->len; i++) typ_union_flatten_add(out, rt_val_tuple_ptr(sub)->items[i]);
@@ -1180,7 +1182,7 @@ static rt_val typ_ann_type_repr(rt_val *a, int64_t n)
 {
     if (n != 1) rt_fail_fmt("TypeError", "type_repr() takes exactly one argument (%lld given)", (long long)n);
     rt_val v = a[0];
-    if (rt_val_is_class(v) || rt_val_is_func(v)) {
+    if (rt_val_is_class(v) || rt_val_is_func(v) || (rt_val_is_pyobj(v) && rt_pybridge_ops && rt_pybridge_ops->is_type(v))) {
         rt_val qual = rt_val_getattr_default(v, rt_name_c("__qualname__"), rt_val_getattr_default(v, rt_name_c("__name__"), cstr_val("?")));
         rt_val mod = rt_val_getattr_default(v, rt_name_c("__module__"), rt_val_none());
         if (rt_val_is_none(mod) || (rt_val_is_str(mod) && rt_val_str_ptr(mod)->len == 8 && memcmp(rt_val_str_ptr(mod)->p, "builtins", 8) == 0)) {

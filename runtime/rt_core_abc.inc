@@ -105,7 +105,8 @@ static rt_val abc_f_register(rt_val *a, int64_t n)
 {
     abc_argc("_abc_register", n, 2);
     rt_val self = a[0], subclass = a[1];
-    if (!rt_val_is_class(subclass)) rt_fail("TypeError", "Can only register classes");
+    if (!rt_val_is_class(subclass) && !(rt_val_is_pyobj(subclass) && rt_pybridge_ops && rt_pybridge_ops->is_type(subclass)))
+        rt_fail("TypeError", "Can only register classes");
     if (rt_issubclass(subclass, self)) return subclass;                 /* already a subclass */
     if (rt_issubclass(self, subclass)) rt_fail("RuntimeError", "Refusing to create an inheritance cycle");
     abc_data *d = abc_get_impl(self);
@@ -135,7 +136,8 @@ static rt_val abc_f_subclasscheck(rt_val *a, int64_t n)
 {
     abc_argc("_abc_subclasscheck", n, 2);
     rt_val self = a[0], subclass = a[1];
-    if (!rt_val_is_class(subclass)) rt_fail("TypeError", "issubclass() arg 1 must be a class");
+    if (!rt_val_is_class(subclass) && !(rt_val_is_pyobj(subclass) && rt_pybridge_ops && rt_pybridge_ops->is_type(subclass)))
+        rt_fail("TypeError", "issubclass() arg 1 must be a class");
     abc_data *d = abc_get_impl(self);
     if (abc_in(d->cache, subclass)) return rt_val_bool(1);
     if (d->negative_version < abc_counter) {
@@ -160,7 +162,9 @@ static rt_val abc_f_subclasscheck(rt_val *a, int64_t n)
         if (!rt_val_is(ok, rt_not_implemented())) rt_fail("AssertionError", "__subclasshook__ must return either False, True, or NotImplemented");
     }
     /* a direct subclass */
-    if (rt_class_is_subclass(rt_val_class_ptr(subclass), rt_val_class_ptr(self))) {
+    if (rt_val_is_class(subclass)
+        ? rt_class_is_subclass(rt_val_class_ptr(subclass), rt_val_class_ptr(self))
+        : (rt_pybridge_ops && rt_pybridge_ops->issubclass(subclass, self))) {
         rt_set_add(rt_val_set_ptr(d->cache), subclass);
         return rt_val_bool(1);
     }

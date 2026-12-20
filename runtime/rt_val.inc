@@ -812,6 +812,24 @@ rt_val rt_val_xor(rt_val a, rt_val b)
 rt_val rt_val_or(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_or(a, b);
+    if (rt_pybridge_ops && (rt_val_is_pyobj(a) != rt_val_is_pyobj(b))) {
+        rt_val py_side = rt_val_is_pyobj(a) ? a : b;
+        rt_val cn_side = rt_val_is_pyobj(a) ? b : a;
+        if (rt_pybridge_ops->is_unionable(py_side)) {
+            if (rt_typing_ops) {
+                rt_val u = rt_typing_ops->union_make(a, b);
+                if (!is_not_impl(u)) return u;
+            } else if (rt_val_is_class(cn_side) || rt_val_is_none(cn_side) ||
+                       (rt_val_is_obj(cn_side) && rt_val_obj_ptr(cn_side)->cls == &rt_type_union)) {
+                rt_obj *u = rt_obj_new(&rt_type_union, sizeof(rt_obj));
+                rt_val av = rt_val_is_none(a) ? rt_val_class(&rt_type_NoneType) : a;
+                rt_val bv = rt_val_is_none(b) ? rt_val_class(&rt_type_NoneType) : b;
+                rt_val items[2] = { av, bv };
+                rt_val_setattr(rt_val_obj(u), rt_name_c("__args__"), rt_val_tuple(rt_tuple_from(2, items)));
+                return rt_val_obj(u);
+            }
+        }
+    }
     PY_BINOP(RT_PYOP_OR, RT_PYOP_IOR);
     if (rt_val_is_set(a) && rt_val_is_set(b)) return rt_set_ops->binop('|', a, b);
     if (rt_val_is_dict(a) && rt_val_is_dict(b)) {                 /* dict | dict */

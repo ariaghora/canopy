@@ -575,14 +575,10 @@ rt_val rt_val_type(rt_val v)
 
 rt_bool rt_issubclass(rt_val c, rt_val spec)
 {
-    if ((rt_val_is_pyobj(c) || rt_val_is_pyobj(spec)) && rt_pybridge_ops)
+    if (rt_val_is_pyobj(c) && rt_val_is_pyobj(spec) && rt_pybridge_ops)
         return rt_pybridge_ops->issubclass(c, spec);
-    if (!rt_val_is_class(c)) rt_fail("TypeError", "issubclass() arg 1 must be a class");
-    if (rt_val_is_class(spec)) {
-        bool hooked;
-        if (rt_cls_ops && rt_cls_ops->check_hook(rt_val_class_ptr(spec), "__subclasscheck__", c, &hooked)) return hooked;
-        return rt_class_is_subclass(rt_val_class_ptr(c), rt_val_class_ptr(spec));
-    }
+    if (!rt_val_is_class(c) && !(rt_val_is_pyobj(c) && rt_pybridge_ops && rt_pybridge_ops->is_type(c)))
+        rt_fail("TypeError", "issubclass() arg 1 must be a class");
     if (rt_val_is_tuple(spec)) {
         for (int64_t i = 0; i < rt_val_tuple_ptr(spec)->len; i++) if (rt_issubclass(c, rt_val_tuple_ptr(spec)->items[i])) return true;
         return false;
@@ -591,12 +587,24 @@ rt_bool rt_issubclass(rt_val c, rt_val spec)
         rt_val args = rt_val_getattr(spec, rt_name_c("__args__"));
         if (rt_val_is_tuple(args)) {
             for (int64_t i = 0; i < rt_val_tuple_ptr(args)->len; i++) {
-                if (!rt_val_is_class(rt_val_tuple_ptr(args)->items[i]))
+                rt_val it = rt_val_tuple_ptr(args)->items[i];
+                if (!rt_val_is_class(it) && !(rt_val_is_pyobj(it) && rt_pybridge_ops && rt_pybridge_ops->is_type(it)))
                     rt_fail("TypeError", "issubclass() arg 2 cannot be a parameterized generic");
             }
             for (int64_t i = 0; i < rt_val_tuple_ptr(args)->len; i++) if (rt_issubclass(c, rt_val_tuple_ptr(args)->items[i])) return true;
             return false;
         }
+    }
+    if (rt_val_is_class(spec)) {
+        bool hooked;
+        if (rt_cls_ops && rt_cls_ops->check_hook(rt_val_class_ptr(spec), "__subclasscheck__", c, &hooked)) return hooked;
+        if (rt_val_is_pyobj(c)) {
+            return rt_pybridge_ops ? rt_pybridge_ops->issubclass(c, spec) : (rt_val_class_ptr(spec) == &rt_type_object);
+        }
+        return rt_class_is_subclass(rt_val_class_ptr(c), rt_val_class_ptr(spec));
+    }
+    if (rt_val_is_pyobj(spec) && rt_pybridge_ops) {
+        return rt_pybridge_ops->issubclass(c, spec);
     }
     if (rt_val_is_obj(spec)) {
         rt_val miss = rt_val_dummy();

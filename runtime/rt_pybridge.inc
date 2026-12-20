@@ -644,7 +644,7 @@ static PyObject *pyb_builtin_class_to_py(rt_class *c)
     if (c == &rt_type_type) return (PyObject *)&PyType_Type;
     if (c == &rt_type_range) return (PyObject *)&PyRange_Type;
     if (c == &rt_type_NoneType) return (PyObject *)Py_TYPE(Py_None);
-    if (c->is_exc) return pyb_exc_class_for_name(c->name);
+    if (c->is_exc && rt_class_is_builtin(c)) return pyb_exc_class_for_name(c->name);
     return NULL;
 }
 
@@ -1595,10 +1595,27 @@ static rt_val pyb_with_exit_none(rt_val mgr)
 
 static rt_bool pyb_isinstance(rt_val v, rt_val spec)
 {
+    if (rt_val_is_class(spec)) {
+        rt_class *sc = rt_val_class_ptr(spec);
+        if (sc == &rt_type_object) return true;
+        PyObject *bt = pyb_builtin_class_to_py(sc);
+        if (!bt) return false;
+        PyGILState_STATE gstate = PyGILState_Ensure();
+        PyObject *pv = pyb_rt_to_py(v, 0);
+        if (!pv) pyb_raise_from_pyerr(gstate);
+        int r = PyObject_IsInstance(pv, bt);
+        Py_DECREF(pv);
+        if (r < 0) pyb_raise_from_pyerr(gstate);
+        PyGILState_Release(gstate);
+        return r != 0;
+    }
     PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *ps = pyb_rt_to_py(spec, 0);
+    if (!ps) pyb_raise_from_pyerr(gstate);
+    if (ps == (PyObject *)&PyBaseObject_Type) { Py_DECREF(ps); PyGILState_Release(gstate); return true; }
+    if (rt_val_is_class(v) && ps == (PyObject *)&PyType_Type) { Py_DECREF(ps); PyGILState_Release(gstate); return true; }
     PyObject *pv = pyb_rt_to_py(v, 0);
-    PyObject *ps = pv ? pyb_rt_to_py(spec, 0) : NULL;
-    if (!pv || !ps) { Py_XDECREF(pv); Py_XDECREF(ps); pyb_raise_from_pyerr(gstate); }
+    if (!pv) { Py_DECREF(ps); pyb_raise_from_pyerr(gstate); }
     int r = PyObject_IsInstance(pv, ps);
     Py_DECREF(pv);
     Py_DECREF(ps);
@@ -1636,6 +1653,56 @@ static rt_bool pyb_isinstance_kind(rt_val v, int kind)
 
 static rt_bool pyb_issubclass(rt_val c, rt_val spec)
 {
+    if (rt_val_is_pyobj(c) && rt_val_is_class(spec)) {
+        PyGILState_STATE gstate = PyGILState_Ensure();
+        PyObject *pc = rt_val_pyobj_ptr(c)->py;
+        if (!pc || !PyType_Check(pc)) {
+            PyGILState_Release(gstate);
+            rt_fail("TypeError", "issubclass() arg 1 must be a class");
+        }
+        rt_class *sc = rt_val_class_ptr(spec);
+        if (sc == &rt_type_object) { PyGILState_Release(gstate); return true; }
+        PyObject *bt = pyb_builtin_class_to_py(sc);
+        if (!bt) { PyGILState_Release(gstate); return false; }
+        int r = PyObject_IsSubclass(pc, bt);
+        if (r < 0) pyb_raise_from_pyerr(gstate);
+        PyGILState_Release(gstate);
+        return r != 0;
+    }
+    if (rt_val_is_class(c) && rt_val_is_pyobj(spec)) {
+        rt_class *cc = rt_val_class_ptr(c);
+        (void)rt_class_is_subclass(cc, &rt_type_object);
+        PyGILState_STATE gstate = PyGILState_Ensure();
+        PyObject *ps = rt_val_pyobj_ptr(spec)->py;
+        if (!ps) {
+            PyGILState_Release(gstate);
+            rt_fail("TypeError", "issubclass() arg 2 must be a class, a tuple of classes, or a union");
+        }
+        PyObject *bt = pyb_builtin_class_to_py(cc);
+        if (bt) {
+            int r = PyObject_IsSubclass(bt, ps);
+            if (r < 0) pyb_raise_from_pyerr(gstate);
+            PyGILState_Release(gstate);
+            return r != 0;
+        }
+        int matched = 0;
+        int checked = 0;
+        for (int32_t i = 0; i < cc->nmro; i++) {
+            PyObject *mbt = pyb_builtin_class_to_py(cc->mro[i]);
+            if (!mbt) continue;
+            checked = 1;
+            int r = PyObject_IsSubclass(mbt, ps);
+            if (r < 0) pyb_raise_from_pyerr(gstate);
+            if (r) { matched = 1; break; }
+        }
+        if (!checked) {
+            int r = PyObject_IsSubclass((PyObject *)&PyBaseObject_Type, ps);
+            if (r < 0) pyb_raise_from_pyerr(gstate);
+            matched = r != 0;
+        }
+        PyGILState_Release(gstate);
+        return matched != 0;
+    }
     PyGILState_STATE gstate = PyGILState_Ensure();
     PyObject *pc = pyb_rt_to_py(c, 0);
     PyObject *ps = pc ? pyb_rt_to_py(spec, 0) : NULL;
@@ -1646,6 +1713,40 @@ static rt_bool pyb_issubclass(rt_val c, rt_val spec)
     if (r < 0) pyb_raise_from_pyerr(gstate);
     PyGILState_Release(gstate);
     return r != 0;
+}
+
+static rt_bool pyb_is_type(rt_val v)
+{
+    if (!rt_val_is_pyobj(v)) return false;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    rt_bool r = obj && PyType_Check(obj);
+    PyGILState_Release(gstate);
+    return r;
+}
+
+static rt_bool pyb_is_union(rt_val v)
+{
+    if (!rt_val_is_pyobj(v)) return false;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    rt_bool r = obj && Py_TYPE(obj)->tp_name && strcmp(Py_TYPE(obj)->tp_name, "types.UnionType") == 0;
+    PyGILState_Release(gstate);
+    return r;
+}
+
+static rt_bool pyb_is_unionable(rt_val v)
+{
+    if (!rt_val_is_pyobj(v)) return false;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *obj = rt_val_pyobj_ptr(v)->py;
+    rt_bool r = false;
+    if (obj) {
+        if (PyType_Check(obj)) r = true;
+        else if (Py_TYPE(obj)->tp_name && (strcmp(Py_TYPE(obj)->tp_name, "types.UnionType") == 0 || strcmp(Py_TYPE(obj)->tp_name, "types.GenericAlias") == 0)) r = true;
+    }
+    PyGILState_Release(gstate);
+    return r;
 }
 
 static rt_bool pyb_exc_match(rt_val exc, rt_val spec)
@@ -1807,6 +1908,9 @@ static const rt_pybridge_ops_t pyb_ops_table = {
     .isinstance = pyb_isinstance,
     .isinstance_kind = pyb_isinstance_kind,
     .issubclass = pyb_issubclass,
+    .is_type = pyb_is_type,
+    .is_union = pyb_is_union,
+    .is_unionable = pyb_is_unionable,
     .exc_match = pyb_exc_match,
     .dir_list = pyb_dir_list,
     .to_int = pyb_to_int,

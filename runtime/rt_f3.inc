@@ -328,12 +328,16 @@ rt_bool rt_f3_isinstance(rt_val x, rt_val spec)
         rt_val args = rt_val_getattr(spec, rt_name_c("__args__"));
         if (rt_val_is_tuple(args)) {
             for (int64_t i = 0; i < rt_val_tuple_ptr(args)->len; i++) {
-                if (!rt_val_is_class(rt_val_tuple_ptr(args)->items[i]))
+                rt_val it = rt_val_tuple_ptr(args)->items[i];
+                if (!rt_val_is_class(it) && !(rt_val_is_pyobj(it) && rt_pybridge_ops && rt_pybridge_ops->is_type(it)))
                     rt_fail("TypeError", "isinstance() arg 2 cannot be a parameterized generic");
             }
             for (int64_t i = 0; i < rt_val_tuple_ptr(args)->len; i++) if (rt_f3_isinstance(x, rt_val_tuple_ptr(args)->items[i])) return true;
             return false;
         }
+    }
+    if (rt_val_is_pyobj(spec) && rt_pybridge_ops) {
+        return rt_pybridge_ops->isinstance(x, spec);
     }
     if (rt_val_is_obj(spec)) {
         rt_val miss = rt_val_dummy();
@@ -348,6 +352,11 @@ rt_bool rt_f3_isinstance(rt_val x, rt_val spec)
 /* the test of a class whose metaclass does not define __instancecheck__ */
 rt_bool f3_isinstance_plain(rt_val x, rt_class *c)
 {
+    if (rt_val_is_pyobj(x)) {
+        if (c == &rt_type_object) return true;
+        return rt_pybridge_ops ? rt_pybridge_ops->isinstance(x, rt_val_class(c)) : false;
+    }
     rt_val t = rt_val_is_big(x) ? rt_val_class(&rt_type_int) : rt_val_type(x);        /* rt_val_type has no case for a big int */
+    if (!rt_val_is_class(t)) return c == &rt_type_object;
     return rt_class_is_subclass(rt_val_class_ptr(t), c);
 }
