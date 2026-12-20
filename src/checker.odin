@@ -1193,6 +1193,7 @@ check :: proc() {
 		if ck_strict {
 			ck_resolve_defaults()
 			ck_identity_resolve()
+			ck_elide_unbound_globals()
 			ck_finalize()
 			return
 		}
