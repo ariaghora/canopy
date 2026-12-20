@@ -494,7 +494,9 @@ strip_executable :: proc(opts: Options) {
 		return
 	}
 	when ODIN_OS == .Darwin {
-		_, _, _, _ = os.process_exec(os.Process_Desc{command = {"strip", opts.output}}, context.allocator)
+		// A full `strip` also removes the exported global symbols; a binary that exports the C-API shim to dlopen'ed CFFI modules keeps them.
+		strip_cmd := []string{"strip", "-x", opts.output} if cffi_shim_active else []string{"strip", opts.output}
+		_, _, _, _ = os.process_exec(os.Process_Desc{command = strip_cmd}, context.allocator)
 	}
 }
 

@@ -3268,7 +3268,6 @@ static rt_val cffi_ffi_set_errno(rt_val *a, int64_t n) { (void)n; cffi_errno_val
 
 static rt_val cffi_fn_init_external_module(rt_val *a, int64_t n)
 {
-    char libname[256];
     if (n != 1) rt_fail("TypeError", "_init_cffi_1_0_external_module() takes 1 argument");
     void **raw = (void **)(uintptr_t)cffi_to_u64(a[0]);
     if (!raw) rt_fail("ValueError", "NULL init struct pointer");
@@ -3303,10 +3302,6 @@ static rt_val cffi_fn_init_external_module(rt_val *a, int64_t n)
     rt_val mod = rt_mod_new(mname_s);
     nm_set(rt_val_obj_ptr(mod), "ffi", rt_val_obj(&cffi->hdr));
     nm_set(rt_val_obj_ptr(mod), "lib", rt_val_obj(&lib->hdr));
-    rt_dict *mods = rt_sys_modules();
-    rt_dict_set(mods, rt_val_str(mname_s), mod);
-    snprintf(libname, sizeof libname, "%s.lib", cffi->mod_name);
-    rt_dict_set(mods, sys_cstr(libname), rt_val_obj(&lib->hdr));
     return mod;
 }
 
