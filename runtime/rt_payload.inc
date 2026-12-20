@@ -250,18 +250,18 @@ static rt_val pl_method_func(const rt_name *n)
 
 static rt_val cls_native_new(rt_val *a, int64_t n);
 static rt_func pl_new_funcs[PLK_BYTEARRAY + 1] = {
-    { NULL, NULL, -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "list.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "dict.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "set.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "frozenset.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "tuple.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "str.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "int.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "float.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "complex.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "bytes.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
-    { cls_native_new, "bytearray.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 },
+    { NULL, NULL, -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "list.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "dict.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "set.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "frozenset.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "tuple.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "str.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "int.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "float.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "complex.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "bytes.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
+    { cls_native_new, "bytearray.__new__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 },
 };
 
 /* the attribute n of the builtin type m (a class of the mro that is one of them), as a function that takes the receiver first */
