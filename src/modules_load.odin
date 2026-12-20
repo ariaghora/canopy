@@ -147,6 +147,7 @@ Loaded_Module :: struct {
 	star_from:    [dynamic]int,
 	sites:        [dynamic]u32,
 	uncond_defs:  map[u32]bool, // unconditional top-level def/class/assign names never deleted at top level
+	used_hasattr_fold: bool,    // true when ld_hasattr_mod_guard folded a branch in this module
 }
 
 Ld_Import_Info :: struct {
@@ -1659,6 +1660,7 @@ ld_hasattr_mod_guard :: proc(mi: int, cond: u32) -> int {
 		return 0
 	}
 	if ld_modules[tmi].uncond_defs[attr_id] {
+		ld_modules[mi].used_hasattr_fold = true
 		return 2
 	}
 	return 0
@@ -8018,7 +8020,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	}
 	ld_build_reach_cache()
 	for mi in 1 ..< len(ld_modules) {
-		if ld_allows_c_fallback(mi) && !ld_in_lib(ld_modules[mi].path) {
+		if ld_allows_c_fallback(mi) && !ld_in_lib(ld_modules[mi].path) && ld_modules[mi].used_hasattr_fold {
 			ld_declare_lib_dead_names(mi)
 		}
 	}

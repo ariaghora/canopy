@@ -157,6 +157,8 @@ Prune_State :: struct {
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
 	mod_obj_vars:           [16]u32,      // stack-local names known to hold a ModuleType in current function
 	mod_obj_var_n:          int,
+	self_inst_vars:         [4]u32,       // stack-local names assigned `self.__class__(...)` / `self.__class__.__new__(...)`
+	self_inst_var_n:        int,
 	changed:                bool,
 	in_runtime_checkable:   bool,
 	in_functools_wraps:     bool,
@@ -423,6 +425,57 @@ pr_mod_var_remove :: proc(st: ^Prune_State, name: u32) {
 			return
 		}
 	}
+}
+
+pr_self_inst_var_has :: proc(st: ^Prune_State, name: u32) -> bool {
+	for i in 0 ..< st.self_inst_var_n {
+		if st.self_inst_vars[i] == name {
+			return true
+		}
+	}
+	return false
+}
+
+pr_self_inst_var_add :: proc(st: ^Prune_State, name: u32) {
+	if name == 0 || pr_self_inst_var_has(st, name) {
+		return
+	}
+	if st.self_inst_var_n < len(st.self_inst_vars) {
+		st.self_inst_vars[st.self_inst_var_n] = name
+		st.self_inst_var_n += 1
+	}
+}
+
+pr_self_inst_var_remove :: proc(st: ^Prune_State, name: u32) {
+	for i in 0 ..< st.self_inst_var_n {
+		if st.self_inst_vars[i] == name {
+			st.self_inst_var_n -= 1
+			st.self_inst_vars[i] = st.self_inst_vars[st.self_inst_var_n]
+			return
+		}
+	}
+}
+
+// True when `e` is `self.__class__(...)` or `self.__class__.__new__(...)` inside a runtime class method.
+pr_is_self_cls_inst_expr :: proc(st: ^Prune_State, e: u32) -> bool {
+	if st.cur_rt_cls < 0 || st.cur_self_name == 0 || e == 0 {
+		return false
+	}
+	nd := nodes[e]
+	if nd.kind != .Call {
+		return false
+	}
+	callee := nodes[nd.a]
+	if callee.kind == .Attribute && intern_get(callee.b) == "__class__" &&
+	   nodes[callee.a].kind == .Name && nodes[callee.a].a == st.cur_self_name {
+		return true
+	}
+	if callee.kind == .Attribute && intern_get(callee.b) == "__new__" &&
+	   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "__class__" &&
+	   nodes[nodes[callee.a].a].kind == .Name && nodes[nodes[callee.a].a].a == st.cur_self_name {
+		return true
+	}
+	return false
 }
 
 // True when `cond` is `isinstance(x, types.ModuleType)` (or `isinstance(x, ModuleType)` in Lib/site-packages).
@@ -2340,7 +2393,7 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 			pr_mark_rt_hierarchy_opaque(st, st.mro_loop_rc)
 			return true
 		}
-		if st.cur_rt_cls >= 0 && st.cur_self_name != 0 && on.a == st.cur_self_name {
+		if st.cur_rt_cls >= 0 && ((st.cur_self_name != 0 && on.a == st.cur_self_name) || pr_self_inst_var_has(st, on.a)) {
 			// For user-code classes where `K.m` was read directly on the class symbol, an unbound
 			// call `K.m(other_obj)` could pass an unrelated receiver; stay conservative there.
 			is_lib_or_tp := source_is_combined && (ld_in_lib(path_at(pos)) || strings.contains(path_at(pos), "site-packages"))
@@ -2539,6 +2592,11 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 				pr_mod_var_add(st, nodes[nd.a].a)
 			} else {
 				pr_mod_var_remove(st, nodes[nd.a].a)
+			}
+			if pr_is_self_cls_inst_expr(st, nd.b) {
+				pr_self_inst_var_add(st, nodes[nd.a].a)
+			} else {
+				pr_self_inst_var_remove(st, nodes[nd.a].a)
 			}
 		}
 		for t in list_get(nd.c) {
@@ -3578,9 +3636,11 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_rc, saved_self := st.cur_rt_cls, st.cur_self_name
 		saved_mv_n, saved_in_rc := st.mod_obj_var_n, st.in_runtime_checkable
 		saved_in_fw, saved_in_fu := st.in_functools_wraps, st.in_functools_upd_wrap
+		saved_si_n := st.self_inst_var_n
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
 		st.mod_obj_var_n = 0
+		st.self_inst_var_n = 0
 		st.in_runtime_checkable = pr_is_lib_runtime_checkable(item.idx)
 		st.in_functools_wraps = pr_is_lib_functools_wraps(item.idx)
 		st.in_functools_upd_wrap = pr_is_lib_functools_update_wrapper(item.idx)
@@ -3613,6 +3673,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.cur_rt_cls, st.cur_self_name = saved_rc, saved_self
 		st.mod_obj_var_n, st.in_runtime_checkable = saved_mv_n, saved_in_rc
 		st.in_functools_wraps, st.in_functools_upd_wrap = saved_in_fw, saved_in_fu
+		st.self_inst_var_n = saved_si_n
 	}
 }
 
