@@ -98,9 +98,9 @@ print("ga_unpacked:", getattr(ga, "__" + "unpacked__"), getattr(ga, "__typing_" 
 # 7. Conditional function-level `from ... import` binding a closure cell
 def make_imported_getter(flag):
     if flag:
-        from math import floor as fn
+        from inspect import isfunction as fn
     else:
-        from math import ceil as fn
+        from inspect import isclass as fn
 
     def apply(x):
         return fn(x)
@@ -108,7 +108,7 @@ def make_imported_getter(flag):
     return apply
 
 
-print("cell_import:", make_imported_getter(True)(3.7), make_imported_getter(False)(3.2))
+print("cell_import:", make_imported_getter(True)(make_imported_getter), make_imported_getter(False)(MyMeta))
 
 
 # 8. sys._framework, sys._home, sys.platlibdir, sys.implementation.version, sys._getframe(1).f_globals

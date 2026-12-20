@@ -148,8 +148,10 @@ class LocalType:
 with mmap.mmap(-1, 8) as mm2:
     print("inst_obj:", isinstance(mm2, object), isinstance(mm2, mmap.mmap), isinstance(mm2, LocalType))
     print("inst_tup:", isinstance(mm2, (LocalType, mmap.mmap)), isinstance(LocalType(), (mmap.mmap, LocalType)))
-    u1 = mmap.mmap | LocalType
-    u2 = LocalType | mmap.mmap | None
+    lt = [LocalType][0]
+    nt = [None][0]
+    u1 = mmap.mmap | lt
+    u2 = lt | mmap.mmap | nt
     print("union_inst:", isinstance(mm2, u1), isinstance(LocalType(), u1), isinstance(None, u2), isinstance(42, u2))
     print("sub_check:", issubclass(mmap.mmap, object), issubclass(mmap.mmap, LocalType), issubclass(LocalType, mmap.mmap))
 """
