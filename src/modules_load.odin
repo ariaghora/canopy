@@ -3305,9 +3305,14 @@ ld_import_handler_reraises :: proc(nd: Node) -> bool {
 // `else:` clause of that `try`, so an import in it (operator.py's `else: from _operator import __doc__`) is dead code.
 ld_body_raises_at_import :: proc(body: u32) -> bool {
 	for s in list_get(body) {
-		kind := nodes[s].kind
+		nd := nodes[s]
+		kind := nd.kind
 		if kind == .Import || kind == .Import_From {
 			if site, known := ld_sites[s]; known && site.err_class != "" {
+				return true
+			}
+		} else if kind == .If && nd.c != 0 {
+			if ld_body_raises_at_import(nd.b) && ld_body_raises_at_import(nd.c) {
 				return true
 			}
 		}
@@ -3318,10 +3323,17 @@ ld_body_raises_at_import :: proc(body: u32) -> bool {
 // If the body of a `try` raises at an import due to a missing host external C library, return its EXT_RT_UNITS index, else -1.
 ld_body_ext_missing :: proc(body: u32) -> int {
 	for s in list_get(body) {
-		kind := nodes[s].kind
+		nd := nodes[s]
+		kind := nd.kind
 		if kind == .Import || kind == .Import_From {
 			if site, known := ld_sites[s]; known && site.ext_missing > 0 {
 				return site.ext_missing - 1
+			}
+		} else if kind == .If && nd.c != 0 {
+			b_ext := ld_body_ext_missing(nd.b)
+			c_ext := ld_body_ext_missing(nd.c)
+			if b_ext >= 0 && c_ext >= 0 {
+				return b_ext
 			}
 		}
 	}
