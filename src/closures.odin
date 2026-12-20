@@ -116,7 +116,9 @@ cv_sorted :: proc(m: map[u32]bool) -> [dynamic]u32 {
 	for k in m {
 		append(&keys, k)
 	}
-	slice.sort(keys[:])
+	slice.sort_by(keys[:], proc(a, b: u32) -> bool {
+		return intern_get(a) < intern_get(b)
+	})
 	return keys
 }
 
