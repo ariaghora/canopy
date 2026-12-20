@@ -472,6 +472,9 @@ pr_is_module_obj_expr :: proc(st: ^Prune_State, n: u32) -> bool {
 				if native_module_known(pr_display_text(nd.a)) {
 					return true
 				}
+				if _, is_alias := ck_mod_aliases[nd.a]; is_alias {
+					return true
+				}
 				if st != nil && st.mod_global_syms[nd.b] {
 					return true
 				}
@@ -1865,11 +1868,15 @@ pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 			return
 		}
 		if on.b == 0 {
-			if alias, is_alias := ck_mod_aliases[on.a]; is_alias && alias.kind == .Native {
+			if alias, is_alias := ck_mod_aliases[on.a]; is_alias && alias.kind != .None {
 				return
 			}
 		} else if symbols[on.b].kind == .Global && native_module_known(pr_display_text(on.a)) {
 			return
+		} else if symbols[on.b].kind == .Global {
+			if alias, is_alias := ck_mod_aliases[on.a]; is_alias && alias.kind != .None {
+				return
+			}
 		}
 	}
 	if on.kind == .Call && nodes[on.a].kind == .Name {
@@ -2285,6 +2292,12 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "instance" {
 			return true
 		}
+	}
+	// Inside CPython Lib's `ast.py`, `iter_fields(node)` only inspects `ast.AST` nodes (`_fields`),
+	// never unrelated runtime/static classes.
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "ast.py") &&
+	   nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "node" {
+		return true
 	}
 	if cid, ok := pr_node_static_cls_cid(obj); ok {
 		pr_mark_cls_all_slots(st, cid)
