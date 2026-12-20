@@ -717,7 +717,8 @@ int64_t rt_obj_hash(rt_val o, const char **bad)
     mro_cache_ent *ce = &mro_cache[slot];
     uint8_t hres;
     rt_val hfn = rt_val_none();
-    if (ce->epoch == mro_epoch && ce->cls == c && ce->name == hash_name && ce->mode == MRO_MODE_HASH) {
+    uint64_t start_ep = mro_epoch;
+    if (ce->epoch == start_ep && ce->cls == c && ce->name == hash_name && ce->mode == MRO_MODE_HASH) {
         hres = ce->res;
         hfn = ce->val;
         if (mt) rt_lock_release(&rt_mro_lock);
@@ -745,13 +746,15 @@ int64_t rt_obj_hash(rt_val o, const char **bad)
             if (has_eq) { hres = MRO_HASH_UNHASHABLE; break; }
         }
         if (mt) rt_lock_acquire(&rt_mro_lock);
-        ce = &mro_cache[slot];
-        ce->epoch = mro_epoch;
-        ce->cls = c;
-        ce->name = hash_name;
-        ce->val = hfn;
-        ce->mode = MRO_MODE_HASH;
-        ce->res = hres;
+        if (!mt || mro_epoch == start_ep) {
+            ce = &mro_cache[slot];
+            ce->epoch = start_ep;
+            ce->cls = c;
+            ce->name = hash_name;
+            ce->val = hfn;
+            ce->mode = MRO_MODE_HASH;
+            ce->res = hres;
+        }
         if (mt) rt_lock_release(&rt_mro_lock);
     }
     if (hres == MRO_HASH_UNHASHABLE) { *bad = c->name; return 0; }

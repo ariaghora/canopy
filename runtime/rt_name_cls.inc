@@ -359,6 +359,7 @@ void rt_mro_cache_invalidate(void)
 static void mro_cache_gc_clear(void)
 {
     if ((uint32_t)(++mro_epoch) == 0u) mro_epoch++;
+    RT_ATOMIC_STORE_REL(&rt_mro_epoch_a, (uint32_t)mro_epoch);
     memset(mro_cache, 0, sizeof mro_cache);
 }
 

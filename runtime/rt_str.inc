@@ -46,7 +46,7 @@ rt_str sb_take(size_t mark) { rt_str r = make_str(g_sb.p + mark, g_sb.len - mark
 
 /* ---------- code point positions ---------- */
 
-static int sc_hook_registered;
+static rt_atomic_int sc_hook_registered;
 
 static void rt_str_ncp_clear(void)
 {
@@ -65,7 +65,10 @@ int64_t str_ncp(rt_str s)
     rt_thread_state *ts = rt_tls_get();
     if (s.p == ts->sc_p && s.len == ts->sc_len) return ts->sc_ncp;
     int64_t n = rt_str_len(s);
-    if (!sc_hook_registered) { sc_hook_registered = 1; rt_gc_add_sweep_hook(rt_str_ncp_clear); }
+    if (!RT_ATOMIC_LOAD_RELAXED(&sc_hook_registered)) {
+        rt_gc_add_sweep_hook(rt_str_ncp_clear);
+        RT_ATOMIC_STORE_REL(&sc_hook_registered, 1);
+    }
     ts->sc_p = s.p; ts->sc_len = s.len; ts->sc_ncp = n;
     return n;
 }

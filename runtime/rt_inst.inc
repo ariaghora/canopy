@@ -447,7 +447,8 @@ static void obj_mro_lookup(rt_class *c, const rt_name *n, uint8_t *out_res, rt_v
     bool mt = rt_mt_is_active();
     if (mt) rt_lock_acquire(&rt_mro_lock);
     mro_cache_ent *ce = &mro_cache[slot];
-    if (ce->epoch == mro_epoch && ce->cls == c && ce->name == n && ce->mode == MRO_MODE_OBJ) {
+    uint64_t start_ep = mro_epoch;
+    if (ce->epoch == start_ep && ce->cls == c && ce->name == n && ce->mode == MRO_MODE_OBJ) {
         *out_res = ce->res;
         *out_val = ce->val;
         if (mt) rt_lock_release(&rt_mro_lock);
@@ -502,13 +503,15 @@ classify:
     }
 store:
     if (mt) rt_lock_acquire(&rt_mro_lock);
-    ce = &mro_cache[slot];
-    ce->epoch = mro_epoch;
-    ce->cls = c;
-    ce->name = n;
-    ce->val = v;
-    ce->mode = MRO_MODE_OBJ;
-    ce->res = res;
+    if (!mt || mro_epoch == start_ep) {
+        ce = &mro_cache[slot];
+        ce->epoch = start_ep;
+        ce->cls = c;
+        ce->name = n;
+        ce->val = v;
+        ce->mode = MRO_MODE_OBJ;
+        ce->res = res;
+    }
     if (mt) rt_lock_release(&rt_mro_lock);
     *out_res = res;
     *out_val = v;
