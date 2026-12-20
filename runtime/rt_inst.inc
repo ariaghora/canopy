@@ -964,8 +964,22 @@ static bool func_find(const rt_func *f, const rt_name *n, rt_val *out)
                 vnames->items[vi++] = cstr_val(buf);
             }
         }
-        if (has_va) vnames->items[vi++] = cstr_val("args");
-        if (has_vkw) vnames->items[vi++] = cstr_val("kwargs");
+        if (has_va) {
+            const char *pn;
+            size_t pl;
+            if (rt_func_pname_slice(f, npos + nkw, &pn, &pl))
+                vnames->items[vi++] = rt_val_str(make_str(pn, (int64_t)pl));
+            else
+                vnames->items[vi++] = cstr_val("args");
+        }
+        if (has_vkw) {
+            const char *pn;
+            size_t pl;
+            if (rt_func_pname_slice(f, npos + nkw + has_va, &pn, &pl))
+                vnames->items[vi++] = rt_val_str(make_str(pn, (int64_t)pl));
+            else
+                vnames->items[vi++] = cstr_val("kwargs");
+        }
         rt_val empty_t = rt_val_tuple(rt_tuple_empty());
         rt_obj_extra_put(co, rt_name_c("co_name"), cstr_val(func_short_name(f)));
         rt_obj_extra_put(co, rt_name_c("co_qualname"), cstr_val(f->name ? f->name : "?"));
