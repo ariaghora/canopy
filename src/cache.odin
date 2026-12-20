@@ -26,6 +26,7 @@ RT_CACHE_KEEP :: 256 // pruning keeps the newest 256 runtime subsystem entries (
 TU_CACHE_KEEP :: 2048 // and the newest 2048 module entries (`tu-...`); a hit makes an entry the newest
 EXT_PROBE_CACHE_KEEP :: 256 // and the newest 256 external C-library probe entries (`ext-*.probe`)
 PCH_CACHE_KEEP :: 32 // and the newest 32 precompiled header pairs (`pch-*.pch` + `pch-*.h`)
+CCFP_CACHE_KEEP :: 64 // and the newest 64 compiler fingerprint entries (`ccfp-*.fp`)
 
 // The flags of the runtime and module compiles. The compile command and the cache key both use this list, so they
 // cannot differ. On ELF platforms (Linux/BSD), -ffunction-sections and -fdata-sections pair with -Wl,--gc-sections
@@ -345,8 +346,51 @@ cc_fp_cache_ok: bool
 cc_fp_cache_is_clang: bool
 cc_fp_cache_valid: bool
 
+// Key for disk-caching `cc_fingerprint`: resolved compiler path, binary size/mtime, relevant env vars,
+// and on macOS the active Xcode/CommandLineTools clang binary behind `/usr/bin/*` xcrun shims.
+cc_fp_meta_key :: proc(cc_path: string, info: os.File_Info) -> string {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	rt_hash_field(&ctx, RT_CACHE_FORMAT)
+	rt_hash_field(&ctx, "ccfp")
+	rt_hash_field(&ctx, cc_path)
+	rt_hash_field(&ctx, fmt.tprintf("%d %d", info.size, time.to_unix_nanoseconds(info.modification_time)))
+	for name in RT_CC_ENV {
+		value, set := os.lookup_env(name, context.temp_allocator)
+		rt_hash_field(&ctx, fmt.tprintf("%s=%s (%v)", name, value, set))
+	}
+	when ODIN_OS == .Darwin {
+		if strings.has_prefix(cc_path, "/usr/bin/") {
+			dev_dir := ""
+			if env_dev, ok := os.lookup_env("DEVELOPER_DIR", context.temp_allocator); ok && env_dev != "" {
+				dev_dir = env_dev
+			} else if link, lerr := os.read_link("/var/db/xcode_select_link", context.temp_allocator); lerr == nil && link != "" {
+				dev_dir = link
+			} else {
+				dev_dir = "/Library/Developer/CommandLineTools"
+			}
+			rt_hash_field(&ctx, dev_dir)
+			clang_candidates := [2]string {
+				fmt.tprintf("%s/usr/bin/clang", dev_dir),
+				fmt.tprintf("%s/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang", dev_dir),
+			}
+			for cand in clang_candidates {
+				if cinfo, cerr := os.stat(cand, context.temp_allocator); cerr == nil {
+					rt_hash_field(&ctx, cand)
+					rt_hash_field(&ctx, fmt.tprintf("%d %d", cinfo.size, time.to_unix_nanoseconds(cinfo.modification_time)))
+					break
+				}
+			}
+		}
+	}
+	digest: [32]byte
+	sha2.final(&ctx, digest[:])
+	return rt_hex(digest[:16])
+}
+
 // Hash of the C compiler and environment variables that steer it (resolved path, size, mtime, `--version`,
-// `-dumpmachine`, RT_CC_ENV). Memoized per compiler invocation so external probes and split builds share one query.
+// `-dumpmachine`, RT_CC_ENV). Memoized per compiler invocation and cached on disk in `cache_dir` so
+// incremental builds avoid spawning `cc --version` and `cc -dumpmachine` on every invocation.
 // Runtime source bytes are hashed per-TU by rt_unit_cache_key and tu_cache_key.
 cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	if cc_fp_cache_valid && cc_fp_cache_cc == cc {
@@ -362,6 +406,33 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
 		return "", false
 	}
+
+	cache_dir, has_cache := rt_cache_dir()
+	fp_path := ""
+	if has_cache && cache_dir != "" {
+		meta_key := cc_fp_meta_key(cc_path, info)
+		fp_path = fmt.tprintf("%s/ccfp-%s.fp", cache_dir, meta_key)
+		if raw, rerr := os.read_entire_file(fp_path, context.temp_allocator); rerr == nil {
+			text := strings.trim_space(string(raw))
+			if len(text) == 66 && text[64] == ' ' && (text[65] == '0' || text[65] == '1') {
+				valid_hex := true
+				for i in 0 ..< 64 {
+					c := text[i]
+					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+						valid_hex = false
+						break
+					}
+				}
+				if valid_hex {
+					res := strings.clone(text[:64])
+					is_clang := text[65] == '1'
+					cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, res, true, is_clang, true
+					return res, true
+				}
+			}
+		}
+	}
+
 	version, v_ok := rt_cc_query(cc, "--version")
 	machine, m_ok := rt_cc_query(cc, "-dumpmachine")
 	if !v_ok || !m_ok {
@@ -383,6 +454,20 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	res := rt_hex(digest[:])
 	is_clang := strings.contains(version, "clang")
 	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, res, true, is_clang, true
+
+	if fp_path != "" {
+		if os.is_dir(cache_dir) || os.make_directory_all(cache_dir, os.Permissions{.Read_User, .Write_User, .Execute_User}) == nil {
+			tmp_fp := fmt.tprintf("%s/.tmp-ccfp-%d.fp", cache_dir, os.get_pid())
+			payload := fmt.tprintf("%s %c\n", res, '1' if is_clang else '0')
+			if os.write_entire_file(tmp_fp, transmute([]byte)payload) == nil {
+				if os.rename(tmp_fp, fp_path) != nil {
+					_ = os.remove(tmp_fp)
+				}
+			} else {
+				_ = os.remove(tmp_fp)
+			}
+		}
+	}
 	return res, true
 }
 
@@ -660,6 +745,7 @@ cache_prune :: proc(dir: string) {
 	module_entries := make([dynamic]os.File_Info)
 	probe_entries := make([dynamic]os.File_Info)
 	pch_entries := make([dynamic]os.File_Info)
+	ccfp_entries := make([dynamic]os.File_Info)
 	for fi in infos {
 		switch {
 		case strings.has_prefix(fi.name, "rt-") && strings.has_suffix(fi.name, ".o"):
@@ -672,6 +758,8 @@ cache_prune :: proc(dir: string) {
 			append(&probe_entries, fi)
 		case strings.has_prefix(fi.name, "pch-") && strings.has_suffix(fi.name, ".pch"):
 			append(&pch_entries, fi)
+		case strings.has_prefix(fi.name, "ccfp-") && strings.has_suffix(fi.name, ".fp"):
+			append(&ccfp_entries, fi)
 		case strings.has_prefix(fi.name, ".tmp-") && time.since(fi.modification_time) > 24 * time.Hour:
 			_ = os.remove(strings.concatenate({dir, "/", fi.name}))
 		}
@@ -680,6 +768,7 @@ cache_prune :: proc(dir: string) {
 	cache_trim(dir, archive_entries[:], RT_CACHE_KEEP)
 	cache_trim(dir, module_entries[:], TU_CACHE_KEEP)
 	cache_trim(dir, probe_entries[:], EXT_PROBE_CACHE_KEEP)
+	cache_trim(dir, ccfp_entries[:], CCFP_CACHE_KEEP)
 	if len(pch_entries) > PCH_CACHE_KEEP {
 		slice.sort_by(pch_entries[:], proc(a, b: os.File_Info) -> bool {
 			return time.to_unix_nanoseconds(a.modification_time) > time.to_unix_nanoseconds(b.modification_time)
