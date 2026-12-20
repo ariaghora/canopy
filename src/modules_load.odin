@@ -2199,6 +2199,15 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 				if sn.c == 0 && nodes[sn.a].kind == .Name {
 					ld_modules[idx].uncond_defs[nodes[sn.a].a] = true
 				}
+			case .Import_From:
+				if intern_get(sn.a) != "__future__" {
+					iwords := list_get(sn.b)
+					for iw := 0; iw + 1 < len(iwords); iw += 2 {
+						if intern_get(iwords[iw]) != "*" {
+							ld_modules[idx].uncond_defs[iwords[iw + 1] if iwords[iw + 1] != 0 else iwords[iw]] = true
+						}
+					}
+				}
 			case .Del:
 				for t in list_get(sn.a) {
 					if nodes[t].kind == .Name {

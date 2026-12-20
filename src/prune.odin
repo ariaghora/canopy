@@ -3097,6 +3097,15 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 			if nodes[callee.a].kind == .Attribute && nodes[callee.a].b == st.dict_id {
 				mname := intern_get(callee.b)
 				recv := nodes[callee.a].a
+				// `obj.__dict__.update(d)` only writes instance attributes (class `__dict__` is a read-only
+				// mappingproxy) and invokes `d.keys()`; it never reflects on class methods.
+				if mname == "update" {
+					pr_mark_global_attr(st, st.keys_id)
+					pr_mark_global_attr(st, st.update_id)
+					pr_scan_expr(st, recv, false)
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
 				if pr_is_module_obj_expr(st, recv) {
 					pr_scan_expr(st, recv, false)
 					pr_scan_call_args_typed(st, nd, nil, 0)
