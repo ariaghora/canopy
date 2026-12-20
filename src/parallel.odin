@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:os"
+import "core:strconv"
 import "core:sync"
 import "core:thread"
 
@@ -59,9 +60,15 @@ par_pool: Par_Pool
 par_cached_cores: int
 
 // Number of logical workers available (including the main thread). Cached on first call.
+// Honors positive integer `CANOPY_THREADS` when set.
 par_worker_count :: proc() -> int {
 	if par_cached_cores == 0 {
 		n := os.get_processor_core_count()
+		if env, found := os.lookup_env("CANOPY_THREADS", context.temp_allocator); found && env != "" {
+			if parsed, ok := strconv.parse_int(env); ok && parsed >= 1 {
+				n = parsed
+			}
+		}
 		if n < 1 {
 			n = 1
 		}
