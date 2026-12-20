@@ -1325,6 +1325,37 @@ def test_multi_third_party_mpmath_patterns(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep else "pass", rep)
 
 
+def test_multi_third_party_sys_argv_slice(ctx: Ctx) -> Result:
+    """Third-party / CPython Lib modules (such as Lib/pdb.py) may mutate sys.argv via slice/item assignment."""
+    name = "multi/third-party-sys-argv-slice"
+    wd = ctx.work / "multi_third_party_sys_argv_slice"
+    ext = wd / "ext"
+    ext.mkdir(parents=True)
+    (ext / "tp_argv.py").write_text(
+        "import sys\n"
+        "def rewrite():\n"
+        "    saved = sys.argv[:]\n"
+        "    sys.argv[:] = ['prog', 'a', 'b']\n"
+        "    out = list(sys.argv[1:])\n"
+        "    sys.argv[:] = saved\n"
+        "    return out\n",
+        encoding="utf-8",
+    )
+    app = wd / "app"
+    app.mkdir()
+    script = app / "main.py"
+    script.write_text("import tp_argv\nprint(tp_argv.rewrite())\n", encoding="utf-8")
+    exp = sh(["env", "-u", "VIRTUAL_ENV", f"PYTHONPATH={ext}", "PYTHONHASHSEED=0",
+              ctx.python, "-X", "utf8", "-B", str(script)], ctx.timeout, cwd=app)
+    if exp.rc != 0:
+        return Result("multi", name, "fail", f"python3 failed ({describe_rc(exp)}):\n{text(exp.err)}")
+    got, err = _canopy_build_and_run(ctx, script, wd / "run", canopy_flags=["--path", str(ext)])
+    if got is None:
+        return Result("multi", name, "fail", err)
+    rep = compare_runs(exp, got)
+    return Result("multi", name, "fail" if rep else "pass", rep)
+
+
 def read_run_headers(path: Path) -> RunHeaders:
     """Leading comment block headers for warning tests:
         # warning: <line>: <substring>   (repeatable; exact set must match, in any order)
@@ -2133,6 +2164,7 @@ def main() -> int:
             jobs.append(("multi", "multi/third-party-ext-fallback", (lambda: test_multi_third_party_ext_fallback(ctx))))
             jobs.append(("multi", "multi/third-party-ext-reject", (lambda: test_multi_third_party_ext_reject(ctx))))
             jobs.append(("multi", "multi/third-party-mpmath-patterns", (lambda: test_multi_third_party_mpmath_patterns(ctx))))
+            jobs.append(("multi", "multi/third-party-sys-argv-slice", (lambda: test_multi_third_party_sys_argv_slice(ctx))))
         if "warnings" in wanted:
             jobs += [("warnings", f"warnings/{f.name}", (lambda f=f: test_warnings(ctx, f))) for f in warn_files]
             if warn_files:
