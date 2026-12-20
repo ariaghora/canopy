@@ -524,6 +524,8 @@ Builtin :: enum u8 {
 	Cls_Ns_Req, // hidden `__canopy_ns_req(ns, key)` for class-body LOAD_NAME with no enclosing binding
 	Cls_Ns_Set, // hidden `__canopy_ns_set(ns, key, val)` for class-body walrus store into ns
 	Mod_New, // hidden `__canopy_mkmod(name)` for synthesizing a runtime module object for a pure-Python module
+	Mod_Star, // hidden `__canopy_mod_star(dst, src)` for copying public attributes from a dynamic/CFFI module
+	Mod_Star_Get, // hidden `__canopy_star_get(m0, ..., name)` for runtime free-name lookup after `from <dyn> import *`
 	Aiter, // aiter(async_iterable)
 	Anext, // anext(async_iterator[, default])
 }

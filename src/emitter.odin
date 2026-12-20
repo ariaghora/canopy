@@ -4420,6 +4420,25 @@ em_call :: proc(n: Node) -> string {
 			em_ln("if (!rt_val_is_dummy(", vb, ")) rt_val_setattr(", mv, ", rt_name_c(", emf_c_lit(key), "), ", vb, ");")
 		}
 		return "0"
+	case .Mod_Star:
+		dst_v := em_box(em_lower(args[0]), nodes[args[0]].type)
+		src_v := em_box(em_lower(args[1]), nodes[args[1]].type)
+		em_ln("rt_mod_star_copy(", dst_v, ", ", src_v, ");")
+		return "0"
+	case .Mod_Star_Get:
+		nm_arg := args[len(args) - 1]
+		key := intern_get(nodes[nm_arg].a)
+		nmods := len(args) - 1
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "rt_mod_star_get((rt_val[]){")
+		for i in 0 ..< nmods {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			strings.write_string(&b, em_box(em_lower(args[i]), nodes[args[i]].type))
+		}
+		fmt.sbprintf(&b, "}}, %d, %s)", nmods, emf_c_lit(key))
+		return em_temp(TY_VALUE, strings.to_string(b))
 	case .Aiter:
 		a0 := em_box(em_lower(args[0]), nodes[args[0]].type)
 		return em_temp(TY_VALUE, fmt.tprintf("rt_val_call_method_nm(%s, %s, NULL, 0)", a0, emc_name(em_id_aiter)))

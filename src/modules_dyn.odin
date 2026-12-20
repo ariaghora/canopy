@@ -130,7 +130,7 @@ rw_module_getattr :: proc(n: u32) -> bool {
 	_, exported := rec.exports[name]
 	_, child := ld_child_module(target, name)
 	_, dynamic_attr := rec.exports[intern("__getattr__")]
-	if rec.self_replaced || name == u32(Name_Id.Dunder_Name) || (!exported && (child || dynamic_attr)) {
+	if rec.self_replaced || rec.has_dyn_attrs || name == u32(Name_Id.Dunder_Name) || (!exported && (child || dynamic_attr)) {
 		return false
 	}
 	present := exported && !rw_attr_unbound(target, name)

@@ -419,3 +419,46 @@ rt_val rt_mod_global_get(const char *mod_name, const char *var_name)
     }
     rt_fail_fmt("NameError", "name '%s' is not defined", var_name);
 }
+
+void rt_mod_star_copy(rt_val dst, rt_val src)
+{
+    rt_val miss = rt_val_dummy();
+    rt_val all_v = rt_val_getattr_default(src, rt_name_c("__all__"), miss);
+    if (!rt_val_is_dummy(all_v)) {
+        rt_iter it = rt_val_iter(all_v);
+        rt_val item;
+        while (rt_iter_next(&it, &item)) {
+            if (!rt_val_is_str(item)) {
+                rt_fail("TypeError", "attribute name must be string");
+            }
+            const rt_name *nm = rt_name_of_val(item);
+            rt_val val = rt_val_getattr(src, nm);
+            rt_val_setattr(dst, nm, val);
+        }
+        return;
+    }
+    rt_val names = rt_f3_dir(&src, 1);
+    rt_iter it = rt_val_iter(names);
+    rt_val k;
+    while (rt_iter_next(&it, &k)) {
+        if (!rt_val_is_str(k)) continue;
+        const rt_str *ks = rt_val_str_ptr(k);
+        if (ks->len == 0 || ks->p[0] == '_') continue;
+        const rt_name *nm = rt_name_of_val(k);
+        rt_val val = rt_val_getattr_default(src, nm, miss);
+        if (!rt_val_is_dummy(val)) {
+            rt_val_setattr(dst, nm, val);
+        }
+    }
+}
+
+rt_val rt_mod_star_get(const rt_val *mods, int64_t nmods, const char *name)
+{
+    const rt_name *nm = rt_name_c(name);
+    rt_val miss = rt_val_dummy();
+    for (int64_t i = nmods - 1; i >= 0; i--) {
+        rt_val v = rt_val_getattr_default(mods[i], nm, miss);
+        if (!rt_val_is_dummy(v)) return v;
+    }
+    rt_fail_fmt("NameError", "name '%s' is not defined", name);
+}

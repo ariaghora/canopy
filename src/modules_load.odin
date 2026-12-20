@@ -125,6 +125,7 @@ Loaded_Module :: struct {
 	parent:       int,
 	replaced_by:  int, // module that replaced this one via `sys.modules[__name__] = other` (-1 if none)
 	self_replaced: bool, // module assigns a custom object to `sys.modules[__name__]` (e.g. pygments.lexers _automodule)
+	has_dyn_attrs: bool, // module dynamically adds/mutates attributes via setattr/delattr/globals()/star-import
 	progress:     int,
 	inert:        int, // 0 not decided, 1 yes, 2 no, 3 being decided
 	from_mod:     int, // the module whose import loaded this one (-1 for the main file)
@@ -145,6 +146,7 @@ Loaded_Module :: struct {
 	unbound_imports: map[u32]bool, // names a failed guarded try/except ImportError import would have bound
 	all_names:    [dynamic]u32,
 	star_from:    [dynamic]int,
+	dyn_star_from: [dynamic]int, // modules with has_dyn_attrs imported via `from mod import *` (in statement order)
 	sites:        [dynamic]u32,
 	uncond_defs:  map[u32]bool, // unconditional top-level def/class/assign names never deleted at top level
 	used_hasattr_fold: bool,    // true when ld_hasattr_mod_guard folded a branch in this module
@@ -256,13 +258,20 @@ rw_is_builtin_name :: proc(id: u32) -> bool {
 			return true
 		}
 	}
+	for nb in CK_NEW_BUILTINS {
+		if !strings.has_prefix(nb.text, "__canopy_") && nb.text != "<format>" && nb.text == text {
+			return true
+		}
+	}
 	for e in CK_EXC_NAMES {
 		if e == text {
 			return true
 		}
 	}
 	return text == "NotImplemented" || text == "Ellipsis" || text == "__build_class__" || text == "sentinel" ||
-		text == "eval" || text == "exec" || text == "compile" || text == "__import__"
+		text == "eval" || text == "exec" || text == "compile" || text == "__import__" ||
+		text == "__name__" || text == "__doc__" || text == "__package__" || text == "__spec__" ||
+		text == "__file__" || text == "__loader__" || text == "__builtins__" || text == "__debug__"
 }
 ld_pre:           [dynamic]u32
 ld_native_pre:    [dynamic]u32
@@ -1045,6 +1054,7 @@ ld_new_module :: proc(name_id: u32, f: Ld_Found, parent: int) -> Loaded_Module {
 		defined = make(map[u32]bool),
 		all_names = make([dynamic]u32, 0, 8),
 		star_from = make([dynamic]int, 0, 4),
+		dyn_star_from = make([dynamic]int, 0, 2),
 		sites = make([dynamic]u32, 0, 8),
 	}
 }
@@ -5227,7 +5237,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 				ld_guarded_abort = true
 				return -1
 			}
-			fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only (in a third-party module, an import inside try/except ImportError runs the except branch instead)", prefix, prefix, found_file.path)
+			fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only; pass --pybridge to load C extensions via libpython (in a third-party module, an import inside try/except ImportError runs the except branch instead)", prefix, prefix, found_file.path)
 		}
 		if found_file.kind == .None {
 			if k == 0 && ld_is_c_module(part) && !(ctx.guarded && ld_allows_c_fallback(ctx.mi)) {
@@ -5648,7 +5658,7 @@ ld_resolve_from :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site) {
 						}
 						return
 					}
-					fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only (in a third-party module, an import inside try/except ImportError runs the except branch instead)", intern_get(sub_id), intern_get(sub_id), sub_found.path)
+					fatal(nodes[stmt].pos, "import of '%s' is not supported: '%s' is a C extension module (%s) and canopy compiles pure Python only; pass --pybridge to load C extensions via libpython (in a third-party module, an import inside try/except ImportError runs the except branch instead)", intern_get(sub_id), intern_get(sub_id), sub_found.path)
 				} else if sub_found.kind != .None {
 					sub_allow_c := ld_allows_c_fallback(ctx.mi)
 					if ctx.guarded || (ctx.func != 0 && sub_allow_c) {
@@ -5861,16 +5871,23 @@ ld_missing_name_text :: proc(target: int, attr: u32) -> string {
 
 // `from m import n`: n is a name of m's body, or comes from m's `__getattr__`, or the import raises ImportError.
 ld_compute_attr :: proc(mi: int, stmt: u32, b: Ld_Bind) {
-	exp, found := ld_modules[b.target].exports[b.attr]
-	if found {
-		ld_bind_from(mi, stmt, b.name, exp)
-		return
-	}
 	if t, is_mod := ld_modules[b.target].user_aliases[b.attr]; is_mod {
 		if old, bound_before := ld_modules[mi].user_aliases[b.name]; bound_before && old != t {
 			fatal(nodes[stmt].pos, "the name '%s' is bound to two different modules: canopy cannot tell which one a use means", intern_get(b.name))
 		}
 		ld_modules[mi].user_aliases[b.name] = t
+		return
+	}
+	if ld_modules[b.target].has_dyn_attrs {
+		copy_name := ld_mangle(mi, b.name)
+		ld_modules[mi].rename[b.name] = copy_name
+		ld_add_export(mi, b.name, .Global, copy_name, false, 0)
+		ld_record_mod_get(stmt, copy_name, intern(ld_shown_name(b.target)), b.attr)
+		return
+	}
+	exp, found := ld_modules[b.target].exports[b.attr]
+	if found {
+		ld_bind_from(mi, stmt, b.name, exp)
 		return
 	}
 	getattr_exp, has_getattr := ld_modules[b.target].exports[intern("__getattr__")]
@@ -5993,8 +6010,10 @@ ld_compute_site :: proc(mi: int, stmt: u32, site: ^Ld_Site) {
 		case .Attr:
 			ld_compute_attr(mi, stmt, b)
 		case .Star:
-			for nm in ld_star_names(b.target, nodes[stmt].pos) {
-				ld_compute_attr(mi, stmt, Ld_Bind{kind = .Attr, name = nm, target = b.target, attr = nm})
+			if !ld_modules[b.target].has_dyn_attrs {
+				for nm in ld_star_names(b.target, nodes[stmt].pos) {
+					ld_compute_attr(mi, stmt, Ld_Bind{kind = .Attr, name = nm, target = b.target, attr = nm})
+				}
 			}
 		case .Native:
 			// Re-apply in statement order so `from _warnings import warn` overrides an earlier `from _py_warnings import warn`.
@@ -6215,6 +6234,10 @@ ld_inert :: proc(mi: int) -> bool {
 		return true
 	}
 	if state != 0 {
+		return false
+	}
+	if ld_modules[mi].has_dyn_attrs || len(ld_modules[mi].dyn_star_from) > 0 {
+		ld_modules[mi].inert = 2
 		return false
 	}
 	ld_modules[mi].inert = 3
@@ -6654,43 +6677,45 @@ ld_emit_mod_objs :: proc(out: ^[dynamic]u32) {
 		})})
 		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = m_name}), b = mk}))
 		append(&if_body, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = var_name, flags = {.Global_Target}}), b = node_add(Node{kind = .Name, pos = pos, a = m_name})}))
-		for nat in rec.native_stars {
-			ntext := intern_get(nat)
-			alias_nm := intern(strings.concatenate({"__canopy_natmod_", ntext}))
-			key := fmt.tprintf("%s|0|%d|false", ntext, alias_nm)
-			if !ld_native_done[key] {
-				ld_native_done[strings.clone(key)] = true
-				append(&ld_native_pre, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{nat, alias_nm})}))
+		if !rec.has_dyn_attrs {
+			for nat in rec.native_stars {
+				ntext := intern_get(nat)
+				alias_nm := intern(strings.concatenate({"__canopy_natmod_", ntext}))
+				key := fmt.tprintf("%s|0|%d|false", ntext, alias_nm)
+				if !ld_native_done[key] {
+					ld_native_done[strings.clone(key)] = true
+					append(&ld_native_pre, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{nat, alias_nm})}))
+				}
+				m_dict := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = m_name}), b = intern("__dict__")})
+				n_dict := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = alias_nm}), b = intern("__dict__")})
+				upd := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Attribute, pos = pos, a = m_dict, b = intern("update")}), b = list_add([]u32{n_dict})})
+				append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = upd}))
 			}
-			m_dict := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = m_name}), b = intern("__dict__")})
-			n_dict := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = alias_nm}), b = intern("__dict__")})
-			upd := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Attribute, pos = pos, a = m_dict, b = intern("update")}), b = list_add([]u32{n_dict})})
-			append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = upd}))
-		}
-		modset_nm := intern("__canopy_mod_set")
-		for nm in rec.export_order {
-			if nm == u32(Name_Id.Dunder_Name) || (nm in rec.native_absent && !rec.defined[nm]) || nm in rec.non_value_exports {
-				continue
-			}
-			exp, found := rec.exports[nm]
-			if !found || exp.mangled == 0 {
-				continue
-			}
-			if ld_in_lib(rec.path) && rec.name_text != "codecs" && !ld_mod_ref(target, nm, 0) && !ld_attr_refs[nm] {
-				continue
-			}
-			if ld_allows_c_fallback(target) && exp.kind == .Func {
-				st := top_func_state[ld_ref_key(target, nm)]
-				if (st & 1) != 0 && (st & 2) == 0 {
+			modset_nm := intern("__canopy_mod_set")
+			for nm in rec.export_order {
+				if nm == u32(Name_Id.Dunder_Name) || (nm in rec.native_absent && !rec.defined[nm]) || nm in rec.non_value_exports {
 					continue
 				}
+				exp, found := rec.exports[nm]
+				if !found || exp.mangled == 0 {
+					continue
+				}
+				if ld_in_lib(rec.path) && rec.name_text != "codecs" && !ld_mod_ref(target, nm, 0) && !ld_attr_refs[nm] {
+					continue
+				}
+				if ld_allows_c_fallback(target) && exp.kind == .Func {
+					st := top_func_state[ld_ref_key(target, nm)]
+					if (st & 1) != 0 && (st & 2) == 0 {
+						continue
+					}
+				}
+				call_sa := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = modset_nm}), b = list_add([]u32{
+					node_add(Node{kind = .Name, pos = pos, a = m_name}),
+					node_add(Node{kind = .Str_Lit, pos = pos, a = nm}),
+					node_add(Node{kind = .Name, pos = pos, a = exp.mangled}),
+				})})
+				append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = call_sa}))
 			}
-			call_sa := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = modset_nm}), b = list_add([]u32{
-				node_add(Node{kind = .Name, pos = pos, a = m_name}),
-				node_add(Node{kind = .Str_Lit, pos = pos, a = nm}),
-				node_add(Node{kind = .Name, pos = pos, a = exp.mangled}),
-			})})
-			append(&if_body, node_add(Node{kind = .Expr_Stmt, pos = pos, a = call_sa}))
 		}
 		cond := node_add(Node{kind = .Compare, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = var_name}), b = list_add([]u32{u32(Op.Is), node_add(Node{kind = .None_Lit, pos = pos})})})
 		if_stmt := node_add(Node{kind = .If, pos = pos, a = cond, b = list_add(if_body[:])})
@@ -6741,6 +6766,16 @@ rw_module_attr :: proc(n: u32, target: int) {
 		return
 	}
 	if ld_modules[target].dyn_attrs[nd.b] {
+		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
+		rw_module_value(mod_call, target)
+		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
+		return
+	}
+	if ld_modules[target].has_dyn_attrs {
+		if sub, is_sub := ld_child_module(target, nd.b); is_sub {
+			rw_module_value(n, sub)
+			return
+		}
 		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
 		rw_module_value(mod_call, target)
 		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
@@ -6874,6 +6909,19 @@ rw_expr :: proc(n: u32) {
 				nodes[n] = nodes[read]
 				return
 			}
+			if len(ld_modules[rw_mi].dyn_star_from) > 0 && !(nd.a in ld_modules[rw_mi].defined) && !rw_is_builtin_name(nd.a) {
+				dmods := ld_modules[rw_mi].dyn_star_from
+				sargs := make([dynamic]u32, 0, len(dmods) + 1, context.temp_allocator)
+				for dm in dmods {
+					mc := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
+					rw_module_value(mc, dm)
+					append(&sargs, mc)
+				}
+				append(&sargs, node_add(Node{kind = .Str_Lit, pos = nd.pos, a = nd.a}))
+				callee := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_star_get")})
+				nodes[n] = Node{kind = .Call, pos = nd.pos, a = callee, b = list_add(sargs[:])}
+				return
+			}
 		}
 		return
 	case .Unary:
@@ -6895,8 +6943,9 @@ rw_expr :: proc(n: u32) {
 		if rw_module_getattr(n) || rw_callee_unbound(n) {
 			return
 		}
-		if rw_mi > 0 && ld_allows_c_fallback(rw_mi) && nodes[nd.a].kind == .Name && len(list_get(nd.b)) == 0 && nd.c == 0 && !rw_is_shadow(nodes[nd.a].a) &&
-		   (intern_get(nodes[nd.a].a) == "globals" || (!rw_f.on && intern_get(nodes[nd.a].a) == "locals")) {
+		if rw_mi > 0 && (ld_allows_c_fallback(rw_mi) || ld_modules[rw_mi].has_dyn_attrs) &&
+		   nodes[nd.a].kind == .Name && len(list_get(nd.b)) == 0 && nd.c == 0 && !rw_is_shadow(nodes[nd.a].a) &&
+		   (intern_get(nodes[nd.a].a) == "globals" || (!rw_f.on && (intern_get(nodes[nd.a].a) == "locals" || intern_get(nodes[nd.a].a) == "vars"))) {
 			mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_selfmod")})
 			rw_module_value(mod_call, rw_mi)
 			nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = intern("__dict__")}
@@ -7334,6 +7383,16 @@ rw_site :: proc(n: u32, out: ^[dynamic]u32, depth: int) {
 	}
 	ld_site_assigns(n, out)
 	for b in site.binds {
+		if b.kind == .Star && ld_modules[b.target].has_dyn_attrs && rw_mi > 0 {
+			dst := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("__canopy_mkmod")}), b = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = intern(ld_shown_name(rw_mi))})})})
+			src := node_add(Node{kind = .Name, pos = pos, a = intern("__canopy_mod")})
+			rw_module_value(src, b.target)
+			call := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("__canopy_mod_star")}), b = list_add([]u32{dst, src})})
+			append(out, node_add(Node{kind = .Expr_Stmt, pos = pos, a = call}))
+			continue
+		}
+	}
+	for b in site.binds {
 		if b.kind == .Native {
 			in_place := !rw_dyn_body && ((depth == 0 && site.direct) || (native_module_known(intern_get(b.native)) && (b.attr != 0 || b.star)))
 			ld_emit_native(site, n, b, out, in_place)
@@ -7360,7 +7419,7 @@ rw_func_site :: proc(n: u32, out: ^[dynamic]u32) {
 		if b.kind == .Attr {
 			if _, found := ld_modules[b.target].exports[b.attr]; !found {
 				_, has_getattr := ld_modules[b.target].exports[intern("__getattr__")]
-				if !has_getattr && !ld_modules[b.target].self_replaced {
+				if !has_getattr && !ld_modules[b.target].self_replaced && !ld_modules[b.target].has_dyn_attrs {
 					append(out, ld_raise_node(pos, "ImportError", ld_missing_name_text(b.target, b.attr)))
 					return
 				}
@@ -7371,6 +7430,9 @@ rw_func_site :: proc(n: u32, out: ^[dynamic]u32) {
 		switch b.kind {
 		case .Attr:
 			exp, found := ld_modules[b.target].exports[b.attr]
+			if ld_modules[b.target].has_dyn_attrs {
+				found = false
+			}
 			if found {
 				if exp.kind == .Global {
 					if rw_attr_check(b.target, b.attr) {
@@ -7971,7 +8033,7 @@ Ld_Sync_Item :: struct {
 }
 
 ld_collect_sync_items :: proc(mi: int, stmt: u32, items: ^[dynamic]Ld_Sync_Item) {
-	if !ld_modules[mi].self_replaced {
+	if !ld_modules[mi].self_replaced && !(mi > 0 && ld_modules[mi].has_dyn_attrs) {
 		return
 	}
 	sn := nodes[stmt]
@@ -8036,6 +8098,13 @@ ld_collect_sync_items :: proc(mi: int, stmt: u32, items: ^[dynamic]Ld_Sync_Item)
 						append(items, Ld_Sync_Item{attr = b.name, mangled = ren, mod_idx = -1})
 					}
 				case .Star:
+					if !ld_modules[b.target].has_dyn_attrs {
+						for nm in ld_star_names(b.target, sn.pos) {
+							if ren, ok := ld_modules[mi].rename[nm]; ok {
+								append(items, Ld_Sync_Item{attr = nm, mangled = ren, mod_idx = -1})
+							}
+						}
+					}
 				}
 			}
 		}
@@ -8048,7 +8117,7 @@ ld_emit_sync_items :: proc(mi: int, pos: u32, items: []Ld_Sync_Item, out: ^[dyna
 	}
 	shown := intern(ld_shown_name(mi))
 	mk_nm := intern("__canopy_mkmod")
-	sa_nm := intern("setattr")
+	sa_nm := intern("__canopy_mod_set")
 	for item in items {
 		val: u32 = 0
 		if item.mangled != 0 {
@@ -8080,13 +8149,25 @@ ld_emit_sync_items :: proc(mi: int, pos: u32, items: []Ld_Sync_Item, out: ^[dyna
 }
 
 ld_emit_self_replaced_meta :: proc(mi: int, out: ^[dynamic]u32) {
-	if !ld_modules[mi].self_replaced {
+	if !ld_modules[mi].self_replaced && !(mi > 0 && ld_modules[mi].has_dyn_attrs) {
 		return
 	}
 	rec := ld_modules[mi]
 	pos := nodes[rec.root].pos
 	shown := intern(ld_shown_name(mi))
 	mk_nm := intern("__canopy_mkmod")
+	m_origin := rec.path if !rec.is_namespace else ""
+	m_dir := rec.dir if rec.is_package else ""
+	mk_init := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = mk_nm}), b = list_add([]u32{
+		node_add(Node{kind = .Str_Lit, pos = pos, a = shown}),
+		node_add(Node{kind = .Str_Lit, pos = pos, a = intern(m_origin)}),
+		node_add(Node{kind = .Str_Lit, pos = pos, a = intern(m_dir)}),
+		node_add(Node{kind = .Str_Lit, pos = pos, a = intern(rec.pkg)}),
+	})})
+	append(out, node_add(Node{kind = .Expr_Stmt, pos = pos, a = mk_init}))
+	if !rec.self_replaced {
+		return
+	}
 	sa_nm := intern("setattr")
 	if rec.path != "" && !rec.is_namespace {
 		mk := node_add(Node{kind = .Call, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = mk_nm}), b = list_add([]u32{node_add(Node{kind = .Str_Lit, pos = pos, a = shown})})})
@@ -8336,6 +8417,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	for mi in 0 ..< len(ld_modules) {
 		ld_collect_defs_module(mi)
 	}
+	ld_detect_dyn_attr_mods()
 	for mi in 0 ..< len(ld_modules) {
 		ld_compute(mi)
 	}
@@ -8437,6 +8519,181 @@ ld_mark_eval_mod_objs :: proc() {
 		}
 		if has_dyn_imp || ld_modules[mi].parent == -1 || wanted[ld_modules[mi].name_text] {
 			ld_modules[mi].sync_mod_obj = true
+		}
+	}
+}
+
+// Resolve a module-reference expression inside module `mi` to a loaded module index, or -1 if unknown.
+ld_dyn_expr_mod_idx :: proc(mi: int, n: u32, mod_vars: map[u32]int, aliases: map[u32]int) -> int {
+	if n == 0 {
+		return -1
+	}
+	nd := nodes[n]
+	#partial switch nd.kind {
+	case .Name:
+		if t, ok := mod_vars[nd.a]; ok {
+			return t
+		}
+		if t, ok := aliases[nd.a]; ok {
+			return t
+		}
+	case .Call:
+		args := list_get(nd.b)
+		cn := ""
+		if nodes[nd.a].kind == .Name {
+			cn = intern_get(nodes[nd.a].a)
+		} else if nodes[nd.a].kind == .Attribute {
+			cn = intern_get(nodes[nd.a].b)
+		}
+		if (cn == "__import__" || cn == "import_module") && len(args) >= 1 {
+			a0 := nodes[args[0]]
+			if a0.kind == .Name && a0.a == u32(Name_Id.Dunder_Name) {
+				return mi
+			}
+			if a0.kind == .Str_Lit {
+				target_name := intern_get(a0.a)
+				if target_name == ld_shown_name(mi) {
+					return mi
+				}
+				if idx, ok := ld_by_name[a0.a]; ok && idx > 0 {
+					return idx
+				}
+			}
+		}
+	case .Subscript:
+		// sys.modules[__name__] or sys.modules["mod"]
+		obj := nodes[nd.a]
+		if obj.kind == .Attribute && intern_get(obj.b) == "modules" {
+			key := nodes[nd.b]
+			if key.kind == .Name && key.a == u32(Name_Id.Dunder_Name) {
+				return mi
+			}
+			if key.kind == .Str_Lit {
+				target_name := intern_get(key.a)
+				if target_name == ld_shown_name(mi) {
+					return mi
+				}
+				if idx, ok := ld_by_name[key.a]; ok && idx > 0 {
+					return idx
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// Detect modules that dynamically mutate their own (or another module's) attributes via
+// setattr/delattr/globals()/vars()/__dict__ or `from <dyn> import *`.
+ld_detect_dyn_attr_mods :: proc() {
+	mark_dyn :: proc(target: int) {
+		if target <= 0 || target >= len(ld_modules) {
+			return
+		}
+		ld_modules[target].has_dyn_attrs = true
+		ld_modules[target].sync_mod_obj = true
+		if ld_globals_mods == nil {
+			ld_globals_mods = make(map[int]bool)
+		}
+		ld_globals_mods[target] = true
+	}
+	for mi in 0 ..< len(ld_modules) {
+		rec := ld_modules[mi]
+		aliases := make(map[u32]int, 16, context.temp_allocator)
+		for st in rec.sites {
+			if site, known := ld_sites[st]; known {
+				for b in site.binds {
+					if b.kind == .Alias && b.target > 0 {
+						aliases[b.name] = b.target
+					}
+				}
+			}
+		}
+		mod_vars := make(map[u32]int, 8, context.temp_allocator)
+		for idx := rec.node_start; idx < rec.node_end; idx += 1 {
+			nd := nodes[idx]
+			if nd.kind == .Assign && nodes[nd.a].kind == .Name {
+				if t := ld_dyn_expr_mod_idx(mi, nd.b, mod_vars, aliases); t > 0 {
+					mod_vars[nodes[nd.a].a] = t
+				}
+			}
+		}
+		for idx := rec.node_start; idx < rec.node_end; idx += 1 {
+			nd := nodes[idx]
+			#partial switch nd.kind {
+			case .Call:
+				args := list_get(nd.b)
+				if nodes[nd.a].kind == .Name {
+					cn := intern_get(nodes[nd.a].a)
+					if (cn == "setattr" || cn == "delattr") && len(args) >= 2 {
+						if t := ld_dyn_expr_mod_idx(mi, args[0], mod_vars, aliases); t > 0 {
+							mark_dyn(t)
+						}
+					}
+				} else if nodes[nd.a].kind == .Attribute {
+					mname := intern_get(nodes[nd.a].b)
+					if mname == "update" || mname == "setdefault" || mname == "pop" || mname == "clear" {
+						recv := nodes[nodes[nd.a].a]
+						if recv.kind == .Call && nodes[recv.a].kind == .Name && len(list_get(recv.b)) == 0 {
+							fn := intern_get(nodes[recv.a].a)
+							if fn == "globals" || fn == "vars" {
+								mark_dyn(mi)
+							}
+						} else if recv.kind == .Call && nodes[recv.a].kind == .Name && intern_get(nodes[recv.a].a) == "vars" && len(list_get(recv.b)) == 1 {
+							if t := ld_dyn_expr_mod_idx(mi, list_get(recv.b)[0], mod_vars, aliases); t > 0 {
+								mark_dyn(t)
+							}
+						} else if recv.kind == .Attribute && intern_get(recv.b) == "__dict__" {
+							if t := ld_dyn_expr_mod_idx(mi, recv.a, mod_vars, aliases); t > 0 {
+								mark_dyn(t)
+							}
+						}
+					}
+				}
+			case .Assign:
+				if nodes[nd.a].kind == .Subscript {
+					sub_obj := nodes[nodes[nd.a].a]
+					if sub_obj.kind == .Call && nodes[sub_obj.a].kind == .Name && len(list_get(sub_obj.b)) == 0 {
+						fn := intern_get(nodes[sub_obj.a].a)
+						if fn == "globals" || fn == "vars" {
+							mark_dyn(mi)
+						}
+					} else if sub_obj.kind == .Call && nodes[sub_obj.a].kind == .Name && intern_get(nodes[sub_obj.a].a) == "vars" && len(list_get(sub_obj.b)) == 1 {
+						if t := ld_dyn_expr_mod_idx(mi, list_get(sub_obj.b)[0], mod_vars, aliases); t > 0 {
+							mark_dyn(t)
+						}
+					} else if sub_obj.kind == .Attribute && intern_get(sub_obj.b) == "__dict__" {
+						if t := ld_dyn_expr_mod_idx(mi, sub_obj.a, mod_vars, aliases); t > 0 {
+							mark_dyn(t)
+						}
+					}
+				}
+			}
+		}
+	}
+	// Transitive propagation across `from <dyn> import *`.
+	changed := true
+	for changed {
+		changed = false
+		for mi in 0 ..< len(ld_modules) {
+			for t in ld_modules[mi].star_from {
+				if t > 0 && t < len(ld_modules) && ld_modules[t].has_dyn_attrs {
+					found := false
+					for ex in ld_modules[mi].dyn_star_from {
+						if ex == t {
+							found = true
+							break
+						}
+					}
+					if !found {
+						append(&ld_modules[mi].dyn_star_from, t)
+						changed = true
+					}
+					if mi > 0 && !ld_modules[mi].has_dyn_attrs {
+						mark_dyn(mi)
+						changed = true
+					}
+				}
+			}
 		}
 	}
 }

@@ -1923,6 +1923,8 @@ rt_val rt_native_import_star_name(const char *module, const char *attr); /* `fro
 rt_bool rt_native_module_exists(const char *name);
 rt_val rt_builtin_import_val(void);
 rt_val rt_mod_global_get(const char *mod_name, const char *var_name);
+void rt_mod_star_copy(rt_val dst, rt_val src);
+rt_val rt_mod_star_get(const rt_val *mods, int64_t nmods, const char *name);
 rt_list *rt_get_argv(void);
 void rt_reg_mod__random(void);
 void rt_reg_mod_itertools(void);

@@ -2169,6 +2169,9 @@ pr_index_mod_objs :: proc(st: ^Prune_State) {
 			append(&mo.entries, Prune_Mod_Entry{stmt_idx = si, key_name = kname, val_sym = vsym})
 			mo.skip_stmts[si] = true
 		}
+		if mi >= 0 && mi < len(ld_modules) && ld_modules[mi].has_dyn_attrs {
+			mo.opaque = true
+		}
 		st.mod_obj_of_inst[ii] = mo_idx
 		st.mod_obj_by_mi[mi] = mo_idx
 		append(&st.mod_objs, mo)

@@ -1423,6 +1423,8 @@ CK_NEW_BUILTINS := [?]struct {
 	{"__canopy_mkmod", .Mod_New},
 	{"__canopy_set_names", .Cls_Set_Names},
 	{"__canopy_mod_set", .Mod_Set},
+	{"__canopy_mod_star", .Mod_Star},
+	{"__canopy_star_get", .Mod_Star_Get},
 	{"__canopy_import", .Dunder_Import},
 	{"aiter", .Aiter},
 	{"anext", .Anext},
@@ -1498,7 +1500,7 @@ ck_init :: proc() {
 	for entry in CK_NEW_BUILTINS {
 		// any and all take two symbol ids (and two interned names): register them only when the program mentions the names, so that every
 		// other program keeps the symbol numbers, and the C names built from them, that it had before they existed
-		if (entry.builtin == .Any || entry.builtin == .All || entry.builtin == .Bytes_Lit || entry.builtin == .Bytes || entry.builtin == .Bytearray || entry.builtin == .Memoryview || entry.builtin == .Misc_Fn || entry.builtin == .Yield || entry.builtin == .Yield_From || entry.builtin == .Next || entry.builtin == .Iter || entry.builtin == .With_Fn || entry.builtin == .Pybridge_Fn || entry.builtin == .Await || entry.builtin == .Map || entry.builtin == .Filter || entry.builtin == .Open) && entry.text not_in intern_map {
+		if (entry.builtin == .Any || entry.builtin == .All || entry.builtin == .Bytes_Lit || entry.builtin == .Bytes || entry.builtin == .Bytearray || entry.builtin == .Memoryview || entry.builtin == .Misc_Fn || entry.builtin == .Yield || entry.builtin == .Yield_From || entry.builtin == .Next || entry.builtin == .Iter || entry.builtin == .With_Fn || entry.builtin == .Pybridge_Fn || entry.builtin == .Mod_Star || entry.builtin == .Mod_Star_Get || entry.builtin == .Await || entry.builtin == .Map || entry.builtin == .Filter || entry.builtin == .Open) && entry.text not_in intern_map {
 			continue
 		}
 		id := intern(entry.text)
@@ -9004,6 +9006,17 @@ ck_builtin_call :: proc(n: u32, b: Builtin, name: string) -> Type_Id {
 		ck_expr(args[1], false)
 		ck_expr(args[2], false)
 		return TY_NONE
+	case .Mod_Star:
+		args := ck_args(nd, name, 2, 2)
+		ck_expr(args[0], false)
+		ck_expr(args[1], false)
+		return TY_NONE
+	case .Mod_Star_Get:
+		args := ck_args(nd, name, 2, 64)
+		for a in args {
+			ck_expr(a, false)
+		}
+		return TY_VALUE
 	case .Aiter:
 		args := ck_args(nd, name, 1, 1)
 		ck_expr(args[0], false)
