@@ -895,10 +895,37 @@ rt_bool rt_obj_iter_next(rt_iter *it, rt_val *out)
 rt_val rt_val_getattr_default(rt_val o, const rt_name *name, rt_val dflt)
 {
     rt_val out;
+    if (rt_val_is_obj(o) || rt_val_is_class(o) || rt_val_is_pyobj(o)) {
+        rt_try t;
+        rt_try_push(&t);
+        if (RT_SETJMP(t.jb) == 0) {
+            bool ok = attr_lookup(o, name, &out);
+            rt_try_pop(&t);
+            return ok ? out : dflt;
+        }
+        rt_val exc = rt_try_caught(&t);
+        if (rt_exc_match(exc, &rt_exc_AttributeError)) return dflt;
+        rt_raise_val(exc);
+    }
     return attr_lookup(o, name, &out) ? out : dflt;
 }
 
-rt_bool rt_val_hasattr(rt_val o, const rt_name *name) { return attr_lookup(o, name, NULL); }
+rt_bool rt_val_hasattr(rt_val o, const rt_name *name)
+{
+    if (rt_val_is_obj(o) || rt_val_is_class(o) || rt_val_is_pyobj(o)) {
+        rt_try t;
+        rt_try_push(&t);
+        if (RT_SETJMP(t.jb) == 0) {
+            bool ok = attr_lookup(o, name, NULL);
+            rt_try_pop(&t);
+            return ok;
+        }
+        rt_val exc = rt_try_caught(&t);
+        if (rt_exc_match(exc, &rt_exc_AttributeError)) return false;
+        rt_raise_val(exc);
+    }
+    return attr_lookup(o, name, NULL);
+}
 
 /* setattr / delattr of a value that has no __dict__ (v == NULL: a delete), the failures of CPython's generic setattr: the getset attributes
  * (int.real, memoryview.nbytes ...) are "not writable", a name found on the type (a method, a dunder) is "read-only", the member
