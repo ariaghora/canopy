@@ -147,20 +147,20 @@ print("dyn has LIMIT:", hasattr(DynDemo, "LIMIT"))
 
 # 4. Function-local class body and nested class body.
 def make_local(enclosing_val):
-    X = enclosing_val
+    Y = enclosing_val
 
     class Local:
-        def f0(self, a=X):
-            return a
-
-        X = enclosing_val + 10
-
-        def f1(self, a=X, *, b=X + 1):
+        def f0(self, a=Y, b=LIMIT):
             return (a, b)
 
-        del X
+        LIMIT = enclosing_val + 10
 
-        def f2(self, a=X):
+        def f1(self, a=LIMIT, *, b=LIMIT + 1):
+            return (a, b)
+
+        del LIMIT
+
+        def f2(self, a=LIMIT):
             return a
 
         class Inner:

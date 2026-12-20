@@ -2927,7 +2927,7 @@ p_parse_class :: proc(out: ^[dynamic]u32, decs: []u32) {
 			kws = nodes[call].c
 		}
 	}
-	if len(decs) > 0 || kws != 0 || p_in_func || p_in_class || p_depth != 0 || !p_bases_static(bases) || p_body_has_class() || p_file_has_set_name() {
+	if len(decs) > 0 || kws != 0 || p_in_func || p_in_class || p_depth != 0 || !p_bases_static(bases, out[:]) || p_body_has_class() || p_file_has_set_name() {
 		p_rt_class(out, pos, name, raw_name, bases, kws, decs)
 		return
 	}

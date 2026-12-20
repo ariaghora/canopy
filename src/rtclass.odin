@@ -550,15 +550,110 @@ p_body_has_class :: proc() -> bool {
 	return false
 }
 
-// Every base is a class of the static kind, `object` or a built-in exception class (so that the class itself can be of the static kind).
-p_bases_static :: proc(bases: u32) -> bool {
+p_target_binds :: proc(t: u32, name: u32) -> bool {
+	if t == 0 {
+		return false
+	}
+	nd := nodes[t]
+	#partial switch nd.kind {
+	case .Name:
+		return nd.a == name
+	case .Tuple_Display, .List_Display:
+		for item in list_get(nd.a) {
+			if p_target_binds(item, name) {
+				return true
+			}
+		}
+	case .Starred:
+		return p_target_binds(nd.a, name)
+	}
+	return false
+}
+
+p_stmts_bind_name :: proc(stmts: []u32, name: u32) -> bool {
+	for s in stmts {
+		nd := nodes[s]
+		#partial switch nd.kind {
+		case .Assign:
+			if p_target_binds(nd.a, name) {
+				return true
+			}
+			for other in list_get(nd.c) {
+				if p_target_binds(other, name) {
+					return true
+				}
+			}
+		case .Ann_Assign:
+			if nd.c != 0 && p_target_binds(nd.a, name) {
+				return true
+			}
+		case .Func_Def:
+			if nd.a == name {
+				return true
+			}
+		case .Import:
+			words := list_get(nd.a)
+			for i := 0; i + 1 < len(words); i += 2 {
+				bound := words[i + 1]
+				if bound == 0 {
+					mt := intern_get(words[i])
+					dot := strings.index_byte(mt, '.')
+					bound = intern(mt[:dot]) if dot >= 0 else words[i]
+				}
+				if bound == name {
+					return true
+				}
+			}
+		case .Import_From:
+			words := list_get(nd.c)
+			for i := 0; i + 1 < len(words); i += 2 {
+				bound := words[i + 1] if words[i + 1] != 0 else words[i]
+				if bound == name {
+					return true
+				}
+			}
+		case .If:
+			if p_stmts_bind_name(list_get(nd.b), name) || p_stmts_bind_name(list_get(nd.c), name) {
+				return true
+			}
+		case .While:
+			if p_stmts_bind_name(list_get(nd.b), name) {
+				return true
+			}
+		case .For:
+			if p_target_binds(nd.a, name) || p_stmts_bind_name(list_get(nd.c), name) {
+				return true
+			}
+		case .Try:
+			if p_stmts_bind_name(list_get(nd.a), name) || p_stmts_bind_name(list_get(nd.c), name) || p_stmts_bind_name(list_get(nd.d), name) {
+				return true
+			}
+			for h in list_get(nd.b) {
+				hn := nodes[h]
+				if hn.b == name || p_stmts_bind_name(list_get(hn.c), name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Every base is a class of the static kind, `object` or an unshadowed built-in exception class (so that the class itself can be of the static kind).
+p_bases_static :: proc(bases: u32, prior: []u32) -> bool {
 	for b in list_get(bases) {
 		bn := nodes[b]
 		if bn.kind != .Name {
 			return false
 		}
+		if p_static_classes[bn.a] {
+			continue
+		}
 		text := intern_get(bn.a)
-		if text != "object" && !p_static_classes[bn.a] && !ck_is_exc_name(text) {
+		if text != "object" && !ck_is_exc_name(text) {
+			return false
+		}
+		if p_stmts_bind_name(prior, bn.a) {
 			return false
 		}
 	}
