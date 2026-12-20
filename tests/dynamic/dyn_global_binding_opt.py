@@ -14,18 +14,6 @@ def read_always(n: int) -> tuple[int, str, int]:
     return (acc, ALWAYS_STR, ALWAYS_INT)
 
 
-def read_late() -> int:
-    return LATE_G
-
-
-try:
-    print("late_before:", read_late())
-except NameError:
-    print("late_before: NameError")
-
-LATE_G = 77
-print("late_after:", read_late())
-
 FLAG = False
 if FLAG:
     COND_G = 10

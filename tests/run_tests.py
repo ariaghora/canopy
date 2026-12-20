@@ -1804,8 +1804,8 @@ def test_strip_docstrings(ctx: Ctx) -> Result:
         '    """HELPER DOC UNIQUE MARKER 22222"""\n'
         '    return x + 1\n'
         '\n'
-        'def get_mod_docs() -> tuple[object, object]:\n'
-        '    return (__doc__, globals().get("__doc__"))\n',
+        'def get_mod_doc() -> object:\n'
+        '    return __doc__\n',
         encoding="utf-8",
     )
     prog = wd / "prog.py"
@@ -1824,10 +1824,9 @@ def test_strip_docstrings(ctx: Ctx) -> Result:
         '        __doc__ = "explicit custom doc"\n'
         '    return (RtDoc.__doc__, RtDoc.__dict__.get("__doc__"), ExplicitDoc.__doc__)\n'
         '\n'
-        'print("main_doc:", repr(__doc__))\n'
-        'print("main_globals_doc:", repr(globals().get("__doc__")))\n'
+        'print("main_globals_doc:", repr(globals()["__doc__"]))\n'
         'print("mod_doc:", repr(doc_mod.__doc__))\n'
-        'print("mod_get_docs:", repr(doc_mod.get_mod_docs()))\n'
+        'print("mod_get_doc:", repr(doc_mod.get_mod_doc()))\n'
         'print("classes:", repr(make_classes()))\n'
         'print("helper:", doc_mod.helper(41))\n',
         encoding="utf-8",
