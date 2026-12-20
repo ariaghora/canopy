@@ -130,7 +130,7 @@ ck_codec_args :: proc(nd: Node, name: string, maxn: int) {
 		ck_codec_literal(kws[i + 1], idx == 2)
 		ck_expr(kws[i + 1], false)
 	}
-	if have_errors && !have_encoding {
+	if have_errors && !have_encoding && name != "str" {
 		fatal(nd.pos, "%s() with errors= and no encoding is not supported", name)
 	}
 }
@@ -154,7 +154,11 @@ em_codec_array :: proc(n: Node) -> (string, int) {
 	for i := 0; i + 1 < len(kws); i += 2 {
 		idx := 1 if intern_get(kws[i]) == "encoding" else 2
 		for len(boxed) <= idx {
-			append(&boxed, "rt_val_none()")
+			if n.builtin == .Str && len(boxed) == 1 {
+				append(&boxed, "rt_val_str(rt_str_from_cstr(\"utf-8\"))")
+			} else {
+				append(&boxed, "rt_val_none()")
+			}
 		}
 		boxed[idx] = em_box(kwatoms[i / 2], nodes[kws[i + 1]].type)
 	}
