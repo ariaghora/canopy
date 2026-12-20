@@ -268,7 +268,7 @@ def docfn(x):
     return x + 1
 
 
-print("meta:", docfn.__name__, docfn.__wrapped__(5), copy.copy(docfn) is docfn, copy.deepcopy(docfn) is docfn, getd(docfn, "__reduce__")())
+print("meta:", docfn.__name__, getd(docfn, "__wrapped__")(5), copy.copy(docfn) is docfn, copy.deepcopy(docfn) is docfn, getd(docfn, "__reduce__")())
 
 
 class Calc:
