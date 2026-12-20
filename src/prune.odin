@@ -146,6 +146,7 @@ Prune_State :: struct {
 	cbody_of_inst:          map[int]int,
 	rt_by_sym:              map[u32]int,
 	rt_by_hidden:           map[u32]int,
+	rt_by_prep_sym:         map[u32]int, // `__canopy_prepN` sym -> rt_classes idx (for `@runtime_checkable class K:`)
 	rt_alias_stmt:          map[u32]int, // top-level `K = __canopy_clsN_K` stmt node -> rt_classes idx
 	rt_owner_of_inst:       map[int]int, // lifted method ck_insts idx -> owning rt_classes idx
 	rt_deferred_stmt:       map[u32]int, // creation stmt of pure_prunable rt_class -> rt_classes idx
@@ -1296,6 +1297,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 					if prev.kind == .Assign && prev.c == 0 && nodes[prev.a].kind == .Name && nodes[prev.a].b != 0 &&
 					   nodes[prev.b].kind == .Call && nodes[prev.b].builtin == .Cls_Prepare {
 						prep_sym := nodes[prev.a].b
+						st.rt_by_prep_sym[prep_sym] = rc_idx
 						pargs := list_get(nodes[prev.b].b)
 						if linked[rc_idx] {
 							st.rt_classes[rc_idx].used = true
@@ -2415,6 +2417,12 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 		if symbols[nodes[on.a].b].kind == .Class {
 			cid := int(nodes[symbols[nodes[on.a].b].node].c)
 			pr_mark_cls_all_slots(st, cid)
+			return true
+		}
+	} else if on.kind == .Call && nodes[on.a].kind == .Subscript &&
+	          nodes[nodes[on.a].a].kind == .Name && nodes[nodes[on.a].a].b != 0 {
+		if rc_idx, ok := st.rt_by_prep_sym[nodes[nodes[on.a].a].b]; ok {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
 			return true
 		}
 	}
@@ -3871,6 +3879,7 @@ prune_program :: proc() {
 		cbody_of_inst     = make(map[int]int, 32, context.temp_allocator),
 		rt_by_sym         = make(map[u32]int, 32, context.temp_allocator),
 		rt_by_hidden      = make(map[u32]int, 16, context.temp_allocator),
+		rt_by_prep_sym    = make(map[u32]int, 32, context.temp_allocator),
 		rt_alias_stmt     = make(map[u32]int, 16, context.temp_allocator),
 		rt_owner_of_inst  = make(map[int]int, 64, context.temp_allocator),
 		rt_deferred_stmt  = make(map[u32]int, 64, context.temp_allocator),
