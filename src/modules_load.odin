@@ -7543,6 +7543,21 @@ rw_f_collect :: proc(ref: u32) {
 	}
 }
 
+// Is `name` a parameter of the function whose body is being rewritten? `import m as p` / `from m import a as p` then assign the
+// parameter itself (a plain local), because renaming it to a hidden alias would break every read of the parameter.
+rw_f_has_param :: proc(name: u32) -> bool {
+	if rw_in_func == 0 {
+		return false
+	}
+	params := list_get(nodes[rw_in_func].b)
+	for k := 0; k + 2 < len(params); k += 3 {
+		if params[k] == name {
+			return true
+		}
+	}
+	return false
+}
+
 rw_f_bind :: proc(stmt: u32) {
 	site, known := ld_sites[stmt]
 	if !known {
@@ -7566,7 +7581,7 @@ rw_f_bind :: proc(stmt: u32) {
 				} else if b.alias != 0 {
 					rw_f.rename[b.name] = intern("sys")
 				}
-			} else if (intern_get(b.native) == "math" || native_module_known(intern_get(b.native))) && !b.star {
+			} else if (intern_get(b.native) == "math" || native_module_known(intern_get(b.native))) && !b.star && !rw_f_has_param(b.name) {
 				leaf := b.attr if b.attr != 0 else b.name
 				rw_f.rename[b.name] = intern(fmt.tprintf("__canopy_fnat_%d_%s_%s", site.mi, intern_get(b.native), intern_get(leaf)))
 			}
