@@ -45,6 +45,8 @@ Prune_Rt_Class :: struct {
 	is_custom_meta: bool,
 	has_cls_attr_read: bool, // true if `K.<attr>` was read directly on the class symbol (possible unbound method call)
 	defines_init_subclass: bool,
+	has_dataclass_deco: bool,
+	has_rich_repr_deco: bool,
 	in_lib_random:  bool,
 	opaque:         bool,
 	body_pure:      bool, // true if every non-method stmt in cbody is a pure ns store or pass
@@ -157,6 +159,7 @@ Prune_State :: struct {
 	deferred_sym_scanned:   map[u32]bool,
 	rc_alias_syms:          map[u32]bool, // global aliases of `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable`)
 	const_str_lists:        map[u32]u32,  // module-level constant list/tuple of Str_Lit global sym -> list_ref of items
+	const_str_globals:      map[u32]u32,  // module-level single-assigned `G = "lit"` (glob==0) sym -> Str_Lit interned id
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
 	mod_obj_vars:           [16]u32,      // stack-local names known to hold a ModuleType in current function
 	mod_obj_var_n:          int,
@@ -579,7 +582,8 @@ pr_is_safe_lib_eval_exec :: proc(pos: u32) -> bool {
 		return strings.has_suffix(p, "collections/__init__.py") ||
 			strings.has_suffix(p, "collections\\__init__.py") ||
 			strings.has_suffix(p, "dataclasses.py") ||
-			strings.has_suffix(p, "hashlib.py")
+			strings.has_suffix(p, "hashlib.py") ||
+			strings.has_suffix(p, "inspect.py")
 	}
 	if strings.contains(p, "site-packages") {
 		return strings.has_suffix(p, "attr/_make.py") || strings.has_suffix(p, "attr\\_make.py")
@@ -1162,6 +1166,42 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 	append(&st.rt_classes, rc)
 }
 
+// Returns whether a decorator expression refers to `@dataclass` or `@rich.repr.auto`.
+pr_deco_kind :: proc(e: u32, block: []u32) -> (is_dc: bool, is_rich_repr: bool) {
+	if e == 0 {
+		return false, false
+	}
+	nd := nodes[e]
+	if nd.kind == .Name && strings.contains(intern_get(nd.a), "__canopy_dc") {
+		for s in block {
+			sn := nodes[s]
+			if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name && nodes[sn.a].a == nd.a {
+				if nodes[sn.b].kind == .Call {
+					return pr_deco_kind(nodes[sn.b].a, block)
+				}
+				return pr_deco_kind(sn.b, block)
+			}
+		}
+		return false, false
+	}
+	if nd.kind == .Name {
+		return pr_display_text(nd.a) == "dataclass", false
+	}
+	if nd.kind == .Attribute {
+		bt := intern_get(nd.b)
+		if bt == "dataclass" {
+			return true, false
+		}
+		if bt == "auto" {
+			if (nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "repr") ||
+			   (nodes[nd.a].kind == .Name && pr_display_text(nodes[nd.a].a) == "repr") {
+				return false, true
+			}
+		}
+	}
+	return false, false
+}
+
 pr_is_known_safe_class_deco :: proc(e: u32, block: []u32) -> bool {
 	if e == 0 {
 		return false
@@ -1181,14 +1221,14 @@ pr_is_known_safe_class_deco :: proc(e: u32, block: []u32) -> bool {
 	}
 	if nd.kind == .Name {
 		switch pr_display_text(nd.a) {
-		case "dataclass", "total_ordering", "final", "runtime_checkable":
+		case "total_ordering", "final", "runtime_checkable":
 			return true
 		}
 		return false
 	}
 	if nd.kind == .Attribute {
 		switch intern_get(nd.b) {
-		case "dataclass", "total_ordering", "final", "runtime_checkable":
+		case "total_ordering", "final", "runtime_checkable":
 			return true
 		case "auto":
 			if nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "repr" {
@@ -1221,6 +1261,47 @@ pr_all_class_decos_safe :: proc(rhs: u32, block: []u32, prep_sym: u32, cls_sym: 
 			}
 		}
 		return false
+	}
+	return false
+}
+
+pr_scan_class_deco_flags :: proc(rc: ^Prune_Rt_Class, rhs: u32, block: []u32, prep_sym: u32, cls_sym: u32) {
+	cur := rhs
+	for cur != 0 {
+		nd := nodes[cur]
+		if cls_sym != 0 && nd.kind == .Name && nd.b == cls_sym {
+			return
+		}
+		if nd.kind == .Call && nodes[nd.a].kind == .Subscript &&
+		   nodes[nodes[nd.a].a].kind == .Name && nodes[nodes[nd.a].a].b == prep_sym {
+			return
+		}
+		if nd.kind == .Call && nd.c == 0 {
+			args := list_get(nd.b)
+			if len(args) == 1 {
+				is_dc, is_rr := pr_deco_kind(nd.a, block)
+				if is_dc {
+					rc.has_dataclass_deco = true
+				}
+				if is_rr {
+					rc.has_rich_repr_deco = true
+				}
+				cur = args[0]
+				continue
+			}
+		}
+		return
+	}
+}
+
+pr_is_safe_builtin_base :: proc(bt: string) -> bool {
+	if bt == "object" || ck_is_exc_name(bt) {
+		return true
+	}
+	switch bt {
+	case "dict", "list", "tuple", "str", "int", "float", "bool", "bytes", "bytearray",
+	     "set", "frozenset", "complex", "memoryview", "slice", "range", "frozendict":
+		return true
 	}
 	return false
 }
@@ -1356,7 +1437,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 											// Static class base: never custom meta
 										} else if bsym.kind == .Builtin {
 											bt := pr_display_text(bn.a)
-											if bt != "object" && !ck_is_exc_name(bt) {
+											if !pr_is_safe_builtin_base(bt) {
 												rc.has_unknown_base = true
 											}
 										} else {
@@ -1388,8 +1469,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						}
 						n1_idx := i + 1
 						for n1_idx < len(block) && is_flag_assign(block[n1_idx]) {
+							append(&rc.site_stmts, block[n1_idx])
 							n1_idx += 1
-							in_cond_linked[rc_idx] = true
 						}
 						if n1_idx < len(block) {
 							next1 := nodes[block[n1_idx]]
@@ -1399,8 +1480,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 								lhs1_name := intern_get(symbols[lhs1].name)
 								n2_idx := n1_idx + 1
 								for n2_idx < len(block) && is_flag_assign(block[n2_idx]) {
+									append(&rc.site_stmts, block[n2_idx])
 									n2_idx += 1
-									in_cond_linked[rc_idx] = true
 								}
 								if strings.contains(lhs1_name, "__canopy_cls") && n2_idx < len(block) {
 									next2 := nodes[block[n2_idx]]
@@ -1409,17 +1490,31 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 										rc.hidden_cls_sym = lhs1
 										rc.cls_sym = nodes[next2.a].b
 										append(&rc.site_stmts, block[n1_idx], block[n2_idx])
+										if n2_idx + 1 < len(block) && is_flag_assign(block[n2_idx + 1]) {
+											append(&rc.site_stmts, block[n2_idx + 1])
+										}
+										pr_scan_class_deco_flags(rc, next2.b, block, prep_sym, lhs1)
 										if nodes[next2.b].kind == .Name && nodes[next2.b].b == lhs1 {
 											st.rt_alias_stmt[block[n2_idx]] = rc_idx
 										} else if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next2.b, block, prep_sym, lhs1) {
 											rc.opaque = false
 										}
+										if rc.has_dataclass_deco {
+											rc.opaque = true
+										}
 									}
 								} else {
 									rc.cls_sym = lhs1
 									append(&rc.site_stmts, block[n1_idx])
+									if n1_idx + 1 < len(block) && is_flag_assign(block[n1_idx + 1]) {
+										append(&rc.site_stmts, block[n1_idx + 1])
+									}
+									pr_scan_class_deco_flags(rc, next1.b, block, prep_sym, 0)
 									if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next1.b, block, prep_sym, 0) {
 										rc.opaque = false
+									}
+									if rc.has_dataclass_deco {
+										rc.opaque = true
 									}
 								}
 							}
@@ -1538,13 +1633,60 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 	}
 
+	// Collect single-assigned global alias bindings `g = src_sym` (e.g. `from mod import Base`)
+	// so subclass base symbols resolve through re-export aliases instead of setting `has_unknown_base`.
+	sym_alias := make(map[u32]u32, 64, context.temp_allocator)
+	sym_alias_bad := make(map[u32]bool, 32, context.temp_allocator)
+	collect_sym_aliases :: proc(amap: ^map[u32]u32, bad: ^map[u32]bool, block: []u32) {
+		for s in block {
+			nd := nodes[s]
+			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
+			   symbols[nodes[nd.a].b].kind == .Global {
+				lhs := nodes[nd.a].b
+				if nodes[nd.b].kind == .Name && nodes[nd.b].b != 0 && nodes[nd.b].b != lhs && !bad^[lhs] {
+					if _, dup := amap^[lhs]; dup {
+						bad^[lhs] = true
+						delete_key(amap, lhs)
+					} else {
+						amap^[lhs] = nodes[nd.b].b
+					}
+				} else {
+					bad^[lhs] = true
+					delete_key(amap, lhs)
+				}
+			}
+		}
+	}
+	collect_sym_aliases(&sym_alias, &sym_alias_bad, stmts)
+	for ii in 0 ..< len(ck_insts) {
+		if !st.inst_orig_used[ii] {
+			continue
+		}
+		fn := nodes[ck_insts[ii].node]
+		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+			collect_sym_aliases(&sym_alias, &sym_alias_bad, list_get(fn.c))
+		}
+	}
+
 	// Build runtime-class inheritance edges (`base_rts` / `sub_rts`) and propagate
 	// `is_custom_meta` / `opaque` down to subclasses.
 	for i in 0 ..< len(st.rt_classes) {
 		for bsym in st.rt_classes[i].base_syms {
-			if base_rc, ok := st.rt_by_sym[bsym]; ok && base_rc != i {
+			cur_b := bsym
+			for _ in 0 ..< 4 {
+				if next_b, has_a := sym_alias[cur_b]; has_a {
+					cur_b = next_b
+				} else {
+					break
+				}
+			}
+			if base_rc, ok := st.rt_by_sym[cur_b]; ok && base_rc != i {
 				append(&st.rt_classes[i].base_rts, base_rc)
 				append(&st.rt_classes[base_rc].sub_rts, i)
+			} else if symbols[cur_b].kind == .Class {
+				// Static class base reached via alias: never custom meta
+			} else if symbols[cur_b].kind == .Builtin && pr_is_safe_builtin_base(pr_display_text(symbols[cur_b].name)) {
+				// Builtin non-metaclass base reached via alias
 			} else {
 				// Base is a non-runtime-class global (e.g. dynamic alias or external base)
 				st.rt_classes[i].has_unknown_base = true
@@ -1563,6 +1705,56 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 					st.rt_classes[sub].is_custom_meta = true
 					st.rt_classes[sub].opaque = true
 					st.rt_classes[sub].used = true
+					prop = true
+				}
+			}
+		}
+		if !prop {
+			break
+		}
+	}
+	// For `@rich.repr.auto` classes, `auto_rich_repr` inspects `getattr(self, param.name)` for
+	// each parameter of `__init__`; mark those parameter names in `global_dyn_attrs` (or mark
+	// the class opaque if `__init__` is inherited).
+	for i in 0 ..< len(st.rt_classes) {
+		if !st.rt_classes[i].has_rich_repr_deco {
+			continue
+		}
+		found_init := false
+		for m in st.rt_classes[i].methods {
+			if m.key_name == st.init_id && m.target_inst >= 0 && m.target_inst < len(ck_insts) {
+				found_init = true
+				fn := nodes[ck_insts[m.target_inst].node]
+				params := list_get(fn.b)
+				first_non_env := true
+				for k := 0; k + 2 < len(params); k += 3 {
+					pn := intern_get(params[k])
+					if strings.has_prefix(pn, "__canopy_env") {
+						continue
+					}
+					if first_non_env {
+						first_non_env = false
+						continue
+					}
+					pr_mark_global_attr(st, params[k])
+				}
+				break
+			}
+		}
+		if !found_init {
+			st.rt_classes[i].opaque = true
+		}
+	}
+	// Propagate `opaque` down inheritance chains (e.g. subclasses of `@dataclass` or custom-decorated classes).
+	for {
+		prop := false
+		for i in 0 ..< len(st.rt_classes) {
+			if !st.rt_classes[i].opaque {
+				continue
+			}
+			for sub in st.rt_classes[i].sub_rts {
+				if !st.rt_classes[sub].opaque {
+					st.rt_classes[sub].opaque = true
 					prop = true
 				}
 			}
@@ -1601,7 +1793,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		orig_def := ck_tmpls[ck_insts[rc.cbody_inst].tmpl].node
 		if linked[i] && !in_cond_linked[i] && !rc.used && rc.ns_param != 0 && rc.body_pure &&
 		   !rc.opaque && !rc.is_custom_meta && !rc.has_unknown_base &&
-		   !(.Decorated in nodes[orig_def].flags) && len(rc.site_stmts) >= 4 &&
+		   !(.Decorated in nodes[orig_def].flags) && len(rc.site_stmts) >= 3 &&
 		   rc.cls_sym != 0 && symbols[rc.cls_sym].glob == 0 &&
 		   (rc.hidden_cls_sym == 0 || symbols[rc.hidden_cls_sym].glob == 0) {
 			base_has_hook := false
@@ -1847,6 +2039,49 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						}
 					}
 				}
+			}
+		}
+	}
+
+	// Index module-level single-assigned constant string globals (e.g. `_GIBBERISH = "..."`,
+	// `_FIELDS = "__dataclass_fields__"`) for constant `getattr(obj, CONST_STR)`.
+	bad_str_globs := make(map[u32]bool, 32, context.temp_allocator)
+	scan_const_str_globs :: proc(st: ^Prune_State, bad: ^map[u32]bool, block: []u32) {
+		for s in block {
+			nd := nodes[s]
+			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
+			   symbols[nodes[nd.a].b].kind == .Global && symbols[nodes[nd.a].b].glob == 0 {
+				gsym := nodes[nd.a].b
+				if nodes[nd.b].kind == .Str_Lit && !bad^[gsym] && !(gsym in st.const_str_globals) {
+					st.const_str_globals[gsym] = nodes[nd.b].a
+				} else {
+					bad^[gsym] = true
+					delete_key(&st.const_str_globals, gsym)
+				}
+			}
+		}
+	}
+	scan_const_str_globs(st, &bad_str_globs, stmts)
+	for ii in 0 ..< len(ck_insts) {
+		if !st.inst_orig_used[ii] {
+			continue
+		}
+		fn := nodes[ck_insts[ii].node]
+		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+			scan_const_str_globs(st, &bad_str_globs, list_get(fn.c))
+		}
+	}
+	if len(st.const_str_globals) > 0 {
+		assign_cnt := make(map[u32]int, len(st.const_str_globals), context.temp_allocator)
+		for ni in 1 ..< len(nodes) {
+			nd := nodes[ni]
+			if nd.kind == .Assign && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && (nodes[nd.a].b in st.const_str_globals) {
+				assign_cnt[nodes[nd.a].b] += 1
+				if assign_cnt[nodes[nd.a].b] > 1 {
+					delete_key(&st.const_str_globals, nodes[nd.a].b)
+				}
+			} else if nd.kind == .Aug_Assign && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+				delete_key(&st.const_str_globals, nodes[nd.a].b)
 			}
 		}
 	}
@@ -2511,6 +2746,17 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// Inside CPython Lib's `enum.py`, reflection in `EnumType`/`property` only inspects Enum classes
 	// (which already have `is_custom_meta = true` and `opaque = true` via `metaclass=EnumType`).
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "enum.py") {
+		return true
+	}
+	// Inside CPython Lib's `dataclasses.py`, reflection operates exclusively on `@dataclass`
+	// classes and their subclasses (which all have `opaque = true`).
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "dataclasses.py") {
+		return true
+	}
+	// Inside `site-packages/rich/repr.py`, `auto_rich_repr` runs only on `@rich.repr.auto`
+	// classes whose `__init__` parameter names are already marked (or opaque if inherited).
+	if source_is_combined && strings.contains(path_at(pos), "site-packages") &&
+	   (strings.has_suffix(path_at(pos), "rich/repr.py") || strings.has_suffix(path_at(pos), "rich\\repr.py")) {
 		return true
 	}
 	// Inside CPython Lib's `functools.update_wrapper` (when called via default args / `functools.wraps`),
@@ -3610,8 +3856,15 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		args := list_get(nd.b)
 		if len(args) >= 2 {
 			ot := nodes[args[0]].type
+			cname: u32 = 0
 			if nodes[args[1]].kind == .Str_Lit {
-				cname := nodes[args[1]].a
+				cname = nodes[args[1]].a
+			} else if nodes[args[1]].kind == .Name && nodes[args[1]].b != 0 {
+				if cs, is_cs := st.const_str_globals[nodes[args[1]].b]; is_cs {
+					cname = cs
+				}
+			}
+			if cname != 0 {
 				if cname == st.dict_id {
 					if ot != TY_INVALID && types[ot].kind == .Class_Obj {
 						pr_mark_cls_all_slots(st, int(types[ot].a))
@@ -4127,6 +4380,7 @@ prune_program :: proc() {
 		deferred_sym_scanned = make(map[u32]bool, 64, context.temp_allocator),
 		rc_alias_syms     = make(map[u32]bool, 8, context.temp_allocator),
 		const_str_lists   = make(map[u32]u32, 16, context.temp_allocator),
+		const_str_globals = make(map[u32]u32, 32, context.temp_allocator),
 		mod_global_syms   = make(map[u32]bool, 64, context.temp_allocator),
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
