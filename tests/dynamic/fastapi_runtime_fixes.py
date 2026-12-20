@@ -39,14 +39,16 @@ print("meta_sc:", issubclass(Sub, Base), issubclass(int, Base))
 
 
 # 3. getattr(obj, name, default) and hasattr(obj, name) catch AttributeError from __getattr__ / metaclass __getattr__
-class DynObj:
-    def __getattr__(self, name):
-        if name == "ok":
-            return 99
-        raise AttributeError(f"missing {name}")
+def make_dyn():
+    class DynObj:
+        def __getattr__(self, name):
+            if name == "ok":
+                return 99
+            raise AttributeError(f"missing {name}")
+    return DynObj()
 
 
-d = DynObj()
+d = make_dyn()
 print("getattr_dyn:", getattr(d, "ok", -1), getattr(d, "nope", -1), hasattr(d, "ok"), hasattr(d, "nope"))
 print("getattr_meta:", getattr(Base, "missing_meta_attr", "fallback"), hasattr(Base, "missing_meta_attr"))
 
