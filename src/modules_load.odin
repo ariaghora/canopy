@@ -188,6 +188,10 @@ ld_all_reachable: bool
 ld_attr_refs:     map[u32]bool // names read as `x.name` anywhere
 ld_mod_refs:      map[u64]bool // (module, name) read as a plain name inside that module (ld_ref_key)
 ld_globals_mods:  map[int]bool // modules that call globals(): all of their own functions are reachable (globals() reaches no other module)
+ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name in __canopy_nsN["m"]
+ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
+ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
+ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed getattr/__dict__
 
 Ld_Attr_Key :: struct {
 	mi:   int,
@@ -2872,6 +2876,8 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
+	saved_user_refl := ld_user_computed_refl
+	saved_lib_refl := ld_lib_computed_refl
 	saved_chains := len(ld_attr_chains)
 	saved_esc_names := len(ld_escaped_mod_names)
 	saved_ext_notes := len(ext_missing_notes)
@@ -2962,11 +2968,22 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_emods {
 			delete_key(&ld_direct_escaped_mods, k)
 		}
+		drop_rtm := make([dynamic]u64, 0, 16, context.temp_allocator)
+		for k in ld_rt_meth_name {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_rtm, k)
+			}
+		}
+		for k in drop_rtm {
+			delete_key(&ld_rt_meth_name, k)
+		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
 		ld_importers_full_rebuild = true
 		ld_sites_gen += 1
 		ld_all_reachable = saved_all_reachable
+		ld_user_computed_refl = saved_user_refl
+		ld_lib_computed_refl = saved_lib_refl
 		resize(&ext_missing_notes, saved_ext_notes)
 		if allow_c && ld_guarded_depth == 0 {
 			ld_guarded_failed[name_id] = missing_ext if missing_ext >= 0 else -2
@@ -3115,6 +3132,196 @@ ld_scan_module :: proc(mi: int) {
 	ld_leave(saved_source, saved_path, saved_cur)
 }
 
+ld_expr_str_prefix :: proc(n: u32) -> string {
+	cur := n
+	for cur != 0 {
+		nd := nodes[cur]
+		if nd.kind == .Str_Lit {
+			return intern_get(nd.a)
+		}
+		if nd.kind == .Binary && nd.op == .Add {
+			cur = nd.a
+			continue
+		}
+		break
+	}
+	return ""
+}
+
+ld_is_implicit_protocol_method :: proc(id: u32) -> bool {
+	switch intern_get(id) {
+	case "write", "flush", "keys", "send", "throw", "close", "insert",
+	     "read", "read1", "readable", "readall", "readinto", "readline",
+	     "writable", "seek", "seekable", "tell", "truncate",
+	     "closed", "fileno", "isatty", "decode", "reset", "getstate", "setstate":
+		return true
+	}
+	return false
+}
+
+ld_matches_attr_prefix :: proc(id: u32) -> bool {
+	if len(ld_attr_prefixes) == 0 {
+		return false
+	}
+	name := intern_get(id)
+	for pfx in ld_attr_prefixes {
+		if strings.has_prefix(name, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, meta_node: u32) {
+	for i := 0; i < len(stmts); i += 1 {
+		s := stmts[i]
+		nd := nodes[s]
+		#partial switch nd.kind {
+		case .If:
+			if f, m := ld_find_cbody_prep_meta(list_get(nd.b), cbody_name); f {
+				return true, m
+			}
+			if f, m := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m
+			}
+		case .Try:
+			if f, m := ld_find_cbody_prep_meta(list_get(nd.a), cbody_name); f {
+				return true, m
+			}
+			for h in list_get(nd.b) {
+				if f, m := ld_find_cbody_prep_meta(list_get(nodes[h].c), cbody_name); f {
+					return true, m
+				}
+			}
+			if f, m := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m
+			}
+			if f, m := ld_find_cbody_prep_meta(list_get(nd.d), cbody_name); f {
+				return true, m
+			}
+		case .Expr_Stmt:
+			call := nodes[nd.a]
+			if call.kind == .Call && nodes[call.a].kind == .Name && nodes[call.a].a == cbody_name && i > 0 {
+				prev := nodes[stmts[i - 1]]
+				if prev.kind == .Assign && nodes[prev.b].kind == .Call &&
+				   nodes[nodes[prev.b].a].kind == .Name && intern_get(nodes[nodes[prev.b].a].a) == "__canopy_prepare" {
+					pargs := list_get(nodes[prev.b].b)
+					if len(pargs) >= 1 {
+						return true, pargs[0]
+					}
+				}
+			}
+		}
+	}
+	return false, 0
+}
+
+ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
+	nd := nodes[fn_node]
+	if .Decorated in nd.flags || ld_modules[mi].name_text == "codecs" {
+		return true
+	}
+	found, meta := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), nd.a)
+	if !found || meta == 0 {
+		return true
+	}
+	mn := nodes[meta]
+	if mn.kind != .Name {
+		return true
+	}
+	mt := intern_get(mn.a)
+	if mt == "__canopy_type" {
+		return false
+	}
+	if ld_in_lib(ld_modules[mi].path) && (mt == "ABCMeta" || mt == "_DeprecateByteStringMeta") {
+		return false
+	}
+	return true
+}
+
+// Scans a non-opaque runtime class body (`__canopy_cbodyN_K(__canopy_nsN)`), deferring lifted method bodies
+// until their attribute name (or dunder/protocol/reflection) becomes reachable in `ld_fixpoint`.
+ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
+	nd := nodes[fn_node]
+	if !rtc_body_name(nd.a) || ld_cbody_is_opaque(ctx.mi, fn_node) {
+		return false
+	}
+	params := list_get(nd.b)
+	if len(params) < 3 {
+		return false
+	}
+	ns_param := params[0]
+	if !strings.has_prefix(intern_get(ns_param), "__canopy_ns") {
+		return false
+	}
+	stmts := list_get(nd.c)
+	if len(stmts) == 0 {
+		return false
+	}
+	last := nodes[stmts[len(stmts) - 1]]
+	if last.kind != .Return || last.a == 0 || nodes[last.a].kind != .Name || nodes[last.a].a != ns_param {
+		return false
+	}
+	body_stmts := stmts[:len(stmts) - 1]
+	for si := 0; si < len(body_stmts); si += 1 {
+		s := body_stmts[si]
+		if si + 1 < len(body_stmts) {
+			s1 := nodes[s]
+			s2 := nodes[body_stmts[si + 1]]
+			if s1.kind == .Assign && s1.c == 0 && nodes[s1.a].kind == .Name &&
+			   nodes[s1.b].kind == .Call && nodes[nodes[s1.b].a].kind == .Name &&
+			   intern_get(nodes[nodes[s1.b].a].a) == "__canopy_closure" &&
+			   s2.kind == .Assign && s2.c == 0 && nodes[s2.a].kind == .Subscript &&
+			   nodes[nodes[s2.a].a].kind == .Name && nodes[nodes[s2.a].a].a == ns_param &&
+			   nodes[nodes[s2.a].b].kind == .Str_Lit {
+				cargs := list_get(nodes[s1.b].b)
+				vname := nodes[s1.a].a
+				kname := nodes[s2.a].b
+				kname_id := nodes[kname].a
+				matched_rhs := false
+				rhs2 := nodes[s2.b]
+				if rhs2.kind == .Name && rhs2.a == vname {
+					matched_rhs = true
+				} else if rhs2.kind == .Call && rhs2.c == 0 && len(list_get(rhs2.b)) == 1 &&
+				          nodes[list_get(rhs2.b)[0]].kind == .Name && nodes[list_get(rhs2.b)[0]].a == vname {
+					cal := nodes[rhs2.a]
+					if cal.kind == .Name {
+						ct := intern_get(cal.a)
+						if (ct == "classmethod" || ct == "staticmethod" || ct == "property") && !ld_modules[ctx.mi].defined[cal.a] {
+							matched_rhs = true
+						}
+					} else if cal.kind == .Attribute {
+						at := intern_get(cal.b)
+						if (at == "setter" || at == "getter" || at == "deleter") &&
+						   nodes[cal.a].kind == .Subscript &&
+						   nodes[nodes[cal.a].a].kind == .Name && nodes[nodes[cal.a].a].a == ns_param &&
+						   nodes[nodes[cal.a].b].kind == .Str_Lit && nodes[nodes[cal.a].b].a == kname_id {
+							matched_rhs = true
+						}
+					}
+				}
+				if matched_rhs && len(cargs) == 4 && nodes[cargs[0]].kind == .Name &&
+				   pr_count_name_expr(s1.b, vname) == 0 &&
+				   pr_count_name_stmts(body_stmts, vname, -1) == 2 {
+					// Scan closure captures, defaults, and qualname (evaluated at class creation time),
+					// but defer scanning the lifted method body until `kname_id` is reachable.
+					ld_scan_expr(cargs[1])
+					ld_scan_expr(cargs[2])
+					ld_scan_expr(cargs[3])
+					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = kname_id
+					si += 1
+					continue
+				}
+			}
+		}
+		ld_scan_stmt(ctx, s)
+		if ld_guarded_abort || ld_stmt_terminates(ctx.mi, s) {
+			break
+		}
+	}
+	return true
+}
+
 ld_scan_func :: proc(i: int) {
 	f := ld_funcs[i]
 	ld_funcs[i].scanned = true
@@ -3123,7 +3330,9 @@ ld_scan_func :: proc(i: int) {
 	ld_func_depth += 1
 	ld_shadows_globals = ld_func_binds_globals(f.node)
 	ctx := Ld_Ctx{mi = f.mi, func = f.node, top = f.top, depth = 1}
-	ld_scan_stmts(ctx, nodes[f.node].c)
+	if !ld_scan_cbody_func(ctx, f.node) {
+		ld_scan_stmts(ctx, nodes[f.node].c)
+	}
 	ld_func_depth, ld_shadows_globals = saved_depth, saved_sh
 	ld_leave(saved_source, saved_path, saved_cur)
 }
@@ -3464,10 +3673,21 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 		return true
 	}
 	if f.cls == 0 {
+		if kname, is_rt := ld_rt_meth_name[ld_ref_key(f.mi, f.name)]; is_rt {
+			if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+				return true
+			}
+			return ck_is_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
+				ld_attr_refs[kname] || ld_matches_attr_prefix(kname) || ld_mod_ref(f.mi, f.name, 0)
+		}
 		// PEP 562: a module's __getattr__ runs when an attribute of the module is missing
 		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0) || intern_get(f.name) == "__getattr__"
 	}
-	return ld_refs[f.name] || (ld_mod_escaped(f.mi) && ld_attr_refs[f.cls]) || ld_mod_ref(f.mi, f.cls, 0)
+	if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+		return true
+	}
+	return ck_is_dunder(f.name) || ld_is_implicit_protocol_method(f.name) ||
+		ld_attr_refs[f.name] || ld_matches_attr_prefix(f.name) || ld_mod_refs[ld_ref_key(f.mi, f.name)]
 }
 
 // Scan the bodies of the functions that the names seen so far can reach, until nothing new is reached.
@@ -3771,23 +3991,72 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		ld_scan_expr(nd.b)
 		ld_scan_expr(nd.c)
 	case .Call:
+		cur := max(ld_cur, 0)
 		callee := nodes[nd.a]
+		args := list_get(nd.b)
+		cn := ""
 		is_dyn_imp := false
 		if callee.kind == .Name {
-			cn := intern_get(callee.a)
+			cn = intern_get(callee.a)
 			is_dyn_imp = cn == "import_module" || cn == "__import__"
 		} else if callee.kind == .Attribute {
-			cn := intern_get(callee.b)
+			cn = intern_get(callee.b)
 			is_dyn_imp = cn == "import_module" || cn == "__import__"
 		}
 		if is_dyn_imp {
-			args := list_get(nd.b)
 			if len(args) > 0 && nodes[args[0]].kind == .Str_Lit {
-				cur := max(ld_cur, 0)
 				resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[args[0]].a))
 				if resolved != "" {
 					append(&ld_escaped_mod_names, Ld_Esc_Name{mi = cur, name = resolved})
 				}
+			}
+		}
+		if callee.kind == .Name {
+			switch cn {
+			case "getattr", "hasattr", "setattr", "delattr":
+				if len(args) >= 2 {
+					if nodes[args[1]].kind == .Str_Lit {
+						ld_attr_refs[nodes[args[1]].a] = true
+					} else if pfx := ld_expr_str_prefix(args[1]); pfx != "" {
+						ld_attr_prefixes[pfx] = true
+					} else if !ld_allows_c_fallback(cur) {
+						ld_user_computed_refl = true
+					} else {
+						ld_lib_computed_refl = true
+					}
+				}
+			case "eval", "exec":
+				if !ld_allows_c_fallback(cur) {
+					ld_all_reachable = true
+				}
+			}
+		}
+		if cn == "attrgetter" || cn == "methodcaller" {
+			limit := len(args) if cn == "attrgetter" else min(len(args), 1)
+			for ai in 0 ..< limit {
+				if nodes[args[ai]].kind == .Str_Lit {
+					for seg in strings.split(intern_get(nodes[args[ai]].a), ".", context.temp_allocator) {
+						if seg != "" {
+							ld_attr_refs[intern(seg)] = true
+						}
+					}
+				} else if !ld_allows_c_fallback(cur) {
+					ld_user_computed_refl = true
+				} else {
+					ld_lib_computed_refl = true
+				}
+			}
+		}
+		if callee.kind == .Attribute && cn == "get" &&
+		   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "__dict__" && len(args) >= 1 {
+			if nodes[args[0]].kind == .Str_Lit {
+				ld_attr_refs[nodes[args[0]].a] = true
+			} else if pfx := ld_expr_str_prefix(args[0]); pfx != "" {
+				ld_attr_prefixes[pfx] = true
+			} else if !ld_allows_c_fallback(cur) {
+				ld_user_computed_refl = true
+			} else {
+				ld_lib_computed_refl = true
 			}
 		}
 		// 1-arg `dir(obj)` inspects `obj`, never the enclosing module's globals.
@@ -3856,6 +4125,31 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 	case .List_Comp, .Gen_Exp:
 		for cl in list_get(nd.b) {
 			cf := nodes[cl]
+			// Record constant prefixes from `[... for x in dir(obj) if x.startswith("pfx")]`.
+			if nodes[cf.a].kind == .Name && nodes[cf.b].kind == .Call &&
+			   nodes[nodes[cf.b].a].kind == .Name && intern_get(nodes[nodes[cf.b].a].a) == "dir" {
+				lvar := nodes[cf.a].a
+				for cond in list_get(cf.c) {
+					cn := nodes[cond]
+					if cn.kind == .Call && nodes[cn.a].kind == .Attribute &&
+					   nodes[nodes[cn.a].a].kind == .Name && nodes[nodes[cn.a].a].a == lvar &&
+					   intern_get(nodes[cn.a].b) == "startswith" {
+						sargs := list_get(cn.b)
+						if len(sargs) >= 1 {
+							sa := nodes[sargs[0]]
+							if sa.kind == .Str_Lit && intern_get(sa.a) != "" {
+								ld_attr_prefixes[intern_get(sa.a)] = true
+							} else if sa.kind == .Tuple_Display {
+								for it in list_get(sa.a) {
+									if nodes[it].kind == .Str_Lit && intern_get(nodes[it].a) != "" {
+										ld_attr_prefixes[intern_get(nodes[it].a)] = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			ld_scan_expr(cf.a, false)
 			ld_scan_expr(cf.b)
 			for cond in list_get(cf.c) {
@@ -7443,6 +7737,10 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_native_done)
 	ld_all_reachable = false
 	clear(&ld_globals_mods)
+	clear(&ld_rt_meth_name)
+	clear(&ld_attr_prefixes)
+	ld_user_computed_refl = false
+	ld_lib_computed_refl = false
 	ld_needs_rewrite = false
 	ld_typing_loaded = false
 	ld_redef_counter = 0
