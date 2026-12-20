@@ -84,6 +84,8 @@ static rt_val ga_make(rt_class *cls, rt_val origin, rt_val args)
     rt_val_setattr(self, ga_nm("__origin__"), origin);
     rt_val_setattr(self, ga_nm("__args__"), args);
     rt_val_setattr(self, ga_nm("__parameters__"), rt_typing_ops ? rt_typing_ops->ga_collect_params(args) : rt_val_tuple(rt_tuple_empty()));
+    rt_val_setattr(self, ga_nm("__unpacked__"), rt_val_bool(false));
+    rt_val_setattr(self, ga_nm("__typing_unpacked_tuple_args__"), rt_val_none());
     return self;
 }
 
