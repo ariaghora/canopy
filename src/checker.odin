@@ -2831,14 +2831,14 @@ ck_sys_attr :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 // never shows element 0. The slice upper bound may be anything (indices below the lower bound are never produced).
 ck_sys_argv_subscript :: proc(n: u32, mode: Ck_Sub_Mode) {
 	nd := nodes[n]
-	if mode != .Load {
-		fatal(nd.pos, "sys.argv cannot be modified (item assignment, augmented assignment, del): it is only supported as len(sys.argv), sys.argv[k] and sys.argv[k:...] with a literal k >= 1")
-	}
-	idx := nodes[nd.b]
 	if ld_pos_is_lib_or_tp(nd.pos) {
 		ck_argv_allowed = nd.a
 		return
 	}
+	if mode != .Load {
+		fatal(nd.pos, "sys.argv cannot be modified (item assignment, augmented assignment, del): it is only supported as len(sys.argv), sys.argv[k] and sys.argv[k:...] with a literal k >= 1")
+	}
+	idx := nodes[nd.b]
 	if idx.kind == .Slice {
 		if !ck_is_pos_literal(idx.a) {
 			fatal(idx.pos, "this slice of sys.argv can include sys.argv[0]: write sys.argv[1:] (the lower bound must be a literal int >= 1), because argv[0] is the script path in CPython but the executable path in the compiled binary")
