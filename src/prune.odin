@@ -72,6 +72,7 @@ Prune_Mod_Entry :: struct {
 Prune_Mod_Obj :: struct {
 	inst_idx:   int,
 	mod_idx:    int,
+	if_node:    u32,
 	opaque:     bool,
 	entries:    [dynamic]Prune_Mod_Entry,
 	skip_stmts: map[int]bool,
@@ -1667,14 +1668,20 @@ pr_index_mod_objs :: proc(st: ^Prune_State) {
 		if !ok {
 			continue
 		}
+		fn_stmts := list_get(fn.c)
+		if len(fn_stmts) < 1 || nodes[fn_stmts[0]].kind != .If {
+			continue
+		}
+		if_node := fn_stmts[0]
 		mo_idx := len(st.mod_objs)
 		mo := Prune_Mod_Obj {
 			inst_idx   = ii,
 			mod_idx    = mi,
+			if_node    = if_node,
 			skip_stmts = make(map[int]bool, 16, context.temp_allocator),
 		}
 		mo.entries.allocator = context.temp_allocator
-		stmts := list_get(fn.c)
+		stmts := list_get(nodes[if_node].b)
 		for s, si in stmts {
 			sn := nodes[s]
 			if sn.kind != .Expr_Stmt {
@@ -3316,12 +3323,21 @@ pr_scan_mod_obj :: proc(st: ^Prune_State, mo_idx: int) {
 	fn := nodes[inst.node]
 	saved_ret := st.cur_ret_type
 	st.cur_ret_type = TY_INVALID
-	stmts := list_get(fn.c)
-	for s, si in stmts {
-		if mo.skip_stmts[si] {
-			continue
+	fn_stmts := list_get(fn.c)
+	for s in fn_stmts {
+		if s == mo.if_node {
+			pr_scan_expr(st, nodes[s].a, false)
+			if_stmts := list_get(nodes[s].b)
+			for is, si in if_stmts {
+				if mo.skip_stmts[si] {
+					continue
+				}
+				pr_scan_stmt(st, is)
+			}
+			pr_scan_stmts(st, nodes[s].c)
+		} else {
+			pr_scan_stmt(st, s)
 		}
-		pr_scan_stmt(st, s)
 	}
 	st.cur_ret_type = saved_ret
 }
@@ -3341,9 +3357,7 @@ pr_apply_mod_obj_pruning :: proc(st: ^Prune_State) {
 		if !any_pruned {
 			continue
 		}
-		inst := ck_insts[mo.inst_idx]
-		fn := nodes[inst.node]
-		stmts := list_get(fn.c)
+		stmts := list_get(nodes[mo.if_node].b)
 		new_stmts := make([dynamic]u32, len(stmts), context.temp_allocator)
 		copy(new_stmts[:], stmts)
 		for e in mo.entries {
@@ -3351,7 +3365,7 @@ pr_apply_mod_obj_pruning :: proc(st: ^Prune_State) {
 				new_stmts[e.stmt_idx] = node_add(Node{kind = .Pass, pos = nodes[stmts[e.stmt_idx]].pos})
 			}
 		}
-		nodes[inst.node].c = list_add(new_stmts[:])
+		nodes[mo.if_node].b = list_add(new_stmts[:])
 	}
 }
 
@@ -3716,7 +3730,7 @@ prune_program :: proc() {
 				continue
 			}
 			keep_all := st.all_mods_opaque || st.all_reflection || mo.opaque
-			mo_stmts := list_get(nodes[ck_insts[mo.inst_idx].node].c)
+			mo_stmts := list_get(nodes[mo.if_node].b)
 			for e_idx in 0 ..< len(mo.entries) {
 				e := &mo.entries[e_idx]
 				if e.live {
