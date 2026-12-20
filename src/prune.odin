@@ -2381,6 +2381,28 @@ pr_check_native_wrapper_name :: proc(st: ^Prune_State, name: u32) {
 		pr_mark_io_stream_attrs(st)
 	case "insort", "insort_left", "insort_right":
 		pr_mark_global_attr(st, st.insert_id)
+	case "create_aggregate":
+		for m in ([?]string{"step", "finalize"}) {
+			if id, ok := intern_map[m]; ok {
+				pr_mark_global_attr(st, id)
+			}
+		}
+	case "create_window_function":
+		for m in ([?]string{"step", "value", "inverse", "finalize"}) {
+			if id, ok := intern_map[m]; ok {
+				pr_mark_global_attr(st, id)
+			}
+		}
+	case "select", "poll", "kqueue", "ioctl", "fcntl", "tcgetattr", "tcsetattr", "wrap_socket":
+		if id, ok := intern_map["fileno"]; ok {
+			pr_mark_global_attr(st, id)
+		}
+	case "fromfile", "tofile", "ParseFile", "dump", "load":
+		for m in ([?]string{"read", "write"}) {
+			if id, ok := intern_map[m]; ok {
+				pr_mark_global_attr(st, id)
+			}
+		}
 	}
 }
 
