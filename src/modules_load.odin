@@ -3333,6 +3333,17 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 ld_fixpoint :: proc() {
 	for {
 		changed := false
+		if par_worker_count() > 1 {
+			batch := make([dynamic]int, 0, 32, context.temp_allocator)
+			for i := 0; i < len(ld_funcs); i += 1 {
+				if !ld_funcs[i].scanned && ld_func_reachable(ld_funcs[i]) {
+					append(&batch, i)
+				}
+			}
+			if len(batch) > 0 {
+				ld_prefetch_funcs(batch[:])
+			}
+		}
 		for i := 0; i < len(ld_funcs); i += 1 {
 			if ld_funcs[i].scanned || !ld_func_reachable(ld_funcs[i]) {
 				continue
@@ -7320,34 +7331,44 @@ ld_mark_eval_mod_objs :: proc() {
 	if !ld_refs[intern("eval")] && !ld_refs[intern("exec")] && !has_dyn_imp {
 		return
 	}
-	wanted := make(map[string]bool, 16, context.temp_allocator)
-	for nd in nodes {
-		if nd.kind != .Str_Lit {
-			continue
-		}
-		s := intern_get(nd.a)
-		if !strings.contains(s, "import") {
-			continue
-		}
-		// Scan for `from <dotted> import` or `import <dotted>` tokens inside dynamic code strings.
-		rest := s
-		for len(rest) > 0 {
-			idx := strings.index(rest, "from ")
-			if idx < 0 {
-				break
+	wanted: map[string]bool
+	if !has_dyn_imp {
+		wanted = make(map[string]bool, 16, context.temp_allocator)
+		seen := make([]bool, len(intern_names), context.temp_allocator)
+		for nd in nodes {
+			if nd.kind != .Str_Lit {
+				continue
 			}
-			rest = rest[idx + 5:]
-			end := 0
-			for end < len(rest) {
-				c := rest[end]
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' {
-					end += 1
-				} else {
+			if int(nd.a) < len(seen) {
+				if seen[nd.a] {
+					continue
+				}
+				seen[nd.a] = true
+			}
+			s := intern_get(nd.a)
+			if len(s) < 6 || !strings.contains(s, "import") {
+				continue
+			}
+			// Scan for `from <dotted> import` or `import <dotted>` tokens inside dynamic code strings.
+			rest := s
+			for len(rest) > 0 {
+				idx := strings.index(rest, "from ")
+				if idx < 0 {
 					break
 				}
-			}
-			if end > 0 {
-				wanted[rest[:end]] = true
+				rest = rest[idx + 5:]
+				end := 0
+				for end < len(rest) {
+					c := rest[end]
+					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' {
+						end += 1
+					} else {
+						break
+					}
+				}
+				if end > 0 {
+					wanted[rest[:end]] = true
+				}
 			}
 		}
 	}

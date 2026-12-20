@@ -649,6 +649,8 @@ fe_merge_parsed_file :: proc(pf: ^Par_Parsed_File) -> u32 {
 // ---------------------------------------------------------------------------
 
 ld_preparsed: map[string]^Par_Parsed_File
+ld_wave_pkgs:       map[string]Wave_Pkg_Info
+ld_wave_seen_paths: map[string]struct{}
 
 Wave_Pkg_Info :: struct {
 	name:        string,
@@ -878,32 +880,35 @@ wave_extract_stmts :: proc(
 // files are discovered in any wave.
 ld_prefetch_waves :: proc(main_root: u32, main_path: string) {
 	clear(&ld_preparsed)
+	clear(&ld_wave_pkgs)
+	clear(&ld_wave_seen_paths)
 	if par_worker_count() <= 1 {
 		return
 	}
-	pkgs := make(map[string]Wave_Pkg_Info, 64)
-	seen_paths := make(map[string]struct{}, 64)
 	if main_path != "" {
-		seen_paths[main_path] = {}
+		ld_wave_seen_paths[main_path] = {}
 	}
 	wave := make([dynamic]Wave_Task, 0, 32)
-	wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[main_root].a, "", &pkgs, &seen_paths, &wave)
-	if len(wave) == 0 {
+	wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[main_root].a, "", &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+	ld_run_prefetch_waves(&wave)
+}
+
+ld_run_prefetch_waves :: proc(wave: ^[dynamic]Wave_Task) {
+	if len(wave^) == 0 {
 		return
 	}
 	fe_ensure_worker_arenas()
-	// Keep single-file imports zero-overhead unless wave 0 has multiple files or expands further.
 	next_wave := make([dynamic]Wave_Task, 0, 64)
-	for len(wave) > 0 {
-		results := make([]^Par_Parsed_File, len(wave))
+	for len(wave^) > 0 {
+		results := make([]^Par_Parsed_File, len(wave^))
 		ctx := Wave_Exec_Ctx {
-			tasks   = wave[:],
+			tasks   = wave^[:],
 			results = results,
 		}
-		par_for(len(wave), 2, 1, .Stage, &ctx, fe_wave_worker, false)
+		par_for(len(wave^), 2, 1, .Stage, &ctx, fe_wave_worker, false)
 
 		clear(&next_wave)
-		for task, i in wave {
+		for task, i in wave^ {
 			pf := results[i]
 			if pf == nil {
 				continue
@@ -916,14 +921,32 @@ ld_prefetch_waves :: proc(main_root: u32, main_path: string) {
 					pf.local_strings,
 					pf.local_nodes[pf.root].a,
 					task.info.pkg,
-					&pkgs,
-					&seen_paths,
+					&ld_wave_pkgs,
+					&ld_wave_seen_paths,
 					&next_wave,
 				)
 			}
 		}
-		clear(&wave)
-		append(&wave, ..next_wave[:])
+		clear(wave)
+		append(wave, ..next_wave[:])
 		free_all(context.temp_allocator)
+	}
+}
+
+// Discover and parse imports inside newly reachable function bodies (during ld_fixpoint) in parallel
+// waves, so lazy in-function imports across large packages (rich/textual/stdlib) never fall back to
+// single-threaded parsing.
+ld_prefetch_funcs :: proc(func_indices: []int) {
+	if par_worker_count() <= 1 || len(func_indices) == 0 {
+		return
+	}
+	wave := make([dynamic]Wave_Task, 0, 16)
+	for fi in func_indices {
+		f := ld_funcs[fi]
+		pkg := ld_modules[f.mi].pkg
+		wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[f.node].c, pkg, &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+	}
+	if len(wave) >= 2 {
+		ld_run_prefetch_waves(&wave)
 	}
 }
