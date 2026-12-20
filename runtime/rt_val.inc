@@ -156,11 +156,29 @@ rt_val rt_val_str(rt_str s)
 
 _Noreturn void expected(const char *what, rt_val v) { rt_fail_fmt("TypeError", "expected %s, got %s", what, tag_name(v)); }
 
-/* a Value used as an index (range(x), chr(x), ...): CPython's __index__ text */
+/* Try to coerce an object via int-subclass payload or __index__ (PyNumber_Index). */
+bool rt_obj_try_index(rt_val v, rt_val *out)
+{
+    if (!rt_val_is_obj(v)) return false;
+    rt_val u = v;
+    if (rt_cls_ops && rt_cls_ops->pl_unwrap_tag(&u, RT_T_INT)) { *out = u; return true; }
+    rt_val idx;
+    if (obj_dunder_nm(v, rt_wk(RT_WK_INDEX), NULL, 0, &idx)) {
+        if (rt_val_is_obj(idx) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&idx, RT_T_INT);
+        if (rt_val_is_int(idx) || rt_val_is_bool(idx) || rt_val_is_big(idx)) { *out = idx; return true; }
+        rt_fail_fmt("TypeError", "__index__ returned non-int (type %s)", tag_name(idx));
+    }
+    return false;
+}
+
 rt_int rt_val_as_int(rt_val v)
 {
     if (rt_val_is_pyobj(v) && rt_pybridge_ops) v = rt_pybridge_ops->to_index(v);
-    if (rt_val_is_obj(v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) {
+        if (rt_val_is_bool(idx)) return rt_val_i48(idx);
+        v = idx;
+    }
     if (rt_val_is_int(v)) return rt_val_i48(v);
     if (rt_val_is_big(v)) {
         rt_int i;
@@ -865,11 +883,11 @@ rt_int rt_val_len(rt_val a)
     }
 }
 
-/* the index `i` that is not an int: an instance of an int subclass indexes as its value, anything else is the TypeError */
 static rt_val index_coerce(const char *what, rt_val i)
 {
     if (rt_val_is_pyobj(i) && rt_pybridge_ops) return rt_pybridge_ops->to_index(i);
-    if (rt_val_is_obj(i) && rt_cls_ops && rt_cls_ops->pl_unwrap_tag(&i, RT_T_INT)) return i;
+    rt_val idx;
+    if (rt_obj_try_index(i, &idx)) return idx;
     index_type_error(what, i);
 }
 
@@ -967,6 +985,8 @@ void rt_val_delitem(rt_val x, rt_val i)
 void slice_bound(rt_val v, bool *has, int64_t *out, bool is_range)
 {
     if (rt_val_is_none(v)) { *has = false; *out = 0; return; }
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) v = idx;
     if (!IS_INTLIKE(v)) rt_fail("TypeError", is_range ? "slice indices must be integers or None or have an __index__ method" : "slice indices must be integers or have an __index__ method");
     *has = true;
     *out = rt_val_is_big(v) ? (rt_val_big_ptr(v)->neg ? -INT64_MAX : INT64_MAX) : rt_val_i48(v);      /* a big bound clamps, like CPython's PY_SSIZE_T limits */

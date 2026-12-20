@@ -204,8 +204,13 @@ rt_val rt_f3_round(rt_val *a, int64_t n)
         x = pv;
     }
     if (!f3_int(x) && !rt_val_is_float(x) && !rt_val_is_obj(x)) rt_fail_fmt("TypeError", "type %s doesn't define __round__ method", tag_name(x));
-    if (has_nd && !f3_int(a[1])) rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(a[1]));
-    rt_val nd = has_nd ? f3_int_val(a[1]) : rt_val_int(0);
+    rt_val nd_arg = has_nd ? a[1] : rt_val_int(0);
+    if (has_nd) {
+        rt_val idx;
+        if (rt_obj_try_index(nd_arg, &idx)) nd_arg = idx;
+        if (!f3_int(nd_arg)) rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(a[1]));
+    }
+    rt_val nd = has_nd ? f3_int_val(nd_arg) : rt_val_int(0);
     if (f3_int(x)) return has_nd ? f3_round_int(f3_int_val(x), nd) : f3_int_val(x);
     if (!rt_val_is_float(x)) rt_fail_fmt("TypeError", "type %s doesn't define __round__ method", tag_name(x));
     double v = rt_val_flt(x);

@@ -317,19 +317,27 @@ static void need_args(const char *type, const char *name, int64_t n, int64_t lo,
     rt_fail_fmt("TypeError", "%s expected %s%lld argument%s, got %lld", name, lo == hi ? "" : n < lo ? "at least " : "at most ", (long long)want, want == 1 ? "" : "s", (long long)n);
 }
 
-static int64_t arg_index(rt_val v)                                  /* an int or a bool (__index__) */
+static int64_t arg_index(rt_val v)                                  /* an int, a bool, or __index__ */
 {
-    if (rt_val_is_obj(v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
-    if (!IS_INTLIKE(v)) rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(v));
-    return rt_val_i48(v);
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) v = idx;
+    if (rt_val_is_int(v) || rt_val_is_bool(v)) return rt_val_i48(v);
+    if (rt_val_is_big(v)) {
+        rt_int i;
+        if (rt_big_to_i64(v, &i)) return i;
+        rt_big_index_fail(1);
+    }
+    rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(v));
 }
 
 static bool arg_slice_index(rt_val v, int64_t *out)                 /* None: absent */
 {
     if (rt_val_is_none(v)) return false;
-    if (!IS_INTLIKE(v)) rt_fail("TypeError", "slice indices must be integers or have an __index__ method");
-    *out = rt_val_i48(v);
-    return true;
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) v = idx;
+    if (rt_val_is_int(v) || rt_val_is_bool(v)) { *out = rt_val_i48(v); return true; }
+    if (rt_val_is_big(v)) { *out = rt_val_big_ptr(v)->neg ? -INT64_MAX : INT64_MAX; return true; }
+    rt_fail("TypeError", "slice indices must be integers or have an __index__ method");
 }
 
 /* the type name in the "argument 1 must be str, not X" texts of Argument Clinic: None is spelled "None" (not "NoneType") */

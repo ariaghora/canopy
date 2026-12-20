@@ -35,6 +35,8 @@ static double rt_math_double(rt_val v)
 
 static rt_pint rt_math_pindex(rt_val v)
 {
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) v = idx;
     if (rt_val_is_int(v) || rt_val_is_big(v)) return rt_val_to_pint(v);
     if (rt_val_is_bool(v)) return rt_pi(rt_val_i48(v) ? 1 : 0);
     rt_str tn = rt_val_type_name(v);

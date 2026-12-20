@@ -468,6 +468,7 @@ const char *tag_name(rt_val v);
 _Noreturn void expected(const char *what, rt_val v);
 bool view_setlike(rt_val v);
 void slice_bound(rt_val v, bool *has, int64_t *out, bool is_range);
+bool rt_obj_try_index(rt_val v, rt_val *out);
 bool name_in(const char *name, const char *const *list);
 
 /* ---------- rt_bytes.c ---------- */
