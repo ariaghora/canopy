@@ -375,6 +375,23 @@ NATIVE_MODULES := [?]Native_Module {
 		hidden = []string{"__doc__", "__getattr__", "_CData"},
 	},
 	{
+		name = "_cffi_backend",
+		exports = []string{
+			"CType", "CField", "FFI", "Lib", "CLibrary", "buffer", "error", "FFI_DEFAULT_ABI", "FFI_CDECL",
+			"RTLD_LAZY", "RTLD_NOW", "RTLD_LOCAL", "RTLD_GLOBAL",
+			"new_void_type", "new_primitive_type", "new_pointer_type", "new_array_type", "new_struct_type", "new_union_type",
+			"complete_struct_or_union", "new_enum_type", "new_function_type", "newp", "cast", "typeof", "sizeof", "alignof",
+			"typeoffsetof", "rawaddressof", "string", "unpack", "from_buffer", "memmove", "callback", "gcp", "release",
+			"load_library", "getcname", "get_errno", "set_errno", "newp_handle", "from_handle",
+		},
+		methods = []string{
+			"new", "cast", "typeof", "sizeof", "alignof", "offsetof", "addressof", "string", "unpack", "buffer", "from_buffer",
+			"memmove", "gc", "release", "callback", "getctype", "new_handle", "from_handle", "list_types", "integer_const",
+			"def_extern", "load_function", "read_variable", "write_variable", "close_lib", "new_allocator", "dlopen", "cdef",
+		},
+		hidden = []string{"__version__", "__doc__", "_CDataBase", "__CDataOwn", "__FFIFunctionWrapper", "_get_types", "_init_cffi_1_0_external_module", "_load_ext"},
+	},
+	{
 		name = "select",
 		exports = []string{
 			"select", "poll", "error", "PIPE_BUF",

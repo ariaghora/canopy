@@ -3343,6 +3343,18 @@ rt_val rt_cffi_load_ext(rt_str mod_name, rt_str so_path, rt_str init_sym)
     return mod;
 }
 
+static rt_val cffi_fn_load_ext(rt_val *a, int64_t n)
+{
+    if (n != 3) rt_fail("TypeError", "_load_ext() takes 3 arguments");
+    const char *m = cffi_str_cstr(a[0], "module name");
+    const char *p = cffi_str_cstr(a[1], "extension path");
+    const char *s = cffi_str_cstr(a[2], "init symbol");
+    rt_str ms = { m, (int64_t)strlen(m) };
+    rt_str ps = { p, (int64_t)strlen(p) };
+    rt_str ss = { s, (int64_t)strlen(s) };
+    return rt_cffi_load_ext(ms, ps, ss);
+}
+
 /* ---------- Class & module registration ---------- */
 
 static const char *const cffi_var_self_pnames[] = { "self" };
@@ -3512,6 +3524,7 @@ CFFI_MODFN(cff_mod_newp_handle, cffi_fn_newp_handle, "newp_handle");
 CFFI_MODFN(cff_mod_from_handle, cffi_fn_from_handle, "from_handle");
 CFFI_MODFN(cff_mod_get_types, cffi_fn_get_types, "_get_types");
 CFFI_MODFN(cff_mod_init_ext, cffi_fn_init_external_module, "_init_cffi_1_0_external_module");
+CFFI_MODFN(cff_mod_load_ext, cffi_fn_load_ext, "_load_ext");
 
 static void cffi_set_prop(rt_class *cls, const char *name, rt_func *getter, rt_func *setter)
 {
@@ -3648,6 +3661,7 @@ static void nm_build__cffi_backend(rt_obj *m)
     nm_set(m, "from_handle", sys_func_val(&cff_mod_from_handle));
     nm_set(m, "_get_types", sys_func_val(&cff_mod_get_types));
     nm_set(m, "_init_cffi_1_0_external_module", sys_func_val(&cff_mod_init_ext));
+    nm_set(m, "_load_ext", sys_func_val(&cff_mod_load_ext));
 }
 
 void rt_reg_mod__cffi_backend(void)

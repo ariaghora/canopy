@@ -461,11 +461,21 @@ append_link_flags :: proc(args: ^[dynamic]string, opts: Options, caps: Cc_Caps) 
 		_ = caps
 		append(args, "-Wl,-dead_strip")
 		append(args, "-Wl,-exported_symbol,_main")
+		if cffi_shim_active {
+			for name in CFFI_SHIM_EXPORTS {
+				append(args, fmt.aprintf("-Wl,-exported_symbol,_%s", name))
+			}
+		}
 		if !opts.no_strip {
 			append(args, "-Wl,-S", "-Wl,-x")
 		}
 	} else when ODIN_OS != .Windows {
 		append(args, "-Wl,--gc-sections")
+		if cffi_shim_active {
+			for name in CFFI_SHIM_EXPORTS {
+				append(args, fmt.aprintf("-Wl,--export-dynamic-symbol=%s", name))
+			}
+		}
 		if caps.has_icf_safe {
 			append(args, "-Wl,--icf=safe")
 		}

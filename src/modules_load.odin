@@ -163,6 +163,7 @@ Ld_Found_Kind :: enum u8 {
 	File,
 	Package,
 	Namespace,
+	Cffi_Ext, // a CFFI 1.0 API-mode extension module: loaded by the native _cffi_backend, no libpython
 	Extension,
 }
 
@@ -775,6 +776,36 @@ ld_find_ext_in :: proc(dir, leaf: string) -> (string, bool) {
 	return "", false
 }
 
+ld_cffi_ext_cache: map[string]bool
+
+// Is the C extension at `path` a CFFI 1.0 API-mode module (the boilerplate of cffi's `_cffi_include.h`)? Such a module imports
+// only a few Py* functions and binds to `_cffi_backend` when it loads, so the native _cffi_backend runs it without libpython.
+ld_is_cffi_ext :: proc(path: string) -> bool {
+	if cached, known := ld_cffi_ext_cache[path]; known {
+		return cached
+	}
+	res := false
+	slash := strings.last_index_byte(path, '/')
+	if !strings.has_prefix(path[slash + 1:], "_cffi_backend") {
+		if data, err := os.read_entire_file(path, context.allocator); err == nil {
+			text := string(data)
+			res = strings.contains(text, "_init_cffi_1_0_external_module") && strings.contains(text, "_cffi_backend")
+		}
+	}
+	ld_cffi_ext_cache[path] = res
+	return res
+}
+
+// The synthetic source of a CFFI 1.0 API-mode extension module: the native _cffi_backend dlopens the file and runs its
+// PyInit function, which registers the module; `ffi` and `lib` are what `from pkg._x_cffi import ffi, lib` binds.
+ld_cffi_ext_source :: proc(mod_name, path: string) -> string {
+	leaf := mod_name
+	if dot := strings.last_index_byte(mod_name, '.'); dot >= 0 {
+		leaf = mod_name[dot + 1:]
+	}
+	return fmt.aprintf("import _cffi_backend as _cffi_cb\n_cffi_m = _cffi_cb._load_ext(%q, %q, %q)\nffi = _cffi_m.ffi\nlib = _cffi_m.lib\n", mod_name, path, strings.concatenate({"PyInit_", leaf}))
+}
+
 // The module `leaf` inside folder `dir`: a package (leaf/__init__.py), a pure-Python file (leaf.py), a compiled
 // C extension (leaf.so / leaf.*.so / leaf.pyd / leaf.*.pyd), or a namespace package (a folder without __init__.py).
 ld_find_in :: proc(dir, leaf: string) -> Ld_Found {
@@ -793,6 +824,9 @@ ld_find_in :: proc(dir, leaf: string) -> Ld_Found {
 		}
 	}
 	if ext_path, is_ext := ld_find_ext_in(dir, leaf); is_ext {
+		if !pybridge_enabled && ld_is_cffi_ext(ext_path) {
+			return Ld_Found{kind = .Cffi_Ext, path = ext_path, dir = dir}
+		}
 		return Ld_Found{kind = .Extension, path = ext_path, dir = dir}
 	}
 	if ld_dir_has_entry(dir, leaf) && os.is_dir(sub) {
@@ -805,7 +839,7 @@ ld_find_in :: proc(dir, leaf: string) -> Ld_Found {
 ld_find_in_dirs :: proc(dirs: []string, leaf: string, third_party: bool, ns_dirs: ^[dynamic]string, ns_tp: ^[dynamic]bool, ns_seen: ^[dynamic]os.File_Info) -> Ld_Found {
 	for d in dirs {
 		f := ld_find_in(d, leaf)
-		if f.kind == .File || f.kind == .Package || f.kind == .Extension {
+		if f.kind == .File || f.kind == .Package || f.kind == .Extension || f.kind == .Cffi_Ext {
 			f.third_party = third_party
 			return f
 		}
@@ -878,7 +912,7 @@ ld_find_sub :: proc(parent_mi: int, leaf: string) -> Ld_Found {
 	for d, i in parent.ns_dirs {
 		tp := parent.ns_third_party[i] if i < len(parent.ns_third_party) else parent.is_third_party
 		f := ld_find_in(d, leaf)
-		if f.kind == .File || f.kind == .Package || f.kind == .Extension {
+		if f.kind == .File || f.kind == .Package || f.kind == .Extension || f.kind == .Cffi_Ext {
 			f.third_party = tp
 			return f
 		}
@@ -2151,6 +2185,10 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			fatal(pos, "import of '%s' is not supported: cannot read module '%s' (%s)", intern_get(name_id), intern_get(name_id), f.path)
 		}
 		data = pf.data
+	} else if f.kind == .Cffi_Ext {
+		src_text := ld_cffi_ext_source(intern_get(name_id), f.path)
+		data = make([]byte, len(src_text))
+		copy(data, src_text)
 	} else {
 		read_err: os.Error
 		data, read_err = os.read_entire_file(f.path, context.allocator)

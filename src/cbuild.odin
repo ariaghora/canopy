@@ -371,6 +371,24 @@ append_unique_flags :: proc(dst: ^[dynamic]string, src: []string) {
 	}
 }
 
+// The extra TU of an external unit (the CPython C-API shim of the native _cffi_backend), when this build needs it:
+// --pybridge supplies the real libpython instead, so the shim (and its duplicate symbols) stays out of that link.
+cffi_shim_unit :: proc(ext: Ext_Rt_Unit) -> (u: Rt_Unit, ok: bool) {
+	if ext.extra_unit.name == "" || pybridge_enabled {
+		return Rt_Unit{}, false
+	}
+	return ext.extra_unit, true
+}
+
+// Extra link libraries of the shim: dlopen lives in libdl on older Linux; libSystem has it on macOS.
+cffi_shim_link_libs :: proc(libs: ^[dynamic]string) {
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		append_unique_flags(libs, []string{"-ldl"})
+	} else {
+		_ = libs
+	}
+}
+
 // Queue cache-miss compile jobs for all split runtime TUs (or fallback single rt.c for an unsplit CANOPY_RUNTIME).
 // Returns the ordered list of runtime `.o` paths, how many hit the cache, and total runtime unit count.
 queue_runtime_jobs :: proc(
@@ -413,6 +431,27 @@ queue_runtime_jobs :: proc(
 			key    = "",
 			log    = strings.concatenate({tmp, "/rt.log"}),
 		})
+		for ext in active_ext {
+			sh, sh_ok := cffi_shim_unit(ext)
+			if !sh_ok {
+				continue
+			}
+			cffi_shim_active = true
+			cffi_shim_link_libs(&ext_libs)
+			sobj := strings.concatenate({tmp, "/", sh.name, ".o"})
+			sargs := make([dynamic]string)
+			append(&sargs, ..cc_compile_flags(caps, opts.opt_mode == .Size, false))
+			append(&sargs, strings.concatenate({"-D", ext.define}), strings.concatenate({rt_dir, "/", sh.src}), "-I", rt_dir, "-o", sobj)
+			append(&rt_objects, sobj)
+			append(jobs, Cc_Job {
+				module = -1,
+				label  = sh.src,
+				args   = sargs[:],
+				object = sobj,
+				key    = "",
+				log    = strings.concatenate({tmp, "/", sh.name, ".log"}),
+			})
+		}
 		return rt_objects, rt_keys, ext_libs, 0, 1
 	}
 	rt_total = len(RT_UNITS)
@@ -464,6 +503,43 @@ queue_runtime_jobs :: proc(
 	for ext in active_ext {
 		u := ext.unit
 		_, ext_idx, _ := ext_unit_for_native_mod(ext.native_mod)
+		if sh, sh_ok := cffi_shim_unit(ext); sh_ok {
+			cffi_shim_active = true
+			cffi_shim_link_libs(&ext_libs)
+			sflags := make([dynamic]string)
+			append(&sflags, ..cc_compile_flags(caps, rt_unit_for_size(opts.opt_mode, true), false))
+			append(&sflags, strings.concatenate({"-D", ext.define}))
+			sobj := fmt.aprintf("%s/%s.o", tmp, sh.name)
+			rt_total += 1
+			skey := ""
+			shim_hit := false
+			if use_cache && h_ok && ih_ok {
+				if k, k_ok := rt_unit_cache_key_with_headers(fp, rt_dir, embedded, sflags[:], sh, rt_h, rt_ih); k_ok {
+					skey = k
+					if cached_obj, hit := cache_lookup_path_indexed(cache_dir, index, "rt", k); hit {
+						append(&rt_objects, cached_obj)
+						append(&rt_keys, skey)
+						rt_cached += 1
+						shim_hit = true
+					}
+				}
+			}
+			if !shim_hit {
+				sargs := make([dynamic]string)
+				append(&sargs, ..sflags[:])
+				append(&sargs, strings.concatenate({rt_dir, "/", sh.src}), "-I", rt_dir, "-o", sobj)
+				append(&rt_objects, sobj)
+				append(&rt_keys, skey)
+				append(jobs, Cc_Job {
+					module = -1,
+					label  = sh.src,
+					args   = sargs[:],
+					object = sobj,
+					key    = skey,
+					log    = fmt.aprintf("%s/%s.log", tmp, sh.name),
+				})
+			}
+		}
 		ef := ext_flags_for_unit(ext)
 		append_unique_flags(&ext_libs, ef.libs)
 		cc_flags := make([dynamic]string)

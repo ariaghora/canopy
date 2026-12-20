@@ -215,6 +215,7 @@ Ext_Rt_Unit :: struct {
 	homebrew_pkg:  string,
 	header:        string,
 	probe_c:       string,
+	extra_unit:    Rt_Unit, // optional second TU, compiled WITHOUT -fvisibility=hidden (exports symbols to dlopen'ed extension modules)
 }
 
 EXT_RT_UNITS := [?]Ext_Rt_Unit {
@@ -294,7 +295,32 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		header        = "ffi.h",
 		probe_c       = "#include <ffi.h>\nint main(void) { ffi_cif cif; return ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 0, &ffi_type_void, 0) != FFI_OK; }\n",
 	},
+	{
+		unit          = {"rt_core_cffi_backend", "rt_core_cffi_backend.c", {"rt_core_cffi_backend.c", "rt_core_cffi_backend.inc"}},
+		extra_unit    = {"rt_core_cffi_shim", "rt_core_cffi_shim.c", {"rt_core_cffi_shim.c"}},
+		native_mod    = "_cffi_backend",
+		define        = "CANOPY_WITH_CFFI_BACKEND",
+		pkg_name      = "libffi",
+		fallback_libs = {"-lffi"},
+		homebrew_pkg  = "libffi",
+		header        = "ffi.h",
+		probe_c       = "#include <ffi.h>\nint main(void) { ffi_cif cif; return ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 0, &ffi_type_void, 0) != FFI_OK; }\n",
+	},
 }
+
+// The Py* symbols of runtime/rt_core_cffi_shim.c that a CFFI 1.0 API-mode extension module binds against the executable.
+// Only a binary that links the shim (native _cffi_backend, no --pybridge) exports them.
+CFFI_SHIM_EXPORTS :: [?]string {
+	"PyArg_UnpackTuple", "PyBool_FromLong", "PyErr_Clear", "PyErr_Format", "PyErr_Occurred", "PyErr_SetString",
+	"PyEval_RestoreThread", "PyEval_SaveThread", "PyFloat_AsDouble", "PyFloat_FromDouble", "PyImport_ImportModule",
+	"PyLong_AsLong", "PyLong_AsLongLong", "PyLong_AsUnsignedLong", "PyLong_AsUnsignedLongLong", "PyLong_AsVoidPtr",
+	"PyLong_FromLong", "PyLong_FromLongLong", "PyLong_FromSize_t", "PyLong_FromSsize_t", "PyLong_FromUnsignedLong",
+	"PyLong_FromUnsignedLongLong", "PyLong_FromVoidPtr", "PyObject_CallMethod", "PyObject_Calloc", "PyObject_Free",
+	"PyObject_Malloc", "PyObject_Realloc", "Py_FatalError", "_Py_Dealloc", "_Py_NoneStruct",
+}
+
+// True when the link of the current program includes the C-API shim, so append_link_flags exports CFFI_SHIM_EXPORTS.
+cffi_shim_active: bool
 
 Ext_Lib_Flags :: struct {
 	cflags: []string,
