@@ -8342,9 +8342,24 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_decide_hoists()
 	ld_mark_eval_mod_objs()
 	inert_out := make([dynamic]u32, 0, 64)
+	hoist_visiting := make(map[int]bool, len(ld_modules), context.temp_allocator)
+	run_hoisted :: proc(mi: int, out: ^[dynamic]u32, visiting: ^map[int]bool) {
+		if ld_modules[mi].expanded || visiting[mi] {
+			return
+		}
+		visiting[mi] = true
+		for stmt in ld_modules[mi].sites {
+			for t in ld_sites[stmt].chain {
+				if t != mi && ld_modules[t].hoist {
+					run_hoisted(t, out, visiting)
+				}
+			}
+		}
+		ld_run_module(mi, out, 0)
+	}
 	for mi in 1 ..< len(ld_modules) {
 		if ld_modules[mi].hoist {
-			ld_run_module(mi, &inert_out, 0)
+			run_hoisted(mi, &inert_out, &hoist_visiting)
 		}
 	}
 	main_out := make([dynamic]u32, 0, 64)
