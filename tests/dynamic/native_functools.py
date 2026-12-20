@@ -16,6 +16,14 @@ def getd(obj, name):
     return getattr(obj, name)
 
 
+def setd(obj, name, val):
+    setattr(obj, name, val)
+
+
+def deld(obj, name):
+    delattr(obj, name)
+
+
 print("=== 1. module exports & identity ===")
 for name in ("Placeholder", "_PlaceholderType", "partial", "reduce", "cmp_to_key", "_lru_cache_wrapper"):
     print(name, hasattr(_functools, name), getattr(functools, name) is getattr(_functools, name))
@@ -135,8 +143,8 @@ p3 = _functools.partial(collect, 1)
 print("p3 dict empty:", p3.__dict__)
 p3.tag = "ok"
 print("p3 dict:", p3.__dict__, p3.tag)
-print("del dict:", expect_exc(lambda: delattr(p3, "__dict__")))
-print("bad dict:", expect_exc(lambda: setattr(p3, "__dict__", 123)))
+print("del dict:", expect_exc(lambda: deld(p3, "__dict__")))
+print("bad dict:", expect_exc(lambda: setd(p3, "__dict__", 123)))
 red_cls, red_args, red_state = getd(p3, "__reduce__")()
 print("reduce:", red_cls is _functools.partial, red_args == (collect,), red_state[1], red_state[2], red_state[3])
 p4 = _functools.partial(collect)
