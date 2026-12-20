@@ -5718,6 +5718,12 @@ rw_module_attr :: proc(n: u32, target: int) {
 		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
 		return
 	}
+	if nd.b == intern("__spec__") || nd.b == intern("__loader__") {
+		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
+		rw_module_value(mod_call, target)
+		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
+		return
+	}
 	if ld_modules[target].dyn_attrs[nd.b] {
 		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
 		rw_module_value(mod_call, target)
