@@ -629,8 +629,13 @@ ld_expand_dynamic :: proc(mi: int) {
 			}
 		}
 	}
+	own_prefix := fmt.tprintf("__canopy_m%d_", ld_tag(mi))
 	for nm in names {
 		if defined[nm] {
+			continue
+		}
+		nm_text := intern_get(nm)
+		if strings.has_prefix(nm_text, "__canopy_m") && !strings.has_prefix(nm_text, own_prefix) {
 			continue
 		}
 		append(&placeholders, node_add(Node{kind = .Assign, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = nm}), b = node_add(Node{kind = .None_Lit, pos = pos})}))

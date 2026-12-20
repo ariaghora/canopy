@@ -5845,7 +5845,7 @@ ld_sys_mod_getattr_expr :: proc(pos: u32, mod_name: u32, attr: u32) -> u32 {
 
 ld_bind_from :: proc(mi: int, stmt: u32, bound: u32, exp: Ld_Export) {
 	rec := &ld_modules[mi]
-	if exp.kind == .Func || exp.kind == .Class || exp.kind == .Imported {
+	if exp.kind == .Func || exp.kind == .Class || (exp.kind == .Imported && !rec.defined[bound]) {
 		rec.rename[bound] = exp.mangled
 		ld_add_export(mi, bound, exp.kind, exp.mangled, false, 0)
 		return
