@@ -100,6 +100,7 @@ import atexit
 import concurrent.futures
 import contextlib
 import difflib
+import functools
 import importlib.machinery
 import os
 import re
@@ -113,7 +114,7 @@ import threading
 import time
 import warnings as py_warnings
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple
+from typing import Callable, Iterator, NamedTuple, TypeVar, cast
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -624,10 +625,37 @@ def split_build(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None) -> tupl
     return exe, ""
 
 
+_ACTIVE_WDS = threading.local()
+_TestFn = TypeVar("_TestFn", bound=Callable[..., Result])
+
+
 def workdir(ctx: Ctx, group: str, name: str) -> Path:
     wd = ctx.work / group / re.sub(r"[^A-Za-z0-9_.-]", "_", name)
     wd.mkdir(parents=True, exist_ok=True)
+    stack: list[list[Path]] | None = getattr(_ACTIVE_WDS, "stack", None)
+    if stack:
+        stack[-1].append(wd)
     return wd
+
+
+def clean_test_workdir(fn: _TestFn) -> _TestFn:
+    """Run a test helper and immediately remove every `workdir()` it created in `finally:` unless `--keep` is set."""
+    @functools.wraps(fn)
+    def wrapper(ctx: Ctx, *args: object, **kwargs: object) -> Result:
+        stack: list[list[Path]] | None = getattr(_ACTIVE_WDS, "stack", None)
+        if stack is None:
+            stack = []
+            _ACTIVE_WDS.stack = stack
+        created: list[Path] = []
+        stack.append(created)
+        try:
+            return fn(ctx, *args, **kwargs)
+        finally:
+            stack.pop()
+            if not ctx.keep:
+                for wd in created:
+                    shutil.rmtree(wd, ignore_errors=True)
+    return cast(_TestFn, wrapper)
 
 
 @contextlib.contextmanager
@@ -784,6 +812,7 @@ def _canopy_build_and_run(
     return sh([str(exe)], ctx.timeout, cwd=wd), ""
 
 
+@clean_test_workdir
 def test_multi_cli_path(ctx: Ctx) -> Result:
     """Importing a package, subpackage, and sibling module via repeatable --path DIR matches CPython."""
     name = "multi/search-path-cli"
@@ -820,6 +849,7 @@ def test_multi_cli_path(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_multi_pythonpath(ctx: Ctx) -> Result:
     """Importing packages via PYTHONPATH (multi-entry OS path-list separated, first wins) matches CPython."""
     name = "multi/search-path-pythonpath"
@@ -852,6 +882,7 @@ def test_multi_pythonpath(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_multi_site_pth(ctx: Ctx) -> Result:
     """VIRTUAL_ENV and venv PATH site-packages + .pth directory resolution (relative, absolute, comments, import lines)."""
     name = "multi/search-path-pth"
@@ -912,6 +943,7 @@ def test_multi_site_pth(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep2 else "pass", rep2)
 
 
+@clean_test_workdir
 def test_multi_namespace_split(ctx: Ctx) -> Result:
     """PEP 420 multi-portion namespace package split across search paths, plus regular package beating namespace dir."""
     name = "multi/search-path-namespace"
@@ -950,6 +982,7 @@ def test_multi_namespace_split(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_multi_precedence(ctx: Ctx) -> Result:
     """Precedence: script dir > --path > PYTHONPATH > stdlib Lib/ & native math > site-packages."""
     name = "multi/search-path-precedence"
@@ -1006,6 +1039,7 @@ def test_multi_precedence(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_multi_third_party_cache(ctx: Ctx) -> Result:
     """Per-module .o caching populates tu-*.o for third-party packages, hits on warm rebuild and across programs, and invalidates on edit."""
     name = "multi/search-path-cache"
@@ -1082,6 +1116,7 @@ def test_multi_third_party_cache(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep3 else "pass", rep3)
 
 
+@clean_test_workdir
 def test_multi_third_party_c_fallback(ctx: Ctx) -> Result:
     """Third-party packages (via --path and site-packages) take except ImportError for unsupported CPython C modules and match python3."""
     name = "multi/third-party-c-fallback"
@@ -1156,6 +1191,7 @@ def test_multi_third_party_c_fallback(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep2 else "pass", rep2)
 
 
+@clean_test_workdir
 def test_multi_third_party_ext_fallback(ctx: Ctx) -> Result:
     """Third-party packages cleanly take except ImportError for on-disk .so/.cpython-*.so/.pyd C extensions and C-extension packages."""
     name = "multi/third-party-ext-fallback"
@@ -1262,6 +1298,7 @@ def test_multi_third_party_ext_fallback(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep2 else "pass", rep2)
 
 
+@clean_test_workdir
 def test_multi_third_party_ext_reject(ctx: Ctx) -> Result:
     """Unguarded C-extension imports (and user-root guarded C-extension imports) emit clear compile errors naming the module."""
     name = "multi/third-party-ext-reject"
@@ -1301,13 +1338,14 @@ def test_multi_third_party_ext_reject(ctx: Ctx) -> Result:
     return Result("multi", name, "pass")
 
 
+@clean_test_workdir
 def test_multi_third_party_mpmath_patterns(ctx: Ctx) -> Result:
     """Self-contained third-party package patterns exercised by real scientific libraries (mpmath):
     unmangled decorated __name__, mod.__dict__/sys.modules[__name__]/globals(), dynamic module attrs,
     math functions as values (including 1- & 2-arg math.log), version_info guards, function-local
     builtins alias rebinding, function-level C-extension deferral, round(*args), and sibling cycles."""
     name = "multi/third-party-mpmath-patterns"
-    wd = ctx.work / "multi_third_party_mpmath_patterns"
+    wd = workdir(ctx, "multi", "third-party-mpmath-patterns")
     ext = wd / "ext"
     pkg = ext / "sci_pkg"
     pkg.mkdir(parents=True)
@@ -1409,10 +1447,11 @@ def test_multi_third_party_mpmath_patterns(ctx: Ctx) -> Result:
     return Result("multi", name, "fail" if rep else "pass", rep)
 
 
+@clean_test_workdir
 def test_multi_third_party_sys_argv_slice(ctx: Ctx) -> Result:
     """Third-party / CPython Lib modules (such as Lib/pdb.py) may mutate sys.argv via slice/item assignment."""
     name = "multi/third-party-sys-argv-slice"
-    wd = ctx.work / "multi_third_party_sys_argv_slice"
+    wd = workdir(ctx, "multi", "third-party-sys-argv-slice")
     ext = wd / "ext"
     ext.mkdir(parents=True)
     (ext / "tp_argv.py").write_text(
@@ -1507,6 +1546,7 @@ def compare_warnings(expected: list[tuple[int, str]], actual: list[tuple[int, in
     return problems
 
 
+@clean_test_workdir
 def test_warnings(ctx: Ctx, path: Path) -> Result:
     """tests/warnings programs: check the exact warning set, then compile and compare with python3.
     `# expect-error:` programs must fail to emit C (exit 1, no output file)."""
@@ -1557,6 +1597,7 @@ def test_warnings(ctx: Ctx, path: Path) -> Result:
     return Result("warnings", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_warning_error_driver(ctx: Ctx, path: Path) -> Result:
     """The real driver with -Werror must exit non-zero and leave no binary behind."""
     name = f"warnings/error-driver {path.name} (-Werror writes no binary)"
@@ -1574,6 +1615,7 @@ def test_warning_error_driver(ctx: Ctx, path: Path) -> Result:
     return Result("warnings", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_copied_binary(ctx: Ctx, path: Path) -> Result:
     """The canopy executable alone, copied into an empty directory (no runtime/ near it) with no
     CANOPY_RUNTIME set, must build a program that behaves like CPython: the runtime is embedded."""
@@ -1592,6 +1634,7 @@ def test_copied_binary(ctx: Ctx, path: Path) -> Result:
     report = compare_runs(exp, got)
     return Result("smoke", name, "fail" if report else "pass", report)
 
+@clean_test_workdir
 def test_default_output(ctx: Ctx, path: Path) -> Result:
     """`canopy prog.py` with no -o builds ./prog in the working directory; an input without an extension is
     refused (the default name would be the source itself) and left untouched."""
@@ -1623,6 +1666,7 @@ def test_default_output(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "pass", "")
 
 
+@clean_test_workdir
 def test_smoke(ctx: Ctx, path: Path) -> Result:
     name = f"smoke/{path.name} (canopy file.py -o out)"
     wd = workdir(ctx, "smoke", path.name)
@@ -1636,6 +1680,7 @@ def test_smoke(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_strip_and_no_strip(ctx: Ctx, path: Path) -> Result:
     """Default builds strip symbols; --no-strip keeps them; both match CPython."""
     name = f"smoke/strip-and-no-strip {path.name}"
@@ -1666,6 +1711,7 @@ def test_strip_and_no_strip(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "pass", "")
 
 
+@clean_test_workdir
 def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     """Per-subsystem runtime cache populates one rt-*.o per TU, hits on warm rebuild, and recompiles only 1 TU on 1-subsystem edit."""
     name = f"smoke/split-runtime-cache {path.name}"
@@ -1709,6 +1755,7 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "fail" if report else "pass", report)
 
 
+@clean_test_workdir
 def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
     """Tiered -O2/-Oz default, --size, --O2, hidden visibility, and per-mode cache isolation."""
     name = "smoke/opt-tiers-and-cache"
@@ -1827,6 +1874,7 @@ def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
     return Result("smoke", name, "pass", "")
 
 
+@clean_test_workdir
 def test_cc_flag_fallbacks(ctx: Ctx) -> Result:
     """Compiler wrappers rejecting -Oz (or -Oz/-Os/-fvisibility=hidden) cleanly fall back to -Os / -O2."""
     name = "smoke/cc-flag-fallbacks"
@@ -1878,6 +1926,7 @@ def test_cc_flag_fallbacks(ctx: Ctx) -> Result:
     return Result("smoke", name, "pass", "")
 
 
+@clean_test_workdir
 def test_strip_docstrings(ctx: Ctx) -> Result:
     """-OO and --strip-docstrings strip docstrings to None matching python3 -OO and omit them from emitted C."""
     name = "smoke/strip-docstrings"
@@ -2012,6 +2061,7 @@ exec {cc_q} "$@"
     return wrapper
 
 
+@clean_test_workdir
 def test_ext_lib_probe_missing_unguarded(ctx: Ctx) -> Result:
     """Unguarded import of an EXT_RT_UNITS core fails fast with an actionable Canopy error when its C library is absent."""
     name = "smoke/ext-lib-probe-missing-unguarded"
@@ -2051,6 +2101,7 @@ def test_ext_lib_probe_missing_unguarded(ctx: Ctx) -> Result:
     return Result("smoke", name, "pass")
 
 
+@clean_test_workdir
 def test_ext_lib_probe_missing_guarded(ctx: Ctx) -> Result:
     """Guarded try/except ImportError takes the fallback and emits a canopy: note: when an external C library is absent."""
     name = "smoke/ext-lib-probe-missing-guarded"
@@ -2101,6 +2152,7 @@ def test_ext_lib_probe_missing_guarded(ctx: Ctx) -> Result:
     return Result("smoke", name, "pass")
 
 
+@clean_test_workdir
 def test_ext_lib_probe_cache_and_zero_cost(ctx: Ctx) -> Result:
     """print(1) triggers zero probes; present external cores probe once on cold build, cache on disk, skip probing on warm build, and match python3."""
     name = "smoke/ext-lib-probe-cache-and-zero-cost"
@@ -2150,6 +2202,7 @@ def test_ext_lib_probe_cache_and_zero_cost(ctx: Ctx) -> Result:
     return Result("smoke", name, "fail" if rep2 else "pass", rep2)
 
 
+@clean_test_workdir
 def test_ext_lib_probe_non_retryable_build_err(ctx: Ctx) -> Result:
     """Post-probe external C compile/link failures are non-retryable (no split retry or monolithic fallback) and invalidate stale probe cache."""
     name = "smoke/ext-lib-probe-non-retryable-build-err"
