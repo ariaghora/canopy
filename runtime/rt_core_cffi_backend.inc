@@ -1574,11 +1574,11 @@ static rt_val cffi_cdata_repr(rt_val *a, int64_t n)
     cffi_cdata *cd = (cffi_cdata *)rt_val_obj_ptr(a[0]);
     char buf[320];
     (void)n;
-    if (cd->is_own) {
-        snprintf(buf, sizeof buf, "<cdata '%s' owning %lld bytes>", cd->ct->cname, (long long)cd->own_size);
-    } else if (cd->ct->kind == CFFI_K_PRIMITIVE || cd->ct->kind == CFFI_K_ENUM) {
+    if (cd->ct->kind == CFFI_K_PRIMITIVE || cd->ct->kind == CFFI_K_ENUM) {
         rt_str rs = rt_val_repr(cffi_read_c_value(cd->ct, cd->data, rt_val_none()));
         snprintf(buf, sizeof buf, "<cdata '%s' %.*s>", cd->ct->cname, (int)(rs.len > 200 ? 200 : rs.len), rs.p);
+    } else if (cd->is_own) {
+        snprintf(buf, sizeof buf, "<cdata '%s' owning %lld bytes>", cd->ct->cname, (long long)cd->own_size);
     } else if (cd->data == NULL && cffi_is_pointer_like(cd->ct)) {
         snprintf(buf, sizeof buf, "<cdata '%s' NULL>", cd->ct->cname);
     } else {
