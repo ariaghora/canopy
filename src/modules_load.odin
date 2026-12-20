@@ -3461,8 +3461,18 @@ ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
 // Returns true if `deco` is a known side-effect-free stdlib method wrapper decorator
 // (`contextlib.contextmanager`/`asynccontextmanager`, `functools.lru_cache`/`cache`/`cached_property`)
 // that wraps a function at class creation time without calling its body.
-ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32) -> bool {
+ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 	dn := nodes[deco]
+	// Resolve hoisted decorator temp: `__canopy_dcN = dec` or `__canopy_dcN = dec(...)`.
+	if dn.kind == .Name && strings.has_prefix(intern_get(dn.a), "__canopy_dc") {
+		for bs in body_stmts {
+			sn := nodes[bs]
+			if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name && nodes[sn.a].a == dn.a {
+				dn = nodes[sn.b]
+				break
+			}
+		}
+	}
 	// Handle decorator factory calls like `@lru_cache(maxsize=128)` -> inspect callee `dn.a`.
 	if dn.kind == .Call {
 		dn = nodes[dn.a]
@@ -3567,7 +3577,7 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 							matched_rhs = true
 						}
 					}
-					if !matched_rhs && ld_is_safe_meth_wrapper(ctx.mi, rhs2.a) {
+					if !matched_rhs && ld_is_safe_meth_wrapper(ctx.mi, rhs2.a, body_stmts) {
 						matched_rhs = true
 						scan_deco_expr = rhs2.a
 					} else if cal.kind == .Attribute {
@@ -4727,6 +4737,15 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				   ld_is_pure_dict_key(nodes[nd.a].b) &&
 				   ld_is_pure_container_expr(ctx.mi, nd.b, nd.pos) {
 					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = gname, expr = nd.b})
+					return
+				}
+			} else if nodes[nd.a].kind == .Attribute && nodes[nodes[nd.a].a].kind == .Name &&
+			          ld_is_pure_container_expr(ctx.mi, nd.b, nd.pos) {
+				// Pure attribute store onto an earlier top-level `def` (e.g. `_make_tarball.supports_root_dir = True`)
+				// never calls the function body; defer scanning its RHS until the function is referenced.
+				fname := nodes[nodes[nd.a].a].a
+				if ld_is_pure_container_expr(ctx.mi, nodes[nd.a].a, nd.pos) {
+					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = fname, expr = nd.b})
 					return
 				}
 			}
