@@ -5878,16 +5878,16 @@ ld_compute_attr :: proc(mi: int, stmt: u32, b: Ld_Bind) {
 		ld_modules[mi].user_aliases[b.name] = t
 		return
 	}
+	exp, found := ld_modules[b.target].exports[b.attr]
+	if found {
+		ld_bind_from(mi, stmt, b.name, exp)
+		return
+	}
 	if ld_modules[b.target].has_dyn_attrs {
 		copy_name := ld_mangle(mi, b.name)
 		ld_modules[mi].rename[b.name] = copy_name
 		ld_add_export(mi, b.name, .Global, copy_name, false, 0)
 		ld_record_mod_get(stmt, copy_name, intern(ld_shown_name(b.target)), b.attr)
-		return
-	}
-	exp, found := ld_modules[b.target].exports[b.attr]
-	if found {
-		ld_bind_from(mi, stmt, b.name, exp)
 		return
 	}
 	getattr_exp, has_getattr := ld_modules[b.target].exports[intern("__getattr__")]
@@ -6771,16 +6771,6 @@ rw_module_attr :: proc(n: u32, target: int) {
 		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
 		return
 	}
-	if ld_modules[target].has_dyn_attrs {
-		if sub, is_sub := ld_child_module(target, nd.b); is_sub {
-			rw_module_value(n, sub)
-			return
-		}
-		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
-		rw_module_value(mod_call, target)
-		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
-		return
-	}
 	if exp, found := ld_modules[target].exports[nd.b]; found {
 		nodes[n] = Node{kind = .Name, pos = nd.pos, a = exp.mangled}
 		return
@@ -6823,7 +6813,7 @@ rw_module_attr :: proc(n: u32, target: int) {
 		nodes[n] = nodes[call]
 		return
 	}
-	if ld_globals_mods[target] && ld_allows_c_fallback(target) {
+	if ld_modules[target].has_dyn_attrs || (ld_globals_mods[target] && ld_allows_c_fallback(target)) {
 		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})
 		rw_module_value(mod_call, target)
 		nodes[n] = Node{kind = .Attribute, pos = nd.pos, a = mod_call, b = nd.b}
@@ -7430,9 +7420,6 @@ rw_func_site :: proc(n: u32, out: ^[dynamic]u32) {
 		switch b.kind {
 		case .Attr:
 			exp, found := ld_modules[b.target].exports[b.attr]
-			if ld_modules[b.target].has_dyn_attrs {
-				found = false
-			}
 			if found {
 				if exp.kind == .Global {
 					if rw_attr_check(b.target, b.attr) {
@@ -8587,6 +8574,9 @@ ld_dyn_expr_mod_idx :: proc(mi: int, n: u32, mod_vars: map[u32]int, aliases: map
 ld_detect_dyn_attr_mods :: proc() {
 	mark_dyn :: proc(target: int) {
 		if target <= 0 || target >= len(ld_modules) {
+			return
+		}
+		if ld_in_lib(ld_modules[target].path) {
 			return
 		}
 		ld_modules[target].has_dyn_attrs = true
