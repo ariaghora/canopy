@@ -38,6 +38,9 @@ split_strict :: proc() -> bool {
 
 // The module as the person knows it: its Python file (a Lib file as Lib/<name>.py).
 split_label :: proc(owner: int) -> string {
+	if owner == -2 {
+		return "string literals"
+	}
 	if owner >= 0 && owner < len(ld_modules) && ld_modules[owner].path != "" {
 		return progress_short(ld_modules[owner].path)
 	}

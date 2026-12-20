@@ -46,12 +46,10 @@ Split_Decl :: struct {
 	droppable: bool, // a variable or function of the main file (`py_...`): the file of another module does not need it
 }
 
-// The module number in a C name: `py___canopy_m5_x` gives 5, `canopy_m5_init_0` gives 5, and a name without that tag gives 0.
-split_tag_owner :: proc(name: string) -> int {
-	marker :: "canopy_m"
+split_parse_tag_num :: proc(name: string, marker: string, require_underscore: bool) -> (val: int, ok: bool) {
 	at := strings.index(name, marker)
 	if at < 0 {
-		return 0
+		return 0, false
 	}
 	i := at + len(marker)
 	n := 0
@@ -61,16 +59,71 @@ split_tag_owner :: proc(name: string) -> int {
 		digits += 1
 		i += 1
 		if digits > 9 {
-			return 0
+			return 0, false
 		}
 	}
-	if digits == 0 || i >= len(name) || name[i] != '_' {
+	if digits == 0 {
+		return 0, false
+	}
+	if require_underscore {
+		if i >= len(name) || name[i] != '_' {
+			return 0, false
+		}
+	} else if i < len(name) && name[i] != '_' {
+		return 0, false
+	}
+	return n, true
+}
+
+// The module index owning a C name: `canopy_m<tag>_`, `canopy_init_m<tag>`, `canopy_started_m<tag>` resolve via
+// ld_tag_owner; `canopy_getmod_<mi>` and `canopy_modobj_<mi>` resolve directly to module index `mi`; anything else
+// belongs to the main file (module 0).
+split_tag_owner :: proc(name: string) -> int {
+	if n, ok := split_parse_tag_num(name, "canopy_m", true); ok {
+		if owner, found := ld_tag_owner[n]; found {
+			return owner
+		}
 		return 0
 	}
-	if owner, found := ld_tag_owner[n]; found {
-		return owner
+	if n, ok := split_parse_tag_num(name, "canopy_init_m", false); ok {
+		if owner, found := ld_tag_owner[n]; found {
+			return owner
+		}
+		return 0
+	}
+	if n, ok := split_parse_tag_num(name, "canopy_started_m", false); ok {
+		if owner, found := ld_tag_owner[n]; found {
+			return owner
+		}
+		return 0
+	}
+	if n, ok := split_parse_tag_num(name, "canopy_getmod_", false); ok {
+		if n > 0 && n < len(ld_modules) {
+			return n
+		}
+		return 0
+	}
+	if n, ok := split_parse_tag_num(name, "canopy_modobj_", false); ok {
+		if n > 0 && n < len(ld_modules) {
+			return n
+		}
+		return 0
 	}
 	return 0
+}
+
+// Shared global tables whose array length grows with the main file: omit the array bound from `extern` declarations
+// so adding a string, cached name, or IC site in the main file never changes the headers of imported module TUs.
+split_extern_head :: proc(name, head: string) -> string {
+	if name != "canopy_sbox" && name != "canopy_nm" && name != "canopy_aic" && name != "canopy_sic" && name != "canopy_cic" {
+		return head
+	}
+	lb := strings.index_byte(head, '[')
+	rb := strings.last_index_byte(head, ']')
+	if lb < 0 || rb <= lb {
+		return head
+	}
+	return strings.concatenate({head[:lb + 1], head[rb:]})
 }
 
 split_ident_byte :: proc(c: u8) -> bool {
@@ -150,7 +203,7 @@ split_non_main_untagged :: proc() -> map[string]struct{} {
 			continue
 		}
 		nm := intern_get(s.name)
-		if strings.contains(nm, "canopy_m") {
+		if split_tag_owner(nm) != 0 {
 			continue
 		}
 		out[strings.concatenate({"py_", nm})] = {}
@@ -406,7 +459,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 				kind = .Var,
 				name = name,
 				body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
-				decl = strings.concatenate({"extern ", head, ";"}),
+				decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 			}
 			clear(&front)
 		case !is_block:
@@ -425,7 +478,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 					kind = .Var,
 					name = name,
 					body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
-					decl = strings.concatenate({"extern ", head, ";"}),
+					decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 				}
 				clear(&front)
 			} else if p >= 0 && strings.has_suffix(sig, ");") {
@@ -450,7 +503,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 					kind = .Var,
 					name = name,
 					body = strings.concatenate({strings.join(parts[:], "\n"), "\n"}),
-					decl = strings.concatenate({"extern ", head, ";"}),
+					decl = strings.concatenate({"extern ", split_extern_head(name, head), ";"}),
 				}
 				clear(&front)
 			}
@@ -465,6 +518,9 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 		}
 		clear(&front)
 		item.owner = split_tag_owner(item.name)
+		if source_is_combined && item.kind == .Var && item.name == "canopy_sbox" {
+			item.owner = -2
+		}
 		append(&items, item)
 		i = end + 1
 	}

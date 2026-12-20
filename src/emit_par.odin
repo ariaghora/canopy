@@ -163,6 +163,18 @@ em_emit_one_meth_thunk :: proc(m: u32) {
 	em_emit_thunk(emc_cnames[m], cm.node, types[symbols[cm.sym].type], label)
 }
 
+em_item_owner :: proc(item: Em_Par_Item) -> int {
+	switch item.kind {
+	case .Func_Body:
+		return split_tag_owner(ck_insts[item.idx].cname)
+	case .Func_Thunk:
+		return split_tag_owner(ck_insts[ck_tmpls[item.idx].dyn_inst].cname)
+	case .Meth_Body, .Meth_Thunk:
+		return split_tag_owner(emc_cnames[item.idx])
+	}
+	return 0
+}
+
 Em_Par_Emit_Ctx :: struct {
 	items:   []Em_Par_Item,
 	results: []Em_Par_Result,
@@ -344,11 +356,49 @@ em_emit_bodies_and_thunks :: proc(stmts: []u32) {
 		}
 	}
 
+	// Place imported-module items before main-module (owner 0) items so that editing the main
+	// file (adding strings, attributes, or calls) never shifts global canopy_sbox / canopy_nm /
+	// IC indices of cached imported modules.
+	if source_is_combined && len(items) > 1 {
+		ordered := make([dynamic]Em_Par_Item, 0, len(items), context.temp_allocator)
+		for item in items {
+			if em_item_owner(item) != 0 {
+				append(&ordered, item)
+			}
+		}
+		for item in items {
+			if em_item_owner(item) == 0 {
+				append(&ordered, item)
+			}
+		}
+		items = ordered
+	}
+
 	if len(items) < 32 || par_worker_count() <= 1 {
-		emf_bodies(stmts)
-		emf_thunks()
-		emc_bodies()
-		emc_thunks()
+		_ = stmts
+		for item in items {
+			switch item.kind {
+			case .Func_Body:
+				inst := ck_insts[item.idx]
+				em_progress_done += 1
+				if progress_stage_due() {
+					progress_stage_update("%d/%d functions", em_progress_done, em_progress_total)
+				}
+				em_function(inst.node, inst.cname)
+			case .Func_Thunk:
+				em_emit_one_func_thunk(item.idx)
+			case .Meth_Body:
+				m := u32(item.idx)
+				em_progress_done += 1
+				if progress_stage_due() {
+					progress_stage_update("%d/%d functions", em_progress_done, em_progress_total)
+				}
+				em_function(cmethods[m].node, emc_cnames[m])
+			case .Meth_Thunk:
+				em_emit_one_meth_thunk(u32(item.idx))
+			}
+			free_all(context.temp_allocator)
+		}
 		return
 	}
 
