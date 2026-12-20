@@ -197,6 +197,7 @@ ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained c
 ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed getattr/__dict__
 ld_user_eval_exec:     bool // non-Lib/third-party user code calls eval/exec (marks all user functions/methods reachable)
 ld_mod_computed_refl:  map[int]bool // modules with unconstrained computed getattr/__dict__ (keeps own classes' methods reachable)
+ld_pkg_computed_refl:  map[string]bool // top-level third-party packages with cross-module computed getattr (e.g. sympy)
 ld_deferred_globals:     [dynamic]Ld_Def_Global
 ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
 
@@ -2996,6 +2997,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_user_refl := ld_user_computed_refl
 	saved_lib_refl := ld_lib_computed_refl
 	saved_user_eval := ld_user_eval_exec
+	saved_pkg_refl_n := len(ld_pkg_computed_refl)
 	saved_chains := len(ld_attr_chains)
 	saved_esc_names := len(ld_escaped_mod_names)
 	saved_ext_notes := len(ext_missing_notes)
@@ -3122,6 +3124,22 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		for k in drop_mcr {
 			delete_key(&ld_mod_computed_refl, k)
+		}
+		if len(ld_pkg_computed_refl) > saved_pkg_refl_n {
+			// Recompute remaining packages from surviving modules.
+			keep_pkgs := make(map[string]bool, saved_pkg_refl_n, context.temp_allocator)
+			for mi := 0; mi < saved_mods; mi += 1 {
+				keep_pkgs[ld_top_pkg(ld_modules[mi].name_text)] = true
+			}
+			drop_pkg := make([dynamic]string, 0, 4, context.temp_allocator)
+			for pk in ld_pkg_computed_refl {
+				if !keep_pkgs[pk] {
+					append(&drop_pkg, pk)
+				}
+			}
+			for pk in drop_pkg {
+				delete_key(&ld_pkg_computed_refl, pk)
+			}
 		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
@@ -3975,6 +3993,33 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 	return false
 }
 
+ld_top_pkg :: proc(name: string) -> string {
+	if dot := strings.index_byte(name, '.'); dot >= 0 {
+		return name[:dot]
+	}
+	return name
+}
+
+// Verified third-party files whose computed getattr/hasattr only reads data/properties/action-targets
+// or constant globals rather than invoking arbitrary cross-module methods with lazy imports.
+ld_is_non_method_site_refl :: proc(path: string) -> bool {
+	if !strings.contains(path, "site-packages") {
+		return false
+	}
+	suffixes := [?]string{
+		"textual/app.py", "textual/_animator.py", "textual/css/scalar_animation.py",
+		"textual/css/_style_properties.py", "textual/css/styles.py", "textual/css/stylesheet.py",
+		"textual/message_pump.py", "textual/widget.py", "textual/reactive.py",
+		"rich/repr.py", "rich/protocol.py", "typing_extensions.py",
+	}
+	for s in suffixes {
+		if strings.has_suffix(path, s) {
+			return true
+		}
+	}
+	return false
+}
+
 ld_mod_needs_getattr :: proc(mi: int) -> bool {
 	ld_sync_attr_reach()
 	if ld_mod_escaped(mi) {
@@ -3983,13 +4028,13 @@ ld_mod_needs_getattr :: proc(mi: int) -> bool {
 	if edges, ok := ld_importers_by_target[mi]; ok {
 		for e in edges {
 			if e.kind == .Attr {
-				if _, is_sub := ld_child_module(mi, e.attr); !is_sub && !ld_defines(mi, e.attr, 0) {
+				if _, is_sub := ld_child_module(mi, e.attr); !is_sub && !ld_modules[mi].uncond_defs[e.attr] {
 					return true
 				}
 			} else if e.kind == .Alias {
 				for k in ld_name_attr_refs {
 					if k.mi == e.site_mi && k.base == e.name {
-						if _, is_sub := ld_child_module(mi, k.attr); !is_sub && !ld_defines(mi, k.attr, 0) {
+						if _, is_sub := ld_child_module(mi, k.attr); !is_sub && !ld_modules[mi].uncond_defs[k.attr] {
 							return true
 						}
 					}
@@ -4000,7 +4045,7 @@ ld_mod_needs_getattr :: proc(mi: int) -> bool {
 	for rk in ld_resolved_mod_attrs {
 		if int(rk >> 32) == mi {
 			attr := u32(rk & 0xffffffff)
-			if _, is_sub := ld_child_module(mi, attr); !is_sub && !ld_defines(mi, attr, 0) {
+			if _, is_sub := ld_child_module(mi, attr); !is_sub && !ld_modules[mi].uncond_defs[attr] {
 				return true
 			}
 		}
@@ -4017,7 +4062,7 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 			return ld_mod_needs_getattr(f.mi) || ld_mod_ref(f.mi, f.name, 0)
 		}
 		if kname, is_rt := ld_rt_meth_name[ld_ref_key(f.mi, f.name)]; is_rt {
-			if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+			if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[f.mi].name_text)] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 				return true
 			}
 			return ck_is_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
@@ -4025,7 +4070,7 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 		}
 		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0)
 	}
-	if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+	if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[f.mi].name_text)] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 		return true
 	}
 	return ck_is_dunder(f.name) || ld_is_implicit_protocol_method(f.name) ||
@@ -4389,6 +4434,9 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 						ld_lib_computed_refl = true
 						if ld_in_lib(ld_modules[cur].path) {
 							ld_mod_computed_refl[cur] = true
+						} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
+							ld_mod_computed_refl[cur] = true
+							ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
 						}
 					}
 				}
@@ -4418,6 +4466,9 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					ld_lib_computed_refl = true
 					if ld_in_lib(ld_modules[cur].path) {
 						ld_mod_computed_refl[cur] = true
+					} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
+						ld_mod_computed_refl[cur] = true
+						ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
 					}
 				}
 			}
@@ -4435,6 +4486,9 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				ld_lib_computed_refl = true
 				if ld_in_lib(ld_modules[cur].path) {
 					ld_mod_computed_refl[cur] = true
+				} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
+					ld_mod_computed_refl[cur] = true
+					ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
 				}
 			}
 		}
@@ -7537,8 +7591,9 @@ rw_dead: bool
 rw_block :: proc(ref: u32, depth: int) -> u32 {
 	tmp := make([dynamic]u32, 0, 4, context.temp_allocator)
 	for s in list_get(ref) {
+		term := ld_stmt_terminates(rw_mi, s)
 		rw_stmt(s, false, &tmp, depth, false)
-		if rw_dead {
+		if rw_dead || term {
 			rw_dead = false
 			break
 		}
@@ -7549,12 +7604,13 @@ rw_block :: proc(ref: u32, depth: int) -> u32 {
 // The statements of a list that takes the place of a statement (an `if __name__ == "__main__"` that is decided)
 rw_list :: proc(ref: u32, out: ^[dynamic]u32, depth: int, hoist: bool) {
 	for s in list_get(ref) {
+		term := ld_stmt_terminates(rw_mi, s)
 		if depth == 0 && rw_in_func == 0 {
 			ld_rw_top(s, out, 0)
 		} else {
 			rw_stmt(s, false, out, depth, hoist)
 		}
-		if rw_dead {
+		if rw_dead || term {
 			rw_dead = false
 			break
 		}
@@ -8230,6 +8286,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_deferred_globals)
 	clear(&ld_deferred_global_set)
 	clear(&ld_mod_computed_refl)
+	clear(&ld_pkg_computed_refl)
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
 	ld_user_eval_exec = false
