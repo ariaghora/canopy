@@ -195,6 +195,8 @@ ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getatt
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
 ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed getattr/__dict__
+ld_user_eval_exec:     bool // non-Lib/third-party user code calls eval/exec (marks all user functions/methods reachable)
+ld_mod_computed_refl:  map[int]bool // modules with unconstrained computed getattr/__dict__ (keeps own classes' methods reachable)
 ld_deferred_globals:     [dynamic]Ld_Def_Global
 ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
 
@@ -2993,6 +2995,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_def_globals := len(ld_deferred_globals)
 	saved_user_refl := ld_user_computed_refl
 	saved_lib_refl := ld_lib_computed_refl
+	saved_user_eval := ld_user_eval_exec
 	saved_chains := len(ld_attr_chains)
 	saved_esc_names := len(ld_escaped_mod_names)
 	saved_ext_notes := len(ext_missing_notes)
@@ -3111,6 +3114,15 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_dg {
 			delete_key(&ld_deferred_global_set, k)
 		}
+		drop_mcr := make([dynamic]int, 0, 4, context.temp_allocator)
+		for k in ld_mod_computed_refl {
+			if k >= saved_mods {
+				append(&drop_mcr, k)
+			}
+		}
+		for k in drop_mcr {
+			delete_key(&ld_mod_computed_refl, k)
+		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
 		ld_importers_full_rebuild = true
@@ -3118,6 +3130,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		ld_all_reachable = saved_all_reachable
 		ld_user_computed_refl = saved_user_refl
 		ld_lib_computed_refl = saved_lib_refl
+		ld_user_eval_exec = saved_user_eval
 		resize(&ext_missing_notes, saved_ext_notes)
 		if allow_c && ld_guarded_depth == 0 {
 			ld_guarded_failed[name_id] = missing_ext if missing_ext >= 0 else -2
@@ -3939,7 +3952,8 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 	if depth == 0 {
 		ld_sync_attr_reach()
 	}
-	if ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] {
+	if ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
+	   (ld_mod_escaped(mi) && (ld_attr_refs[name] || ld_matches_attr_prefix(name))) {
 		return true
 	}
 	if depth >= 6 {
@@ -3995,7 +4009,7 @@ ld_mod_needs_getattr :: proc(mi: int) -> bool {
 }
 
 ld_func_reachable :: proc(f: Ld_Func) -> bool {
-	if ld_all_reachable || ld_globals_mods[f.mi] || (f.cls != 0 && ld_modules[f.mi].name_text == "codecs") {
+	if ld_all_reachable || ld_globals_mods[f.mi] || (ld_user_eval_exec && !ld_allows_c_fallback(f.mi)) || (f.cls != 0 && ld_modules[f.mi].name_text == "codecs") {
 		return true
 	}
 	if f.cls == 0 {
@@ -4003,7 +4017,7 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 			return ld_mod_needs_getattr(f.mi) || ld_mod_ref(f.mi, f.name, 0)
 		}
 		if kname, is_rt := ld_rt_meth_name[ld_ref_key(f.mi, f.name)]; is_rt {
-			if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+			if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 				return true
 			}
 			return ck_is_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
@@ -4011,7 +4025,7 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 		}
 		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0)
 	}
-	if ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
+	if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 		return true
 	}
 	return ck_is_dunder(f.name) || ld_is_implicit_protocol_method(f.name) ||
@@ -4370,13 +4384,19 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 						ld_attr_prefixes[pfx] = true
 					} else if !ld_allows_c_fallback(cur) {
 						ld_user_computed_refl = true
+						ld_mod_computed_refl[cur] = true
 					} else {
 						ld_lib_computed_refl = true
+						ld_mod_computed_refl[cur] = true
 					}
 				}
 			case "eval", "exec":
 				if !ld_allows_c_fallback(cur) {
-					ld_all_reachable = true
+					ld_user_eval_exec = true
+					if ld_globals_mods == nil {
+						ld_globals_mods = make(map[int]bool)
+					}
+					ld_globals_mods[cur] = true
 				}
 			}
 		}
@@ -4391,8 +4411,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					}
 				} else if !ld_allows_c_fallback(cur) {
 					ld_user_computed_refl = true
+					ld_mod_computed_refl[cur] = true
 				} else {
 					ld_lib_computed_refl = true
+					ld_mod_computed_refl[cur] = true
 				}
 			}
 		}
@@ -4404,8 +4426,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				ld_attr_prefixes[pfx] = true
 			} else if !ld_allows_c_fallback(cur) {
 				ld_user_computed_refl = true
+				ld_mod_computed_refl[cur] = true
 			} else {
 				ld_lib_computed_refl = true
+				ld_mod_computed_refl[cur] = true
 			}
 		}
 		// 1-arg `dir(obj)` inspects `obj`, never the enclosing module's globals.
@@ -8199,8 +8223,10 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_attr_prefixes)
 	clear(&ld_deferred_globals)
 	clear(&ld_deferred_global_set)
+	clear(&ld_mod_computed_refl)
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
+	ld_user_eval_exec = false
 	ld_needs_rewrite = false
 	ld_typing_loaded = false
 	ld_redef_counter = 0
