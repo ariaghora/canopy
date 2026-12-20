@@ -141,6 +141,17 @@ try:
     _csv.field_size_limit("not-an-int")
 except TypeError as e:
     print("caught_type_error:", type(e).__name__)
+
+class LocalType:
+    pass
+
+with mmap.mmap(-1, 8) as mm2:
+    print("inst_obj:", isinstance(mm2, object), isinstance(mm2, mmap.mmap), isinstance(mm2, LocalType))
+    print("inst_tup:", isinstance(mm2, (LocalType, mmap.mmap)), isinstance(LocalType(), (mmap.mmap, LocalType)))
+    u1 = mmap.mmap | LocalType
+    u2 = LocalType | mmap.mmap | None
+    print("union_inst:", isinstance(mm2, u1), isinstance(LocalType(), u1), isinstance(None, u2), isinstance(42, u2))
+    print("sub_check:", issubclass(mmap.mmap, object), issubclass(mmap.mmap, LocalType), issubclass(LocalType, mmap.mmap))
 """
 
 
@@ -385,6 +396,97 @@ def test_numpy_venv(canopy: str, venv_py: pathlib.Path, td: pathlib.Path) -> Non
     )
 
 
+FASTAPI_ASGI_SRC = r"""
+import asyncio
+import json
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+@app.get("/")
+async def root():
+    return {"message": "Hello World"}
+
+@app.get("/items/{item_id}")
+async def read_item(item_id: int, q: str | None = None):
+    return {"item_id": item_id, "q": q}
+
+class Item(BaseModel):
+    name: str
+    price: float
+    is_offer: bool = False
+
+class ItemOut(BaseModel):
+    name: str
+    total: float
+    is_offer: bool
+
+@app.post("/items", response_model=ItemOut)
+async def create_item(item: Item):
+    return ItemOut(name=item.name, total=item.price * 2.0, is_offer=item.is_offer)
+
+async def asgi_request(method: str, path: str, query: bytes = b"", body: bytes = b""):
+    hdrs = []
+    if body:
+        hdrs.append((b"content-type", b"application/json"))
+        hdrs.append((b"content-length", str(len(body)).encode("ascii")))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1", "method": method, "scheme": "http",
+        "path": path, "raw_path": path.encode("ascii"), "query_string": query,
+        "root_path": "", "headers": hdrs, "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8000),
+    }
+    sent = False
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+    status, resp_headers, chunks = None, [], []
+    async def send(msg):
+        nonlocal status, resp_headers
+        if msg["type"] == "http.response.start":
+            status = msg["status"]
+            resp_headers = msg.get("headers", [])
+        elif msg["type"] == "http.response.body":
+            chunks.append(msg.get("body", b""))
+    await app(scope, receive, send)
+    return status, resp_headers, b"".join(chunks)
+
+async def main():
+    s1, h1, b1 = await asgi_request("GET", "/")
+    print("GET /:", s1, h1, b1)
+    s2, _, b2 = await asgi_request("GET", "/items/42", b"q=hello")
+    print("GET /items/42:", s2, b2)
+    s3, _, b3 = await asgi_request("GET", "/items/bad")
+    print("GET /items/bad:", s3, json.loads(b3)["detail"][0]["type"])
+    s4, _, b4 = await asgi_request("POST", "/items", body=json.dumps({"name": "widget", "price": 12.5, "is_offer": True}).encode())
+    print("POST /items valid:", s4, b4)
+    s5, _, b5 = await asgi_request("POST", "/items", body=json.dumps({"name": "widget", "price": "bad"}).encode())
+    print("POST /items invalid:", s5, json.loads(b5)["detail"][0]["type"])
+    m = Item(name="bolt", price="4.25")
+    print("BaseModel:", m.name, m.price, m.is_offer, m.model_dump(), m.model_dump_json())
+
+asyncio.run(main())
+"""
+
+
+def test_fastapi_pydantic_venv(canopy: str, venv_py: pathlib.Path, td: pathlib.Path) -> None:
+    if not venv_py.is_file():
+        print(f"SKIP fastapi_pydantic_venv ({venv_py} not found)")
+        return
+    chk = subprocess.run([str(venv_py), "-c", "import fastapi, pydantic"], capture_output=True, text=True)
+    if chk.returncode != 0:
+        print(f"SKIP fastapi_pydantic_venv (fastapi/pydantic unavailable in {venv_py})")
+        return
+    env = clean_runtime_env()
+    src = td / "fastapi_asgi.py"
+    src.write_text(FASTAPI_ASGI_SRC, encoding="utf-8")
+    run_diff("fastapi_pydantic_asgi", canopy, str(venv_py), src, ["--pybridge", "--pybridge-python", str(venv_py)], td, compile_env=env, run_env=env)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--canopy", default=str(ROOT / "canopy"))
@@ -396,6 +498,7 @@ def main() -> int:
         test_default_invariants(args.canopy, td)
         test_system_python_pybridge(args.canopy, td)
         test_numpy_venv(args.canopy, pathlib.Path(args.venv_python), td)
+        test_fastapi_pydantic_venv(args.canopy, pathlib.Path(args.venv_python), td)
 
     print("ALL PYBRIDGE TESTS PASSED")
     return 0
