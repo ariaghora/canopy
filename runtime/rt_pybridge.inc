@@ -1663,6 +1663,26 @@ static rt_bool pyb_issubclass(rt_val c, rt_val spec)
         rt_class *sc = rt_val_class_ptr(spec);
         if (sc == &rt_type_object) { PyGILState_Release(gstate); return true; }
         PyObject *bt = pyb_builtin_class_to_py(sc);
+        if (!bt && (strcmp(sc->name, "Generic") == 0 || strcmp(sc->name, "Protocol") == 0)) {
+            rt_val smod = rt_val_getattr_default(spec, rt_name_c("__module__"), rt_val_none());
+            if (rt_val_is_str(smod) && rt_val_str_ptr(smod)->len == 6 && memcmp(rt_val_str_ptr(smod)->p, "typing", 6) == 0) {
+                PyObject *py_typing = PyImport_ImportModule("typing");
+                if (py_typing) {
+                    PyObject *py_cls = PyObject_GetAttrString(py_typing, sc->name);
+                    Py_DECREF(py_typing);
+                    if (py_cls) {
+                        int r = PyObject_IsSubclass(pc, py_cls);
+                        Py_DECREF(py_cls);
+                        if (r < 0) pyb_raise_from_pyerr(gstate);
+                        PyGILState_Release(gstate);
+                        return r != 0;
+                    }
+                    PyErr_Clear();
+                } else {
+                    PyErr_Clear();
+                }
+            }
+        }
         if (!bt) { PyGILState_Release(gstate); return false; }
         int r = PyObject_IsSubclass(pc, bt);
         if (r < 0) pyb_raise_from_pyerr(gstate);

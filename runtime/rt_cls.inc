@@ -219,7 +219,7 @@ static void cls_fill_namespace(rt_class *c, rt_val bases)
         if (nm->wk == RT_WK_DICT) slot_dict = true;
         if (nm->wk == RT_WK_WEAKREF) slot_weak = true;
     }
-    rt_class *first = rt_val_tuple_ptr(bases)->len > 0 ? rt_val_class_ptr(rt_val_tuple_ptr(bases)->items[0]) : NULL;
+    rt_class *first = c->nbases > 0 ? c->bases[0] : NULL;
     if (!ntab_find(nt, rt_wk(RT_WK_MODULE))) ntab_put((ntab **)&c->extra, rt_wk(RT_WK_MODULE), cstr_val("__main__"));
     if (!(first && cls_provides(first, 0)) && (!has_slots || slot_dict))
         ntab_put((ntab **)&c->extra, rt_wk(RT_WK_DICT), cls_desc_new(&rt_type_getset_descriptor, cls_text2("attribute", "__dict__", ""), "__dict__", c));
@@ -241,6 +241,33 @@ static rt_val cls_dict_view(rt_class *c)
     return t ? rt_val_dict(t->dict) : cls_dict_snapshot(c);
 }
 
+static rt_class *cls_pyobj_base_proxy(rt_val b)
+{
+    rt_class *pb = rt_alloc_kind(sizeof *pb, RT_GCK_IMMUTABLE);
+    rt_val bname = rt_val_getattr_default(b, rt_name_c("__name__"), cstr_val("PyBase"));
+    pb->name = rt_val_is_str(bname) ? rt_name_intern(*rt_val_str_ptr(bname))->s.p : "PyBase";
+    rt_val bqual = rt_val_getattr_default(b, rt_name_c("__qualname__"), rt_val_none());
+    if (rt_val_is_str(bqual)) pb->qual = rt_name_intern(*rt_val_str_ptr(bqual))->s.p;
+    ntab *nt = rt_alloc_kind(sizeof *nt, RT_GCK_NTAB);
+    nt->dict = rt_dict_new();
+    nt->dict->proxy = 1;
+    rt_gc_wb(nt);
+    pb->extra = nt;
+    rt_gc_wb(pb);
+    static const char *const carry[] = {
+        "__module__", "_is_protocol", "__protocol_attrs__", "__non_callable_proto_members__",
+        "__annotations__", "__doc__", NULL
+    };
+    rt_val miss = rt_val_dummy();
+    for (int i = 0; carry[i]; i++) {
+        rt_val v = rt_val_getattr_default(b, rt_name_c(carry[i]), miss);
+        if (!rt_val_is_dummy(v)) ntab_put((ntab **)&pb->extra, rt_name_c(carry[i]), v);
+    }
+    ntab_put((ntab **)&pb->extra, rt_name_c("__canopy_pybase__"), b);
+    class_ready(pb);
+    return pb;
+}
+
 static rt_val cls_new(rt_class *meta, rt_val name, rt_val bases, rt_val ns, const char *const *kn, rt_val *kv, int64_t nkw)
 {
     static const rt_name *n_isc, *n_cgi, *n_sn;
@@ -260,18 +287,25 @@ static rt_val cls_new(rt_class *meta, rt_val name, rt_val bases, rt_val ns, cons
         int payload_kind = 0;
         for (int32_t i = 0; i < nb; i++) {
             rt_val b = rt_val_tuple_ptr(bases)->items[i];
-            if (!rt_val_is_class(b)) rt_fail("TypeError", "bases must be types");
-            if (cls_unusable_base(rt_val_class_ptr(b)))
-                rt_fail_fmt("TypeError", "type '%s' is not an acceptable base type in canopy (a class created at run time cannot derive from a builtin type)", rt_val_class_ptr(b)->name);
-            if (rt_val_class_ptr(b) == &object_cls) {
+            rt_class *bc;
+            if (rt_val_is_class(b)) {
+                bc = rt_val_class_ptr(b);
+            } else if (rt_val_is_pyobj(b) && rt_pybridge_ops && rt_pybridge_ops->is_type(b)) {
+                bc = cls_pyobj_base_proxy(b);
+            } else {
+                rt_fail("TypeError", "bases must be types");
+            }
+            if (cls_unusable_base(bc))
+                rt_fail_fmt("TypeError", "type '%s' is not an acceptable base type in canopy (a class created at run time cannot derive from a builtin type)", bc->name);
+            if (bc == &object_cls) {
                 saw_object = true;
                 continue;
             }
             if (saw_object)
-                rt_fail_fmt("TypeError", "Cannot create a consistent method resolution order (MRO) for bases object, %s", rt_val_class_ptr(b)->name);
-            bs[out_nb++] = rt_val_class_ptr(b);
-            if (rt_val_class_ptr(b)->size > c->size) c->size = rt_val_class_ptr(b)->size;
-            int bk = pl_base_kind(rt_val_class_ptr(b));
+                rt_fail_fmt("TypeError", "Cannot create a consistent method resolution order (MRO) for bases object, %s", bc->name);
+            bs[out_nb++] = bc;
+            if (bc->size > c->size) c->size = bc->size;
+            int bk = pl_base_kind(bc);
             if (bk) {                                    /* the instances hold one builtin value: two different builtin bases cannot be combined */
                 if (payload_kind && payload_kind != bk) rt_fail("TypeError", "multiple bases have instance lay-out conflict");
                 payload_kind = bk;
