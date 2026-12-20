@@ -7,7 +7,7 @@ import "core:strings"
 // Soundness invariant ("monotonic latch"):
 // A module global `g` is monotonic iff:
 //   - `symbols[g].kind == .Global`
-//   - `symbols[g].glob == 0` and `!ck_eval_globals` (cannot be deleted via `globals()` or `eval`/`exec`)
+//   - `symbols[g].glob == 0` (not registered in runtime globals table, so cannot be deleted via `globals()` or `eval`/`exec`)
 //   - `g` is never targeted by `del g` anywhere in the program (`!ever_del[g]`).
 // Once a monotonic global becomes bound, it remains bound for the rest of the process lifetime.
 //
@@ -658,7 +658,7 @@ ck_elide_unbound_globals :: proc() {
 	ever_del := make([]bool, len(symbols), context.temp_allocator)
 
 	for s, sid in symbols {
-		if s.kind == .Global && s.glob == 0 && !ck_eval_globals {
+		if s.kind == .Global && s.glob == 0 {
 			uo_set(mono, u32(sid))
 		}
 	}
@@ -882,7 +882,7 @@ ck_elide_unbound_globals :: proc() {
 		if s.kind != .Global {
 			continue
 		}
-		if ever_del[sid] || s.glob != 0 || ck_eval_globals {
+		if ever_del[sid] || s.glob != 0 {
 			still_needs[sid] = true
 			continue
 		}
