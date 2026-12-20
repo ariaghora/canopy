@@ -5309,7 +5309,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 					ld_guarded_abort = true
 					return -1
 				}
-				fatal(nodes[stmt].pos, "import of '%s' is not supported: it is a C module in CPython and canopy has no native core for it (in a CPython Lib or third-party module, an import inside try/except ImportError runs the except branch instead)", part)
+				fatal(nodes[stmt].pos, "import of '%s' is not supported: it is a C module in CPython and canopy has no native core for it; pass --pybridge to load C modules via libpython (in a CPython Lib or third-party module, an import inside try/except ImportError runs the except branch instead)", part)
 			}
 			ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'", prefix))
 			return -1
