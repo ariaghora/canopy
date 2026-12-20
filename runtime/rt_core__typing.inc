@@ -565,7 +565,7 @@ static rt_val typ_ga_getitem(rt_val self, rt_val key)
     for (int64_t i = 0; i < new_args->len; i++) nt->items[i] = rt_list_item(new_args, i);
     rt_val origin = rt_val_getattr(self, rt_name_c("__origin__"));
     rt_val call_args[2] = { origin, rt_val_tuple(nt) };
-    return rt_val_call(rt_val_class(rt_val_obj_ptr(self)->cls), call_args, 2);
+    return rt_val_call(rt_val_class(&rt_type_generic_alias), call_args, 2);
 }
 
 static const rt_typing_ops_t typ_ops_table = {
