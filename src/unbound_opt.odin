@@ -665,7 +665,7 @@ ck_elide_unbound_globals :: proc() {
 	for nd in nodes {
 		if nd.kind == .Del {
 			for t in list_get(nd.a) {
-				if nodes[t].kind == .Name && nodes[t].b != 0 {
+				if nodes[t].kind == .Name && nodes[t].b != 0 && int(nodes[t].b) < len(symbols) {
 					sym := nodes[t].b
 					ever_del[sym] = true
 					uo_clear(mono, sym)
@@ -900,12 +900,12 @@ ck_elide_unbound_globals :: proc() {
 		}
 	}
 	for nd in nodes {
-		if .Maybe_Unbound in nd.flags && nd.b != 0 {
+		if nd.kind == .Name && .Maybe_Unbound in nd.flags && nd.b != 0 && int(nd.b) < len(symbols) {
 			still_needs[nd.b] = true
 		}
 		if nd.kind == .Call && nd.builtin == .Mod_Set {
 			args := list_get(nd.b)
-			if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 {
+			if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 && int(nodes[args[2]].b) < len(symbols) {
 				sym := nodes[args[2]].b
 				if !uo_has(always_bound, sym) {
 					still_needs[sym] = true
