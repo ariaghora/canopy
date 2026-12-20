@@ -809,6 +809,36 @@ rt_val rt_val_xor(rt_val a, rt_val b)
     unsupported_op("^", a, b);
 }
 
+static void union_plain_push(rt_list *dst, rt_val v)
+{
+    if (rt_val_is_none(v)) v = rt_val_class(&rt_type_NoneType);
+    if (rt_val_is_obj(v) && rt_val_obj_ptr(v)->cls == &rt_type_union) {
+        rt_val args = rt_val_getattr_default(v, rt_name_c("__args__"), rt_val_none());
+        if (rt_val_is_tuple(args)) {
+            const rt_tuple *t = rt_val_tuple_ptr(args);
+            for (int64_t i = 0; i < t->len; i++) union_plain_push(dst, t->items[i]);
+            return;
+        }
+    }
+    for (int64_t i = 0; i < dst->len; i++) {
+        if (rt_val_eq(rt_list_get(dst, i), v)) return;
+    }
+    rt_list_append(dst, v);
+}
+
+static rt_val rt_union_make_plain(rt_val a, rt_val b)
+{
+    rt_list *acc = rt_list_new();
+    union_plain_push(acc, a);
+    union_plain_push(acc, b);
+    if (acc->len == 1) return rt_list_get(acc, 0);
+    rt_obj *u = rt_obj_new(&rt_type_union, sizeof(rt_obj));
+    rt_tuple *tup = rt_tuple_new(acc->len);
+    for (int64_t i = 0; i < acc->len; i++) tup->items[i] = rt_list_get(acc, i);
+    rt_val_setattr(rt_val_obj(u), rt_name_c("__args__"), rt_val_tuple(tup));
+    return rt_val_obj(u);
+}
+
 rt_val rt_val_or(rt_val a, rt_val b)
 {
     if (IS_INTLIKE(a) && IS_INTLIKE(b)) return rt_num_or(a, b);
@@ -821,12 +851,7 @@ rt_val rt_val_or(rt_val a, rt_val b)
                 if (!is_not_impl(u)) return u;
             } else if (rt_val_is_class(cn_side) || rt_val_is_none(cn_side) ||
                        (rt_val_is_obj(cn_side) && rt_val_obj_ptr(cn_side)->cls == &rt_type_union)) {
-                rt_obj *u = rt_obj_new(&rt_type_union, sizeof(rt_obj));
-                rt_val av = rt_val_is_none(a) ? rt_val_class(&rt_type_NoneType) : a;
-                rt_val bv = rt_val_is_none(b) ? rt_val_class(&rt_type_NoneType) : b;
-                rt_val items[2] = { av, bv };
-                rt_val_setattr(rt_val_obj(u), rt_name_c("__args__"), rt_val_tuple(rt_tuple_from(2, items)));
-                return rt_val_obj(u);
+                return rt_union_make_plain(a, b);
             }
         }
     }
@@ -850,12 +875,7 @@ rt_val rt_val_or(rt_val a, rt_val b)
     if ((rt_val_is_class(a) || rt_val_is_none(a) || (rt_val_is_obj(a) && rt_val_obj_ptr(a)->cls == &rt_type_union)) &&
         (rt_val_is_class(b) || rt_val_is_none(b) || (rt_val_is_obj(b) && rt_val_obj_ptr(b)->cls == &rt_type_union)) &&
         !(rt_val_is_none(a) && rt_val_is_none(b))) {
-        rt_obj *u = rt_obj_new(&rt_type_union, sizeof(rt_obj));
-        rt_val av = rt_val_is_none(a) ? rt_val_class(&rt_type_NoneType) : a;
-        rt_val bv = rt_val_is_none(b) ? rt_val_class(&rt_type_NoneType) : b;
-        rt_val items[2] = { av, bv };
-        rt_val_setattr(rt_val_obj(u), rt_name_c("__args__"), rt_val_tuple(rt_tuple_from(2, items)));
-        return rt_val_obj(u);
+        return rt_union_make_plain(a, b);
     }
     OBJ_BINOP(RT_WK_OR, RT_WK_ROR);
     VIEW_BINOP('|', true);

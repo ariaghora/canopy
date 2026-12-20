@@ -415,6 +415,8 @@ typedef struct rt_thread_state {
     int cls_ns_top;
     const char *mod_frame_stack[256];
     int mod_frame_top;
+    rt_val attr_err_obj;
+    bool has_attr_err_obj;
     const char *stack_what;
     const char *sc_p;
     int64_t sc_len;

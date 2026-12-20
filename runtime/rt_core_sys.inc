@@ -47,6 +47,7 @@ static const char *sys_frame_mod_name(int64_t depth)
 
 static rt_dict *sys_frame_globals_for(const char *mname)
 {
+    if (strcmp(mname, "__main__") == 0) return rt_globals_dict();
     rt_dict *mods = rt_sys_modules();
     rt_val mod;
     if (mods && rt_dict_lookup(mods, sys_cstr(mname), &mod) && rt_val_is_obj(mod)) {

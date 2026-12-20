@@ -1328,6 +1328,9 @@ static bool attr_lookup_impl(rt_val recv, const rt_name *n, rt_val *out, bool ra
 
 static _Noreturn void attr_fail(rt_val recv, const rt_name *n)
 {
+    rt_thread_state *ts = rt_tls_get();
+    ts->attr_err_obj = recv;
+    ts->has_attr_err_obj = true;
     if (rt_val_is_obj(recv)) {
         sg_hint_cls = rt_val_obj_ptr(recv)->cls;
         sg_hint_recv = recv;

@@ -312,7 +312,6 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
             const rt_str *s = rt_val_str_ptr(args[0]);
             const char *q1 = NULL;
             if (s->p && s->len >= 7 && memcmp(s->p, "name '", 6) == 0) q1 = s->p + 6;
-            else if (s->p && s->len >= 31 && memcmp(s->p, "cannot access local variable '", 30) == 0) q1 = s->p + 30;
             if (q1) {
                 const char *end = s->p + s->len;
                 const char *q2 = (const char *)memchr(q1, '\'', (size_t)(end - q1));
@@ -323,6 +322,13 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
     }
     if (rt_class_is_subclass(c, &rt_exc_AttributeError)) {
         rt_val nm = rt_val_none();
+        rt_val obj = rt_val_none();
+        rt_thread_state *ts = rt_tls_get();
+        if (ts->has_attr_err_obj) {
+            obj = ts->attr_err_obj;
+            ts->has_attr_err_obj = false;
+            ts->attr_err_obj = rt_val_none();
+        }
         if (nargs >= 1 && rt_val_is_str(args[0])) {
             const rt_str *s = rt_val_str_ptr(args[0]);
             const char *needle = "has no attribute '";
@@ -340,7 +346,7 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
             }
         }
         rt_raw_setattr(e, rt_name_c("name"), nm);
-        rt_raw_setattr(e, rt_name_c("obj"), rt_val_none());
+        rt_raw_setattr(e, rt_name_c("obj"), obj);
     }
     return e;
 }
