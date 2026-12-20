@@ -296,6 +296,15 @@ append_runtime_link_inputs :: proc(link_args: ^[dynamic]string, archive_path: st
 	append(link_args, ..objects)
 }
 
+// Append a pre-existing static archive path to `link_args` with platform grouping flags.
+append_runtime_archive_arg :: proc(link_args: ^[dynamic]string, archive_path: string) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Windows {
+		append(link_args, archive_path)
+	} else {
+		append(link_args, "-Wl,--start-group", archive_path, "-Wl,--end-group")
+	}
+}
+
 // Whether `rt_dir` has the split per-subsystem runtime translation units (embedded always does).
 rt_dir_is_split :: proc(rt_dir: string, embedded: bool) -> bool {
 	if embedded {
@@ -335,7 +344,8 @@ rt_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 		if ctx.use_cache && ctx.has_hdrs {
 			if k, k_ok := rt_unit_cache_key_with_headers(ctx.fp, ctx.rt_dir, ctx.embedded, RT_CC_FLAGS[:], u, ctx.rt_h, ctx.rt_ih); k_ok {
 				res.key = k
-				if bytes, hit := cache_lookup_indexed(ctx.cache_dir, ctx.index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
+				if cached_path, hit := cache_lookup_path_indexed(ctx.cache_dir, ctx.index, "rt", k); hit {
+					res.obj = cached_path
 					res.hit = true
 					ctx.results[i] = res
 					continue
@@ -368,7 +378,7 @@ queue_runtime_jobs :: proc(
 	index: ^Cache_Index,
 	jobs: ^[dynamic]Cc_Job,
 	allow_parallel := true,
-) -> (rt_objects: [dynamic]string, ext_libs: [dynamic]string, rt_cached: int, rt_total: int) {
+) -> (rt_objects: [dynamic]string, rt_keys: [dynamic]string, ext_libs: [dynamic]string, rt_cached: int, rt_total: int) {
 	active_ext := ext_active_units()
 	if !rt_dir_is_split(rt_dir, embedded) {
 		obj := strings.concatenate({tmp, "/rt.o"})
@@ -394,7 +404,7 @@ queue_runtime_jobs :: proc(
 			key    = "",
 			log    = strings.concatenate({tmp, "/rt.log"}),
 		})
-		return rt_objects, ext_libs, 0, 1
+		return rt_objects, rt_keys, ext_libs, 0, 1
 	}
 	rt_total = len(RT_UNITS)
 	rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded)
@@ -419,6 +429,7 @@ queue_runtime_jobs :: proc(
 	for u, i in RT_UNITS {
 		res := results[i]
 		append(&rt_objects, res.obj)
+		append(&rt_keys, res.key)
 		if res.hit {
 			rt_cached += 1
 			continue
@@ -448,18 +459,21 @@ queue_runtime_jobs :: proc(
 		}
 		append(&cc_flags, ..ef.cflags)
 		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
-		append(&rt_objects, obj)
 		rt_total += 1
 		key := ""
 		if use_cache && h_ok && ih_ok {
 			if k, k_ok := rt_unit_cache_key_with_headers(fp, rt_dir, embedded, cc_flags[:], u, rt_h, rt_ih); k_ok {
 				key = k
-				if bytes, hit := cache_lookup_indexed(cache_dir, index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
+				if cached_path, hit := cache_lookup_path_indexed(cache_dir, index, "rt", k); hit {
+					append(&rt_objects, cached_path)
+					append(&rt_keys, key)
 					rt_cached += 1
 					continue
 				}
 			}
 		}
+		append(&rt_objects, obj)
+		append(&rt_keys, key)
 		size := 0
 		if src_bytes, s_ok := rt_file_bytes(u.src, rt_dir, embedded); s_ok {
 			size = len(src_bytes)
@@ -487,19 +501,22 @@ queue_runtime_jobs :: proc(
 		append(&cc_flags, ..RT_CC_FLAGS[:])
 		append(&cc_flags, ..pflags)
 		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
-		append(&rt_objects, obj)
 		rt_total += 1
 		key := ""
 		if use_cache && h_ok && ih_ok {
 			pyb_fp := strings.concatenate({fp, "|pyb|", pybridge_cfg.fingerprint})
 			if k, k_ok := rt_unit_cache_key_with_headers(pyb_fp, rt_dir, embedded, cc_flags[:], u, rt_h, rt_ih); k_ok {
 				key = k
-				if bytes, hit := cache_lookup_indexed(cache_dir, index, "rt", k, context.temp_allocator); hit && os.write_entire_file(obj, bytes) == nil {
+				if cached_path, hit := cache_lookup_path_indexed(cache_dir, index, "rt", k); hit {
+					append(&rt_objects, cached_path)
+					append(&rt_keys, key)
 					rt_cached += 1
-					return rt_objects, ext_libs, rt_cached, rt_total
+					return rt_objects, rt_keys, ext_libs, rt_cached, rt_total
 				}
 			}
 		}
+		append(&rt_objects, obj)
+		append(&rt_keys, key)
 		size := 0
 		if src_bytes, s_ok := rt_file_bytes(u.src, rt_dir, embedded); s_ok {
 			size = len(src_bytes)
@@ -517,7 +534,7 @@ queue_runtime_jobs :: proc(
 			size   = size,
 		})
 	}
-	return rt_objects, ext_libs, rt_cached, rt_total
+	return rt_objects, rt_keys, ext_libs, rt_cached, rt_total
 }
 
 // Run all queued compile jobs across up to `os.get_processor_core_count()` concurrent C compiler processes.
@@ -633,7 +650,8 @@ tu_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 		if ctx.use_cache && ctx.has_base_ctx {
 			key := tu_cache_key_finish(ctx.base_ctx, text)
 			res.key = key
-			if bytes, hit := cache_lookup_indexed(ctx.cache_dir, ctx.index, "tu", key, context.temp_allocator); hit && os.write_entire_file(object, bytes) == nil {
+			if cached_path, hit := cache_lookup_path_indexed(ctx.cache_dir, ctx.index, "tu", key); hit {
+				res.object = cached_path
 				res.hit = true
 				ctx.results[i] = res
 				continue
@@ -670,7 +688,7 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	jobs := make([dynamic]Cc_Job)
 	objects := make([dynamic]string, 0, len(units))
 
-	rt_objects, ext_libs, rt_cached, rt_total := queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
+	rt_objects, rt_keys, ext_libs, rt_cached, rt_total := queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
 	rt_missing := rt_total - rt_cached
 
 	total := len(units)
@@ -696,6 +714,22 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	}
 	par_for(total, 2, 2, .Persist, &prep_ctx, tu_prep_worker)
 
+	tu_misses := 0
+	for res in prep_results {
+		if !res.hit {
+			tu_misses += 1
+		}
+	}
+	pch_path := ""
+	if use_cache && tu_misses >= 4 && cc_is_clang(opts.cc) {
+		if rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded); h_ok {
+			single_threaded := len(units) > 0 && strings.has_prefix(unit_text(units[0]), "#define RT_SINGLE_THREADED")
+			if p, p_ok := cache_ensure_rt_pch(opts, cache_dir, fp, rt_h, single_threaded); p_ok {
+				pch_path = p
+			}
+		}
+	}
+
 	for u, i in units {
 		res := prep_results[i]
 		append(&objects, res.object)
@@ -711,6 +745,9 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 		}
 		args := make([dynamic]string)
 		append(&args, ..RT_CC_FLAGS[:])
+		if pch_path != "" {
+			append(&args, "-include-pch", pch_path)
+		}
 		append(&args, res.c_path, "-I", rt_dir, "-o", res.object)
 		append(&jobs, Cc_Job {
 			module = i,
@@ -786,7 +823,35 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	append_link_flags(&link_args, opts)
 	append(&link_args, "-o", opts.output)
 	append(&link_args, ..objects[:])
-	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objects[:])
+	rta_linked := false
+	rta_key := ""
+	if use_cache && len(rt_keys) > 0 && len(rt_keys) == len(rt_objects) {
+		all_keyed := true
+		for k in rt_keys {
+			if k == "" {
+				all_keyed = false
+				break
+			}
+		}
+		if all_keyed {
+			rta_key = rta_cache_key(fp, rt_keys[:])
+			if cached_a, hit := cache_lookup_path_indexed(cache_dir, &cache_index, "rta", rta_key, ".a"); hit {
+				append_runtime_archive_arg(&link_args, cached_a)
+				rta_linked = true
+			}
+		}
+	}
+	if !rta_linked {
+		archive_path := strings.concatenate({tmp, "/libcanopy_rt.a"})
+		if archive_runtime_objects(archive_path, rt_objects[:]) {
+			if use_cache && rta_key != "" {
+				cache_store(cache_dir, "rta", rta_key, archive_path, 0, ".a")
+			}
+			append_runtime_archive_arg(&link_args, archive_path)
+		} else {
+			append(&link_args, ..rt_objects[:])
+		}
+	}
 	append(&link_args, "-lm")
 	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
 		append(&link_args, "-lpthread")

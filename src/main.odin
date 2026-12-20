@@ -351,7 +351,7 @@ runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (
 	}
 	jobs := make([dynamic]Cc_Job)
 	rt_cached, rt_total: int
-	rt_objects, ext_libs, rt_cached, rt_total = queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
+	rt_objects, _, ext_libs, rt_cached, rt_total = queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
 	if len(jobs) == 0 {
 		progress_keep("reusing the cached runtime")
 		return rt_objects, ext_libs, ""

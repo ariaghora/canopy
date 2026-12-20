@@ -25,6 +25,7 @@ RT_CACHE_FORMAT :: "canopy-object-4" // bump whenever object layout or key seman
 RT_CACHE_KEEP :: 256 // pruning keeps the newest 256 runtime subsystem entries (`rt-...`)
 TU_CACHE_KEEP :: 2048 // and the newest 2048 module entries (`tu-...`); a hit makes an entry the newest
 EXT_PROBE_CACHE_KEEP :: 256 // and the newest 256 external C-library probe entries (`ext-*.probe`)
+PCH_CACHE_KEEP :: 32 // and the newest 32 precompiled header pairs (`pch-*.pch` + `pch-*.h`)
 
 // The flags of the runtime and module compiles. The compile command and the cache key both use this list, so they
 // cannot differ. On ELF platforms (Linux/BSD), -ffunction-sections and -fdata-sections pair with -Wl,--gc-sections
@@ -341,6 +342,7 @@ rt_file_bytes :: proc(name: string, rt_dir: string, embedded: bool) -> (data: []
 cc_fp_cache_cc: string
 cc_fp_cache_val: string
 cc_fp_cache_ok: bool
+cc_fp_cache_is_clang: bool
 cc_fp_cache_valid: bool
 
 // Hash of the C compiler and environment variables that steer it (resolved path, size, mtime, `--version`,
@@ -363,7 +365,7 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	version, v_ok := rt_cc_query(cc, "--version")
 	machine, m_ok := rt_cc_query(cc, "-dumpmachine")
 	if !v_ok || !m_ok {
-		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, "", false, false, true
 		return "", false
 	}
 	ctx: sha2.Context_256
@@ -379,8 +381,16 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	digest: [32]byte
 	sha2.final(&ctx, digest[:])
 	res := rt_hex(digest[:])
-	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, res, true, true
+	is_clang := strings.contains(version, "clang")
+	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, res, true, is_clang, true
 	return res, true
+}
+
+cc_is_clang :: proc(cc: string) -> bool {
+	if _, ok := cc_fingerprint(cc); !ok {
+		return false
+	}
+	return cc_fp_cache_is_clang
 }
 
 // Pre-initialize the common SHA-256 prefix for all generated TU cache keys (`RT_CACHE_FORMAT`, "tu", fp, flags, rt.h).
@@ -447,7 +457,11 @@ rt_unit_cache_key_with_headers :: proc(
 
 
 // O(1) lookup index over the files in the cache folder, keyed by `<kind>-<key>`.
-Cache_Index :: map[string][dynamic]string
+Cache_Entry :: struct {
+	name:  string,
+	mtime: time.Time,
+}
+Cache_Index :: map[string][dynamic]Cache_Entry
 
 cache_index_build :: proc(dir: string) -> Cache_Index {
 	idx := make(Cache_Index)
@@ -457,7 +471,7 @@ cache_index_build :: proc(dir: string) -> Cache_Index {
 	}
 	for fi in infos {
 		name := fi.name
-		if !strings.has_suffix(name, ".o") {
+		if !strings.has_suffix(name, ".o") && !strings.has_suffix(name, ".a") {
 			continue
 		}
 		d1 := strings.index_byte(name, '-')
@@ -467,10 +481,10 @@ cache_index_build :: proc(dir: string) -> Cache_Index {
 		}
 		prefix_key := name[:d2]
 		if prefix_key not_in idx {
-			idx[prefix_key] = make([dynamic]string, 0, 1)
+			idx[prefix_key] = make([dynamic]Cache_Entry, 0, 1)
 		}
 		list := &idx[prefix_key]
-		append(list, name)
+		append(list, Cache_Entry{name = name, mtime = fi.modification_time})
 	}
 	return idx
 }
@@ -508,35 +522,129 @@ rt_sha256_hex :: proc(data: []byte) -> string {
 	return rt_hex(digest[:])
 }
 
-// Lookup `<kind>-<key>-<hash>.o` in the pre-built read-only `index` (thread-safe).
-// Returned bytes are allocated with `allocator` (typically `context.temp_allocator`).
-cache_lookup_indexed :: proc(
+// Lookup `<kind>-<key>-<hash><ext>` in the pre-built read-only `index` (thread-safe).
+// Verifies integrity against the filename SHA-256 and returns the immutable cached file path
+// directly so callers can link without copying the object into a temp directory.
+cache_lookup_path_indexed :: proc(
 	dir: string,
 	index: ^Cache_Index,
 	kind, key: string,
-	allocator := context.temp_allocator,
-) -> (object: []byte, ok: bool) {
+	ext := ".o",
+) -> (path: string, ok: bool) {
 	prefix_key := fmt.tprintf("%s-%s", kind, key)
 	candidates, found := index[prefix_key]
 	if !found {
-		return nil, false
+		return "", false
 	}
 	prefix_len := len(prefix_key) + 1 // `<kind>-<key>-`
-	for name in candidates {
-		if len(name) <= prefix_len + 2 {
+	ext_len := len(ext)
+	for entry in candidates {
+		name := entry.name
+		if !strings.has_suffix(name, ext) || len(name) <= prefix_len + ext_len {
 			continue
 		}
-		want := name[prefix_len:len(name) - 2]
-		path := fmt.tprintf("%s/%s", dir, name)
-		data, read_err := os.read_entire_file(path, allocator)
+		want := name[prefix_len:len(name) - ext_len]
+		full := fmt.tprintf("%s/%s", dir, name)
+		data, read_err := os.read_entire_file(full, context.temp_allocator)
 		if read_err == nil && len(data) > 0 && len(want) == 64 && rt_sha256_hex(data) == want {
-			now := time.now()
-			_ = os.change_times(path, now, now)
-			return data, true
+			if time.since(entry.mtime) > 5 * time.Minute {
+				now := time.now()
+				_ = os.change_times(full, now, now)
+			}
+			return strings.clone(full, context.allocator), true
 		}
-		_ = os.remove(path)
+		_ = os.remove(full)
 	}
-	return nil, false
+	return "", false
+}
+
+rta_cache_key :: proc(fp: string, rt_keys: []string) -> string {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	rt_hash_field(&ctx, RT_CACHE_FORMAT)
+	rt_hash_field(&ctx, "rta")
+	rt_hash_field(&ctx, fp)
+	for k in rt_keys {
+		rt_hash_field(&ctx, k)
+	}
+	digest: [32]byte
+	sha2.final(&ctx, digest[:])
+	return rt_hex(digest[:16])
+}
+
+pch_cache_key :: proc(fp: string, flags: []string, single_threaded: bool, rt_h: []byte) -> string {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	rt_hash_field(&ctx, RT_CACHE_FORMAT)
+	rt_hash_field(&ctx, "pch")
+	rt_hash_field(&ctx, fp)
+	for flag in flags {
+		rt_hash_field(&ctx, flag)
+	}
+	rt_hash_field(&ctx, "st=1" if single_threaded else "st=0")
+	rt_hash_field(&ctx, "rt.h")
+	rt_hash_field(&ctx, string(rt_h))
+	digest: [32]byte
+	sha2.final(&ctx, digest[:])
+	return rt_hex(digest[:16])
+}
+
+// Build or reuse a Clang precompiled header for `rt.h` in `cache_dir`.
+// Stores the stable input header alongside the `.pch` so Clang's embedded header-path check stays valid across runs.
+cache_ensure_rt_pch :: proc(
+	opts: Options,
+	cache_dir, fp: string,
+	rt_h: []byte,
+	single_threaded: bool,
+) -> (pch_path: string, ok: bool) {
+	key := pch_cache_key(fp, RT_CC_FLAGS[:], single_threaded, rt_h)
+	hdr_path := fmt.aprintf("%s/pch-%s.h", cache_dir, key)
+	pch_path = fmt.aprintf("%s/pch-%s.pch", cache_dir, key)
+	if os.is_file(pch_path) && os.is_file(hdr_path) {
+		return pch_path, true
+	}
+	if !os.is_dir(cache_dir) {
+		if os.make_directory_all(cache_dir, os.Permissions{.Read_User, .Write_User, .Execute_User}) != nil && !os.is_dir(cache_dir) {
+			return "", false
+		}
+	}
+	if !os.is_file(hdr_path) {
+		tmp_hdr := fmt.tprintf("%s/.tmp-pch-%s-%d.h", cache_dir, key, os.get_pid())
+		if os.write_entire_file(tmp_hdr, rt_h) != nil {
+			_ = os.remove(tmp_hdr)
+			return "", false
+		}
+		if os.rename(tmp_hdr, hdr_path) != nil {
+			_ = os.remove(tmp_hdr)
+			if !os.is_file(hdr_path) {
+				return "", false
+			}
+		}
+	}
+	tmp_pch := fmt.tprintf("%s/.tmp-pch-%s-%d.pch", cache_dir, key, os.get_pid())
+	cmd := make([dynamic]string, 0, 16, context.temp_allocator)
+	append(&cmd, opts.cc)
+	for flag in RT_CC_FLAGS {
+		if flag != "-c" {
+			append(&cmd, flag)
+		}
+	}
+	if single_threaded {
+		append(&cmd, "-DRT_SINGLE_THREADED=1")
+	}
+	append(&cmd, "-x", "c-header", hdr_path, "-I", cache_dir, "-o", tmp_pch)
+	state, _, _, err := os.process_exec(os.Process_Desc{command = cmd[:]}, context.temp_allocator)
+	if err != nil || state.exit_code != 0 || !os.is_file(tmp_pch) {
+		_ = os.remove(tmp_pch)
+		return "", false
+	}
+	if os.rename(tmp_pch, pch_path) != nil {
+		_ = os.remove(tmp_pch)
+		if !os.is_file(pch_path) {
+			return "", false
+		}
+	}
+	return pch_path, true
 }
 
 
@@ -548,33 +656,50 @@ cache_prune :: proc(dir: string) {
 		return
 	}
 	runtime_entries := make([dynamic]os.File_Info)
+	archive_entries := make([dynamic]os.File_Info)
 	module_entries := make([dynamic]os.File_Info)
 	probe_entries := make([dynamic]os.File_Info)
+	pch_entries := make([dynamic]os.File_Info)
 	for fi in infos {
 		switch {
 		case strings.has_prefix(fi.name, "rt-") && strings.has_suffix(fi.name, ".o"):
 			append(&runtime_entries, fi)
+		case strings.has_prefix(fi.name, "rta-") && strings.has_suffix(fi.name, ".a"):
+			append(&archive_entries, fi)
 		case strings.has_prefix(fi.name, "tu-") && strings.has_suffix(fi.name, ".o"):
 			append(&module_entries, fi)
 		case strings.has_prefix(fi.name, "ext-") && strings.has_suffix(fi.name, ".probe"):
 			append(&probe_entries, fi)
+		case strings.has_prefix(fi.name, "pch-") && strings.has_suffix(fi.name, ".pch"):
+			append(&pch_entries, fi)
 		case strings.has_prefix(fi.name, ".tmp-") && time.since(fi.modification_time) > 24 * time.Hour:
 			_ = os.remove(strings.concatenate({dir, "/", fi.name}))
 		}
 	}
 	cache_trim(dir, runtime_entries[:], RT_CACHE_KEEP)
+	cache_trim(dir, archive_entries[:], RT_CACHE_KEEP)
 	cache_trim(dir, module_entries[:], TU_CACHE_KEEP)
 	cache_trim(dir, probe_entries[:], EXT_PROBE_CACHE_KEEP)
+	if len(pch_entries) > PCH_CACHE_KEEP {
+		slice.sort_by(pch_entries[:], proc(a, b: os.File_Info) -> bool {
+			return time.to_unix_nanoseconds(a.modification_time) > time.to_unix_nanoseconds(b.modification_time)
+		})
+		for fi in pch_entries[PCH_CACHE_KEEP:] {
+			_ = os.remove(strings.concatenate({dir, "/", fi.name}))
+			stem := fi.name[:len(fi.name) - len(".pch")]
+			_ = os.remove(strings.concatenate({dir, "/", stem, ".h"}))
+		}
+	}
 }
 
-// Store the object file `object_path` as the entry of `kind` and `key`. Silent on every failure.
+// Store `file_path` as `<kind>-<key>-<sha256><ext>` in `dir`. Silent on every failure.
 // Safe to call concurrently when `dir` already exists and distinct `salt` values are provided.
-cache_store :: proc(dir, kind, key, object_path: string, salt := 0) {
-	data, read_err := os.read_entire_file(object_path, context.temp_allocator)
+cache_store :: proc(dir, kind, key, file_path: string, salt := 0, ext := ".o") {
+	data, read_err := os.read_entire_file(file_path, context.temp_allocator)
 	if read_err != nil || len(data) == 0 {
 		return
 	}
-	name := fmt.tprintf("%s-%s-%s.o", kind, key, rt_sha256_hex(data))
+	name := fmt.tprintf("%s-%s-%s%s", kind, key, rt_sha256_hex(data), ext)
 	final := fmt.tprintf("%s/%s", dir, name)
 	if os.exists(final) {
 		return
