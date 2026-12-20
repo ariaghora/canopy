@@ -8202,6 +8202,9 @@ ld_collect_sync_items :: proc(mi: int, stmt: u32, items: ^[dynamic]Ld_Sync_Item)
 						for nm in ld_star_names(b.target, sn.pos) {
 							if ren, ok := ld_modules[mi].rename[nm]; ok {
 								append(items, Ld_Sync_Item{attr = nm, mangled = ren, mod_idx = -1})
+							} else if exp, found := ld_modules[b.target].exports[nm]; found && exp.mangled != 0 {
+								// read straight from the global of the module the name came from (the importer has no copy of its own)
+								append(items, Ld_Sync_Item{attr = nm, mangled = exp.mangled, mod_idx = -1})
 							}
 						}
 					}
