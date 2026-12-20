@@ -232,6 +232,21 @@ pr_is_pure_expr :: proc(n: u32) -> bool {
 			}
 		}
 		return true
+	case .List_Display, .Set_Display:
+		for item in list_get(nd.a) {
+			if !pr_is_pure_expr(item) {
+				return false
+			}
+		}
+		return true
+	case .Dict_Display:
+		items := list_get(nd.a)
+		for i := 0; i + 1 < len(items); i += 2 {
+			if is_dict_unpack_key(items[i]) || !pr_is_pure_expr(items[i]) || !pr_is_pure_expr(items[i + 1]) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -787,6 +802,21 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 					// pure
 				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && pr_is_pure_expr(rhs_p) {
 					// pure
+				} else if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
+				          nodes[sn.b].kind == .Call && nodes[sn.b].builtin == .Closure && nodes[sn.b].c == 0 {
+					cargs := list_get(nodes[sn.b].b)
+					if !(len(cargs) == 4 && pr_is_pure_expr(cargs[1]) && pr_is_pure_expr(cargs[2]) && pr_is_pure_expr(cargs[3])) {
+						rc.body_pure = false
+					}
+				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && nodes[rhs_p].kind == .Call && nodes[rhs_p].c == 0 &&
+				          (nodes[rhs_p].builtin == .Classmethod || nodes[rhs_p].builtin == .Staticmethod || nodes[rhs_p].builtin == .Property) {
+					rargs := list_get(nodes[rhs_p].b)
+					for ra in rargs {
+						if !pr_is_pure_expr(ra) {
+							rc.body_pure = false
+							break
+						}
+					}
 				} else {
 					rc.body_pure = false
 				}
@@ -2679,6 +2709,20 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		}
 	}
 	// 11. All other builtins (len, isinstance, sorted, closure, etc.)
+	// `__canopy_mod_set(__canopy_m, "name", val)` only populates a module dict;
+	// registering `_collections_abc._check_methods` there is not a dynamic non-literal call.
+	if nd.builtin == .Misc_Fn && nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "__canopy_mod_set" {
+		args := list_get(nd.b)
+		if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 && symbols[nodes[args[2]].b].kind == .Func {
+			ti := emf_tmpl_of_sym(nodes[args[2]].b)
+			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && pr_is_lib_check_methods(ck_tmpls[ti].dyn_inst) {
+				pr_scan_expr(st, args[0], false)
+				pr_scan_expr(st, args[1], false)
+				pr_mark_tmpl_dyn(st, ti, false)
+				return
+			}
+		}
+	}
 	pr_scan_call_args_typed(st, nd, nil, 0)
 }
 
