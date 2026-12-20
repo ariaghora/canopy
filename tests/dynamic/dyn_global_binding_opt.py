@@ -61,11 +61,24 @@ print("del_1:", read_del())
 del DEL_G
 for i in range(2):
     try:
-        print("del_2:", i, read_del())
+        print("del_2:", i, DEL_G)
     except NameError:
         print("del_2:", i, "NameError")
 DEL_G = 20
 print("del_3:", read_del())
+
+# Deleting a global conditionally in a loop must keep the unbound check in read_del()
+step = 0
+while step < 3:
+    try:
+        print("del_loop:", step, read_del())
+    except NameError:
+        print("del_loop:", step, "NameError")
+    step += 1
+    if step == 1:
+        del DEL_G
+    if step == 2:
+        DEL_G = 30
 
 
 # globals() dynamic assignment and reading must preserve exact binding semantics
