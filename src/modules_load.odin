@@ -6933,6 +6933,19 @@ rw_expr :: proc(n: u32) {
 		if rw_module_getattr(n) || rw_callee_unbound(n) {
 			return
 		}
+		if rw_mi > 0 && nodes[nd.a].kind == .Name && nodes[nd.a].a == u32(Name_Id.Dunder_Import) &&
+		   nd.c == 0 && !rw_is_shadow(nodes[nd.a].a) {
+			iargs := list_get(nd.b)
+			if len(iargs) == 1 && nodes[iargs[0]].kind == .Name &&
+			   nodes[iargs[0]].a == u32(Name_Id.Dunder_Name) && !rw_is_shadow(nodes[iargs[0]].a) {
+				top := rw_mi
+				for ld_modules[top].parent > 0 {
+					top = ld_modules[top].parent
+				}
+				rw_module_value(n, top)
+				return
+			}
+		}
 		if rw_mi > 0 && (ld_allows_c_fallback(rw_mi) || ld_modules[rw_mi].has_dyn_attrs) &&
 		   nodes[nd.a].kind == .Name && len(list_get(nd.b)) == 0 && nd.c == 0 && !rw_is_shadow(nodes[nd.a].a) &&
 		   (intern_get(nodes[nd.a].a) == "globals" || (!rw_f.on && (intern_get(nodes[nd.a].a) == "locals" || intern_get(nodes[nd.a].a) == "vars"))) {
