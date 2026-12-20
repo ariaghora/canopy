@@ -159,6 +159,8 @@ Prune_State :: struct {
 	mod_obj_var_n:          int,
 	changed:                bool,
 	in_runtime_checkable:   bool,
+	in_functools_wraps:     bool,
+	in_functools_upd_wrap:  bool,
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
 	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
@@ -318,6 +320,18 @@ pr_is_lib_functools_update_wrapper :: proc(inst_idx: int) -> bool {
 		return false
 	}
 	return pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a) == "update_wrapper"
+}
+
+pr_is_lib_functools_wraps :: proc(inst_idx: int) -> bool {
+	if !source_is_combined || inst_idx < 0 || inst_idx >= len(ck_insts) {
+		return false
+	}
+	inst := ck_insts[inst_idx]
+	p := path_at(nodes[inst.node].pos)
+	if !ld_in_lib(p) || !strings.has_suffix(p, "functools.py") {
+		return false
+	}
+	return pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a) == "wraps"
 }
 
 pr_is_lib_runtime_checkable :: proc(inst_idx: int) -> bool {
@@ -1520,25 +1534,30 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	}
 
 	// Index pure top-level closure bindings `g = __canopy_closure(fn, pure_env, pure_dflt, pure_qual)`
+	// and pure top-level re-export aliases `g = src_sym` (func/class/rt-class/slot/deferred)
 	// whose global symbol is not exposed via `globals()` (including inside top-level `if`/`try` guards).
-	index_pure_closures :: proc(st: ^Prune_State, block: []u32) {
+	index_pure_closures :: proc(st: ^Prune_State, block: []u32) -> bool {
+		added := false
 		for s in block {
 			if _, is_rt_s := st.rt_deferred_stmt[s]; is_rt_s {
 				continue
 			}
+			if _, already := st.deferred_closure_stmt[s]; already {
+				continue
+			}
 			nd := nodes[s]
 			if nd.kind == .If {
-				index_pure_closures(st, list_get(nd.b))
-				index_pure_closures(st, list_get(nd.c))
+				if index_pure_closures(st, list_get(nd.b)) { added = true }
+				if index_pure_closures(st, list_get(nd.c)) { added = true }
 				continue
 			}
 			if nd.kind == .Try {
-				index_pure_closures(st, list_get(nd.a))
+				if index_pure_closures(st, list_get(nd.a)) { added = true }
 				for h in list_get(nd.b) {
-					index_pure_closures(st, list_get(nodes[h].c))
+					if index_pure_closures(st, list_get(nodes[h].c)) { added = true }
 				}
-				index_pure_closures(st, list_get(nd.c))
-				index_pure_closures(st, list_get(nd.d))
+				if index_pure_closures(st, list_get(nd.c)) { added = true }
+				if index_pure_closures(st, list_get(nd.d)) { added = true }
 				continue
 			}
 			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
@@ -1555,21 +1574,29 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				continue
 			}
 			rhs := nodes[nd.b]
-			if rhs.kind != .Call || rhs.builtin != .Closure || rhs.c != 0 {
-				continue
-			}
-			cargs := list_get(rhs.b)
-			if len(cargs) != 4 || nodes[cargs[0]].kind != .Name || nodes[cargs[0]].b == 0 || symbols[nodes[cargs[0]].b].kind != .Func {
-				continue
-			}
-			if !pr_is_pure_expr(cargs[1]) || !pr_is_pure_expr(cargs[2]) || !pr_is_pure_expr(cargs[3]) {
-				continue
-			}
-			ti := emf_tmpl_of_sym(nodes[cargs[0]].b)
-			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 {
-				if _, is_cb := st.cbody_of_inst[ck_tmpls[ti].dyn_inst]; is_cb {
-					continue
+			is_pure_def := false
+			if rhs.kind == .Call && rhs.builtin == .Closure && rhs.c == 0 {
+				cargs := list_get(rhs.b)
+				if len(cargs) == 4 && nodes[cargs[0]].kind == .Name && nodes[cargs[0]].b != 0 &&
+				   symbols[nodes[cargs[0]].b].kind == .Func &&
+				   pr_is_pure_expr(cargs[1]) && pr_is_pure_expr(cargs[2]) && pr_is_pure_expr(cargs[3]) {
+					ti := emf_tmpl_of_sym(nodes[cargs[0]].b)
+					is_cb := ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && (ck_tmpls[ti].dyn_inst in st.cbody_of_inst)
+					if !is_cb {
+						is_pure_def = true
+					}
 				}
+			} else if rhs.kind == .Name && rhs.b != 0 && rhs.b != gsym && !(.Maybe_Unbound in rhs.flags) {
+				rsym := symbols[rhs.b]
+				if rsym.kind == .Func || rsym.kind == .Class {
+					is_pure_def = true
+				} else if rsym.kind == .Global &&
+				          ((rhs.b in st.rt_by_sym) || (rhs.b in st.slot_tmpls_of_sym) || (rhs.b in st.deferred_by_sym)) {
+					is_pure_def = true
+				}
+			}
+			if !is_pure_def {
+				continue
 			}
 			st.deferred_closure_stmt[s] = gsym
 			lst := st.deferred_by_sym[gsym]
@@ -1578,16 +1605,25 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 			append(&lst, s)
 			st.deferred_by_sym[gsym] = lst
+			added = true
 		}
+		return added
 	}
-	index_pure_closures(st, stmts)
-	for ii in 0 ..< len(ck_insts) {
-		if !st.inst_orig_used[ii] {
-			continue
+	for {
+		any_added := index_pure_closures(st, stmts)
+		for ii in 0 ..< len(ck_insts) {
+			if !st.inst_orig_used[ii] {
+				continue
+			}
+			fn := nodes[ck_insts[ii].node]
+			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+				if index_pure_closures(st, list_get(fn.c)) {
+					any_added = true
+				}
+			}
 		}
-		fn := nodes[ck_insts[ii].node]
-		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			index_pure_closures(st, list_get(fn.c))
+		if !any_added {
+			break
 		}
 	}
 
@@ -1938,6 +1974,12 @@ pr_mark_tmpl_dyn :: proc(st: ^Prune_State, ti: int, as_value := true) {
 		if as_value && (pr_is_lib_check_methods(di) || pr_is_lib_runtime_checkable(di)) {
 			pr_mark_computed_read_refl(st)
 		}
+		if as_value && pr_is_lib_functools_wraps(di) {
+			pr_mark_computed_read_refl(st)
+		}
+		if as_value && pr_is_lib_functools_update_wrapper(di) && !st.in_functools_wraps {
+			pr_mark_computed_read_refl(st)
+		}
 		pr_mark_inst(st, di)
 	}
 }
@@ -2227,6 +2269,22 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "enum.py") {
 		pr_mark_enum_mods_opaque(st)
 		return true
+	}
+	// Inside CPython Lib's `functools.update_wrapper` (when called via default args / `functools.wraps`),
+	// `getattr(wrapped, attr)` only copies dunders (`WRAPPER_ASSIGNMENTS`) and function `__dict__`.
+	if st.in_functools_upd_wrap {
+		pr_mark_global_attr(st, st.update_id)
+		return true
+	}
+	// Inside CPython Lib's `functools.py`: `_singledispatchmethod_get.__getattr__` only permits 5 dunders,
+	// and `cached_property.__get__` only accesses `instance.__dict__` (instance cache, never class methods).
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "functools.py") {
+		if nodes[obj].kind == .Attribute && intern_get(nodes[obj].b) == "func" {
+			return true
+		}
+		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "instance" {
+			return true
+		}
 	}
 	if cid, ok := pr_node_static_cls_cid(obj); ok {
 		pr_mark_cls_all_slots(st, cid)
@@ -3030,6 +3088,26 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
 				}
+				if di >= 0 && pr_is_lib_functools_wraps(di) {
+					args := list_get(nd.b)
+					pr_mark_inst(st, di)
+					pr_mark_global_attr(st, st.update_id)
+					if !(nd.c == 0 && len(args) == 1) {
+						pr_mark_computed_read_refl(st)
+					}
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
+				if di >= 0 && pr_is_lib_functools_update_wrapper(di) {
+					args := list_get(nd.b)
+					pr_mark_inst(st, di)
+					pr_mark_global_attr(st, st.update_id)
+					if !(nd.c == 0 && len(args) == 2) {
+						pr_mark_computed_read_refl(st)
+					}
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
 			}
 		}
 		pr_check_metaclass_call(st, nd)
@@ -3100,13 +3178,23 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				// (`__dict__` on function objects), it never reflects on arbitrary class methods.
 				if pr_is_lib_functools_update_wrapper(ii) {
 					args := list_get(nd.b)
-					if nd.c == 0 && len(args) == 2 {
-						pr_mark_inst(st, ii)
-						st.inst_scanned[ii] = true
-						pr_mark_global_attr(st, st.update_id)
-						pr_scan_call_args_typed(st, nd, nil, 0)
-						return
+					pr_mark_inst(st, ii)
+					pr_mark_global_attr(st, st.update_id)
+					if !(nd.c == 0 && len(args) == 2) {
+						pr_mark_computed_read_refl(st)
 					}
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
+				if pr_is_lib_functools_wraps(ii) {
+					args := list_get(nd.b)
+					pr_mark_inst(st, ii)
+					pr_mark_global_attr(st, st.update_id)
+					if !(nd.c == 0 && len(args) == 1) {
+						pr_mark_computed_read_refl(st)
+					}
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
 				}
 				pr_mark_inst(st, ii)
 				ft := types[symbols[callee.b].type]
@@ -3250,7 +3338,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					ti = tis[0]
 				}
 			}
-			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && (pr_is_lib_check_methods(ck_tmpls[ti].dyn_inst) || pr_is_lib_runtime_checkable(ck_tmpls[ti].dyn_inst)) {
+			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && (pr_is_lib_check_methods(ck_tmpls[ti].dyn_inst) || pr_is_lib_runtime_checkable(ck_tmpls[ti].dyn_inst) || pr_is_lib_functools_wraps(ck_tmpls[ti].dyn_inst) || pr_is_lib_functools_update_wrapper(ck_tmpls[ti].dyn_inst)) {
 				pr_scan_expr(st, args[0], false)
 				pr_scan_expr(st, args[1], false)
 				pr_mark_tmpl_dyn(st, ti, false)
@@ -3453,10 +3541,13 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_scid := st.cur_static_cid
 		saved_rc, saved_self := st.cur_rt_cls, st.cur_self_name
 		saved_mv_n, saved_in_rc := st.mod_obj_var_n, st.in_runtime_checkable
+		saved_in_fw, saved_in_fu := st.in_functools_wraps, st.in_functools_upd_wrap
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
 		st.mod_obj_var_n = 0
 		st.in_runtime_checkable = pr_is_lib_runtime_checkable(item.idx)
+		st.in_functools_wraps = pr_is_lib_functools_wraps(item.idx)
+		st.in_functools_upd_wrap = pr_is_lib_functools_update_wrapper(item.idx)
 		if owner_rc, has_owner := st.rt_owner_of_inst[item.idx]; has_owner {
 			st.cur_rt_cls = owner_rc
 			st.cur_self_name = 0
@@ -3485,6 +3576,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.cur_static_cid = saved_scid
 		st.cur_rt_cls, st.cur_self_name = saved_rc, saved_self
 		st.mod_obj_var_n, st.in_runtime_checkable = saved_mv_n, saved_in_rc
+		st.in_functools_wraps, st.in_functools_upd_wrap = saved_in_fw, saved_in_fu
 	}
 }
 
