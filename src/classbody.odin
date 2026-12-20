@@ -14,48 +14,6 @@ package main
 // the element, conditions and later iterables of a comprehension, which are functions of their own.
 // ===========================================================================================================
 
-// A default value that is not a constant is evaluated once, before the class statement, as a hidden module-level assignment (callbind_defaults.odin).
-// CPython evaluates it in the class namespace, so a default that reads a name the body bound before the def would read the module name instead: a
-// compile error, because an exact match is not feasible with a module-level evaluation.
-p_check_class_defaults :: proc(body: []u32) {
-	for h in p_hoisted {
-		hn := nodes[h]
-		if (hn.kind != .Assign && hn.kind != .Ann_Assign) || nodes[hn.a].kind != .Name || !name_is_hidden_default(nodes[hn.a].a) {
-			continue
-		}
-		value := hn.b if hn.kind == .Assign else hn.c
-		for s in body {
-			sn := nodes[s]
-			if sn.pos >= hn.pos {
-				break
-			}
-			names: [dynamic]u32
-			names.allocator = context.temp_allocator
-			#partial switch sn.kind {
-			case .Func_Def:
-				append(&names, sn.a)
-			case .Assign:
-				if nodes[sn.a].kind == .Name {
-					append(&names, nodes[sn.a].a)
-				}
-				for t in list_get(sn.c) {
-					if nodes[t].kind == .Name {
-						append(&names, nodes[t].a)
-					}
-				}
-			case .Ann_Assign:
-				if sn.c != 0 && nodes[sn.a].kind == .Name {
-					append(&names, nodes[sn.a].a)
-				}
-			}
-			for name in names {
-				if ck_mentions(value, name, false) {
-					p_failf(hn.pos, "a default value that is not a constant reads the class-body name '%s': CPython evaluates it in the class namespace, canopy evaluates it at module level", intern_get(name))
-				}
-			}
-		}
-	}
-}
 
 cb_is_bound :: proc(bound: []u32, name: u32) -> bool {
 	for b in bound {
@@ -117,5 +75,7 @@ cb_rewrite :: proc(e: u32, bound: []u32, cls: u32) {
 			_, dflt := param_split(params[k + 1])
 			cb_rewrite(dflt, bound, cls)
 		}
+	case .Walrus:
+		cb_rewrite(nd.b, bound, cls)
 	}
 }

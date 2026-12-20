@@ -2798,6 +2798,13 @@ p_class_attrs :: proc(out: ^[dynamic]u32, cls: u32) {
 	moved := make([dynamic]u32, 0, 4, context.temp_allocator)
 	for s in body {
 		sn := nodes[s]
+		if (sn.kind == .Assign || (sn.kind == .Ann_Assign && sn.c != 0)) && nodes[sn.a].kind == .Name && name_is_hidden_default(nodes[sn.a].a) {
+			// Hoisted non-constant default for a method/lambda in this class body: evaluate in source order in the class namespace.
+			dval := sn.b if sn.kind == .Assign else sn.c
+			cb_rewrite(dval, bound[:], cname)
+			append(&moved, s)
+			continue
+		}
 		target, value: u32
 		chained: []u32
 		if sn.kind == .Assign && nodes[sn.a].kind == .Name && p_all_name_targets(sn.c) {
@@ -2840,10 +2847,8 @@ p_class_attrs :: proc(out: ^[dynamic]u32, cls: u32) {
 		}
 	}
 	if len(moved) == 0 {
-		p_check_class_defaults(body)
 		return
 	}
-	p_check_class_defaults(body)
 	if len(kept) == 0 {
 		append(&kept, p_mk(.Pass, nodes[cls].pos))
 	}
@@ -2852,7 +2857,7 @@ p_class_attrs :: proc(out: ^[dynamic]u32, cls: u32) {
 	needs_set_name := false
 	for m in moved {
 		mn := nodes[m]
-		if mn.kind == .Assign && mn.b != 0 {
+		if mn.kind == .Assign && nodes[mn.a].kind == .Attribute && mn.b != 0 {
 			#partial switch nodes[mn.b].kind {
 			case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit,
 			     .List_Display, .Dict_Display, .Set_Display, .Tuple_Display, .Unary:
@@ -2961,7 +2966,7 @@ p_parse_class :: proc(out: ^[dynamic]u32, decs: []u32) {
 				nodes[s].c = list_add(nb[:])
 			}
 		}
-		if sn.kind == .Assign && nodes[sn.b].kind == .Call {
+		if sn.kind == .Assign && !(nodes[sn.a].kind == .Name && name_is_hidden_default(nodes[sn.a].a)) && nodes[sn.b].kind == .Call {
 			callee := nodes[sn.b].a
 			if p_deco_is_name(callee, "property") || p_deco_is_name(callee, "classmethod") || p_deco_is_name(callee, "staticmethod") {
 				p_class_decorated = true

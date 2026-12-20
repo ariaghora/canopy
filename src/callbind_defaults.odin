@@ -13,9 +13,10 @@ receives that very object. canopy gets the same behaviour with a hidden module-l
   PARSER. A default that is not a constant (int / float / str / bool / None literal, optionally negated) is replaced by the Name
   `__canopy_dN`, and the parser inserts `__canopy_dN = <expr>` (`__canopy_dN: <annotation> = <expr>` when the parameter is annotated,
   so the variable has the declared type) before the statement that holds the def / lambda (`p_hoisted`, flushed by p_parse_statement;
-  the methods of a class are hoisted before the class statement). So the expression runs at the point where the def would run, in
-  source order with the other module statements, and its value is stored once. A lambda that is created inside a function body or a
-  loop cannot have such a default (one record serves every evaluation of the expression, which could not give each lambda its own
+  in a static class body, default assignments stay in the class body in source order and p_class_attrs rewrites class-body names and
+  runs them in order with the class attribute assignments). So the expression runs at the point where the def would run, in source
+  order with the other module or class-body statements, and its value is stored once. A lambda that is created inside a function body
+  or a loop cannot have such a default (one record serves every evaluation of the expression, which could not give each lambda its own
   default object): the parser rejects it.
 
   CHECKER. `ck_default_type` accepts such a Name (it has no type of its own: the call site reads the variable). At every call that
@@ -139,8 +140,10 @@ p_unhoist_lambdas :: proc(from: int, iter0_start: int, iter0_end: int) -> [dynam
 	return inner_defs
 }
 
-// At the end of p_parse_statement: the hidden assignments made while parsing the statement go before it (in a class body, before the
-// class statement). `outer` is what was pending when the statement began.
+// At the end of p_parse_statement: the hidden assignments made while parsing the statement go before it. Inside a static class body,
+// hoisted Func_Def helpers (lambdas, generator expressions, staticmethod/classmethod bodies) bubble up before the class statement, while
+// hidden default assignments stay in the class body in source order so p_class_attrs evaluates them in the class namespace.
+// `outer` is what was pending when the statement began.
 p_flush_hoists :: proc(out: ^[dynamic]u32, base: int, outer: [dynamic]u32) {
 	mine := p_hoisted
 	p_hoisted = outer
@@ -148,7 +151,17 @@ p_flush_hoists :: proc(out: ^[dynamic]u32, base: int, outer: [dynamic]u32) {
 		return
 	}
 	if p_in_class && p_depth == 1 {
-		append(&p_hoisted, ..mine[:])
+		in_body := make([dynamic]u32, 0, len(mine), context.temp_allocator)
+		for s in mine {
+			if nodes[s].kind == .Func_Def {
+				append(&p_hoisted, s)
+			} else {
+				append(&in_body, s)
+			}
+		}
+		if len(in_body) > 0 {
+			inject_at_elems(out, base, ..in_body[:])
+		}
 		return
 	}
 	emitted := make([dynamic]u32, 0, len(mine), context.temp_allocator)
@@ -204,6 +217,9 @@ em_fill_name_defaults :: proc(tm: Func_Template) {
 	for k in first ..< npos {
 		_, def := param_split(params[3 * k + 1])
 		if nodes[def].kind != .Name {
+			continue
+		}
+		if nodes[def].b != 0 && nodes[def].b in em_dflt_links {
 			continue
 		}
 		v := em_lower(def)

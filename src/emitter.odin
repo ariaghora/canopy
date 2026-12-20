@@ -5259,6 +5259,9 @@ emc_class_stmt :: proc(n: Node) {
 		defaults := emf_param_defaults(cm.node)
 		for p in count - defaults ..< count {
 			_, def := param_split(params[3 * p + 1])
+			if nodes[def].kind == .Name && nodes[def].b != 0 && nodes[def].b in em_dflt_links {
+				continue
+			}
 			v := em_lower(def)
 			em_ln(cn, fmt.tprintf("__dflt[%d] = ", p - (count - defaults)), em_box(v, nodes[def].type), ";")
 		}
