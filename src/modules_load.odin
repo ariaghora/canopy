@@ -221,6 +221,8 @@ ld_esc_names_resolved:  int
 ld_in_all_assign: bool // scanning the value of `__all__ = ...`: a globals() there only reads names (types.py builds __all__ from it), it calls nothing
 ld_needs_rewrite: bool
 ld_cur:           int // the module whose text `source` holds while loading and scanning (-1: none)
+ld_func_depth:    int // > 0 while scanning inside a function body
+ld_shadows_globals: bool // true while scanning a function that binds `globals` as a parameter or local
 rw_bound_top:     map[u32]bool // original top-level names already bound in rw_mi while expanding it
 
 rw_is_builtin_name :: proc(id: u32) -> bool {
@@ -260,6 +262,7 @@ ld_guarded_depth: int // > 0 while speculatively loading a module for a guarded 
 ld_guarded_abort: bool // set when a speculatively loaded module hits an unguarded C module or C extension
 ld_guarded_allow_c: bool // whether the enclosing guarded import permits unsupported C-module / C-extension fallback (Lib/third-party)
 ld_guarded_missing_ext: int // EXT_RT_UNITS index when a speculative load aborted due to a missing host C library, else -1
+ld_guarded_failed: map[u32]int // name_id -> cached missing_ext (-2: non-ext failure, >= 0: EXT_RT_UNITS idx) for outermost allow_c guarded aborts
 
 ld_math_names := [48]string{
 	"sqrt", "floor", "ceil", "trunc", "fabs", "pow", "exp", "log", "log2", "log10",
@@ -2861,6 +2864,11 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	if existing, known := ld_by_name[name_id]; known {
 		return existing, -1
 	}
+	if allow_c && ld_guarded_depth == 0 {
+		if cached, failed := ld_guarded_failed[name_id]; failed {
+			return -1, cached if cached >= 0 else -1
+		}
+	}
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
@@ -2960,9 +2968,138 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		ld_sites_gen += 1
 		ld_all_reachable = saved_all_reachable
 		resize(&ext_missing_notes, saved_ext_notes)
+		if allow_c && ld_guarded_depth == 0 {
+			ld_guarded_failed[name_id] = missing_ext if missing_ext >= 0 else -2
+		}
 		return -1, missing_ext
 	}
 	return idx, -1
+}
+
+ld_target_binds_name :: proc(t: u32, nm: u32) -> bool {
+	if t == 0 {
+		return false
+	}
+	tn := nodes[t]
+	#partial switch tn.kind {
+	case .Name:
+		return tn.a == nm
+	case .Tuple_Display, .List_Display:
+		for item in list_get(tn.a) {
+			if ld_target_binds_name(item, nm) {
+				return true
+			}
+		}
+	case .Starred:
+		return ld_target_binds_name(tn.a, nm)
+	}
+	return false
+}
+
+ld_stmts_bind_local :: proc(ref: u32, nm: u32) -> (bound: bool, is_global: bool) {
+	for s in list_get(ref) {
+		sn := nodes[s]
+		#partial switch sn.kind {
+		case .Pass:
+			if sn.a == 1 {
+				for g in list_get(sn.b) {
+					if g == nm {
+						return false, true
+					}
+				}
+			}
+		case .Assign:
+			if ld_target_binds_name(sn.a, nm) {
+				bound = true
+			}
+			for t in list_get(sn.c) {
+				if ld_target_binds_name(t, nm) {
+					bound = true
+				}
+			}
+		case .Ann_Assign:
+			if ld_target_binds_name(sn.a, nm) {
+				bound = true
+			}
+		case .For:
+			if ld_target_binds_name(sn.a, nm) {
+				bound = true
+			}
+			b, g := ld_stmts_bind_local(sn.c, nm)
+			if g { return false, true }
+			if b { bound = true }
+		case .If:
+			b1, g1 := ld_stmts_bind_local(sn.b, nm)
+			if g1 { return false, true }
+			b2, g2 := ld_stmts_bind_local(sn.c, nm)
+			if g2 { return false, true }
+			if b1 || b2 { bound = true }
+		case .While:
+			b, g := ld_stmts_bind_local(sn.b, nm)
+			if g { return false, true }
+			if b { bound = true }
+		case .Try:
+			b1, g1 := ld_stmts_bind_local(sn.a, nm)
+			if g1 { return false, true }
+			if b1 { bound = true }
+			for h in list_get(sn.b) {
+				hn := nodes[h]
+				if hn.b == nm { bound = true }
+				bh, gh := ld_stmts_bind_local(hn.c, nm)
+				if gh { return false, true }
+				if bh { bound = true }
+			}
+			b2, g2 := ld_stmts_bind_local(sn.c, nm)
+			if g2 { return false, true }
+			b3, g3 := ld_stmts_bind_local(sn.d, nm)
+			if g3 { return false, true }
+			if b2 || b3 { bound = true }
+		}
+	}
+	return bound, false
+}
+
+ld_func_binds_globals :: proc(fn_node: u32) -> bool {
+	nd := nodes[fn_node]
+	g_id := intern("globals")
+	params := list_get(nd.b)
+	for k := 0; k + 2 < len(params); k += 3 {
+		if params[k] == g_id {
+			return true
+		}
+	}
+	bound, is_global := ld_stmts_bind_local(nd.c, g_id)
+	return bound && !is_global
+}
+
+ld_stmt_terminates :: proc(mi: int, s: u32) -> bool {
+	if s == 0 {
+		return false
+	}
+	nd := nodes[s]
+	#partial switch nd.kind {
+	case .Raise, .Return, .Break, .Continue:
+		return true
+	case .If:
+		switch ld_main_guard(mi, nd.a) {
+		case 1:
+			return ld_stmts_terminate(mi, nd.c)
+		case 2:
+			return ld_stmts_terminate(mi, nd.b)
+		case:
+			return ld_stmts_terminate(mi, nd.b) && ld_stmts_terminate(mi, nd.c)
+		}
+	}
+	return false
+}
+
+ld_stmts_terminate :: proc(mi: int, ref: u32) -> bool {
+	for s in list_get(ref) {
+		if ld_stmt_terminates(mi, s) {
+			return true
+		}
+	}
+	return false
 }
 
 ld_scan_module :: proc(mi: int) {
@@ -2971,7 +3108,7 @@ ld_scan_module :: proc(mi: int) {
 	for stmt, i in list_get(nodes[ld_modules[mi].root].a) {
 		ctx.top = i
 		ld_scan_stmt(ctx, stmt)
-		if ld_guarded_abort {
+		if ld_guarded_abort || ld_stmt_terminates(mi, stmt) {
 			break
 		}
 	}
@@ -2982,8 +3119,12 @@ ld_scan_func :: proc(i: int) {
 	f := ld_funcs[i]
 	ld_funcs[i].scanned = true
 	saved_source, saved_path, saved_cur := ld_enter(f.mi)
+	saved_depth, saved_sh := ld_func_depth, ld_shadows_globals
+	ld_func_depth += 1
+	ld_shadows_globals = ld_func_binds_globals(f.node)
 	ctx := Ld_Ctx{mi = f.mi, func = f.node, top = f.top, depth = 1}
 	ld_scan_stmts(ctx, nodes[f.node].c)
+	ld_func_depth, ld_shadows_globals = saved_depth, saved_sh
 	ld_leave(saved_source, saved_path, saved_cur)
 }
 
@@ -3568,19 +3709,31 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		if as_val {
 			ld_val_names[ld_ref_key(cur, nd.a)] = true
 		}
-		if (intern_get(nd.a) == "globals" || intern_get(nd.a) == "locals" || intern_get(nd.a) == "dir") && !ld_in_all_assign {
-			if ld_globals_mods == nil {
-				ld_globals_mods = make(map[int]bool)
+		if as_val && !ld_in_all_assign {
+			nm := intern_get(nd.a)
+			is_mod_globals := (nm == "globals" && !ld_shadows_globals) ||
+				((nm == "locals" || nm == "dir") && ld_func_depth == 0)
+			if is_mod_globals {
+				if ld_globals_mods == nil {
+					ld_globals_mods = make(map[int]bool)
+				}
+				ld_globals_mods[cur] = true
 			}
-			ld_globals_mods[cur] = true
 		}
 	case .Unary:
 		ld_scan_expr(nd.a)
 	case .Starred:
 		ld_scan_expr(nd.a, as_val)
-	case .Binary, .Bool_Op, .Super:
+	case .Binary, .Super:
 		ld_scan_expr(nd.a)
 		ld_scan_expr(nd.b)
+	case .Bool_Op:
+		cur := max(ld_cur, 0)
+		g := ld_main_guard(cur, nd.a)
+		ld_scan_expr(nd.a)
+		if !((nd.op == .And && g == 1) || (nd.op == .Or && g == 2)) {
+			ld_scan_expr(nd.b)
+		}
 	case .Walrus:
 		ld_scan_expr(nd.a, false)
 		ld_scan_expr(nd.b)
@@ -3601,7 +3754,19 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		for i := 1; i < len(words); i += 2 {
 			ld_scan_expr(words[i])
 		}
-	case .If_Exp, .Slice:
+	case .If_Exp:
+		cur := max(ld_cur, 0)
+		switch ld_main_guard(cur, nd.a) {
+		case 1:
+			ld_scan_expr(nd.c)
+		case 2:
+			ld_scan_expr(nd.b)
+		case:
+			ld_scan_expr(nd.a)
+			ld_scan_expr(nd.b)
+			ld_scan_expr(nd.c)
+		}
+	case .Slice:
 		ld_scan_expr(nd.a)
 		ld_scan_expr(nd.b)
 		ld_scan_expr(nd.c)
@@ -3625,7 +3790,14 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				}
 			}
 		}
-		ld_scan_expr(nd.a)
+		// 1-arg `dir(obj)` inspects `obj`, never the enclosing module's globals.
+		is_dir_1arg := callee.kind == .Name && intern_get(callee.a) == "dir" &&
+			nd.c == 0 && len(list_get(nd.b)) == 1 && nodes[list_get(nd.b)[0]].kind != .Starred
+		if is_dir_1arg {
+			ld_scan_expr(nd.a, false)
+		} else {
+			ld_scan_expr(nd.a)
+		}
 		for arg in list_get(nd.b) {
 			ld_scan_expr(arg)
 		}
@@ -3764,7 +3936,7 @@ ld_register_module_alias :: proc(ctx: Ld_Ctx, s: u32) -> bool {
 ld_scan_stmts :: proc(ctx: Ld_Ctx, ref: u32) {
 	for s in list_get(ref) {
 		ld_scan_stmt(ctx, s)
-		if ld_guarded_abort {
+		if ld_guarded_abort || ld_stmt_terminates(ctx.mi, s) {
 			return
 		}
 	}
@@ -3878,6 +4050,10 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				if ld_guarded_abort {
 					return
 				}
+				if ld_stmt_terminates(ctx.mi, ts) {
+					cut = ti + 1
+					break
+				}
 				if nodes[ts].kind == .Import || nodes[ts].kind == .Import_From {
 					if site, known := ld_sites[ts]; known && site.err_class != "" && !site.lazy_deferred && (ld_allows_c_fallback(ctx.mi) || site.ext_missing > 0) {
 						cut = ti + 1
@@ -3918,7 +4094,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				return
 			}
 		}
-		if ld_body_raises_at_import(nd.a) {
+		if ld_body_raises_at_import(nd.a) || ld_stmts_terminate(ctx.mi, nd.a) {
 			// the body always raises at an import that failed at compile time, so CPython never runs the `else:` clause (an import in it is dead code,
 			// and it may read the name that the import would have bound: `else: nonexistent = _nonexistent_c_mod`): the clause is dropped
 			nodes[s].c = 0
@@ -3933,7 +4109,11 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		ld_scan_params(nd.b)
 		ld_scan_expr(nd.d)
 		if ctx.func != 0 {
+			saved_depth, saved_sh := ld_func_depth, ld_shadows_globals
+			ld_func_depth += 1
+			ld_shadows_globals = ld_shadows_globals || ld_func_binds_globals(s)
 			ld_scan_stmts(inner, nd.c)
+			ld_func_depth, ld_shadows_globals = saved_depth, saved_sh
 		} else {
 			ld_func_index[s] = len(ld_funcs)
 			append(&ld_funcs, Ld_Func{node = s, name = nd.a, cls = ctx.cls, mi = ctx.mi, top = ctx.top})
@@ -7224,6 +7404,9 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_guarded_abort = false
 	ld_guarded_allow_c = false
 	ld_guarded_missing_ext = -1
+	clear(&ld_guarded_failed)
+	ld_func_depth = 0
+	ld_shadows_globals = false
 	clear(&ld_modules)
 	clear(&ld_by_name)
 	clear(&ld_stmt_info)
