@@ -164,6 +164,7 @@ Ld_Found_Kind :: enum u8 {
 	Package,
 	Namespace,
 	Cffi_Ext, // a CFFI 1.0 API-mode extension module: loaded by the native _cffi_backend, no libpython
+	Cffi_Lib, // `<cffi extension>.lib`: the `lib` object of such a module, importable as a submodule (`from pkg._x_cffi.lib import *`)
 	Extension,
 }
 
@@ -778,6 +779,22 @@ ld_find_ext_in :: proc(dir, leaf: string) -> (string, bool) {
 
 ld_cffi_ext_cache: map[string]bool
 
+// Is the loaded module `mi` a compiled extension module (its file is a .so or .pyd)?
+ld_mod_is_ext :: proc(mi: int) -> bool {
+	p := ld_modules[mi].path
+	return strings.has_suffix(p, ".so") || strings.has_suffix(p, ".pyd")
+}
+
+// The synthetic source of `<cffi extension>.lib`: its globals are the names of the `lib` object, filled at run time, so a star
+// import of it (and a module that does one) is a dynamic-attribute module (docs/DESIGN.md, "Dynamic module attributes").
+ld_cffi_lib_source :: proc(mod_name: string) -> string {
+	parent := mod_name
+	if dot := strings.last_index_byte(mod_name, '.'); dot >= 0 {
+		parent = mod_name[:dot]
+	}
+	return fmt.aprintf("from %s import lib as _cffi_lib\nfor _cffi_n in dir(_cffi_lib):\n    globals()[_cffi_n] = getattr(_cffi_lib, _cffi_n)\n", parent)
+}
+
 // Is the C extension at `path` a CFFI 1.0 API-mode module (the boilerplate of cffi's `_cffi_include.h`)? Such a module imports
 // only a few Py* functions and binds to `_cffi_backend` when it loads, so the native _cffi_backend runs it without libpython.
 ld_is_cffi_ext :: proc(path: string) -> bool {
@@ -901,6 +918,9 @@ ld_find_top :: proc(name: string) -> Ld_Found {
 // A submodule `leaf` inside package `parent_mi` (supports both regular packages and multi-portion PEP 420 namespace packages).
 ld_find_sub :: proc(parent_mi: int, leaf: string) -> Ld_Found {
 	parent := &ld_modules[parent_mi]
+	if leaf == "lib" && ld_mod_is_ext(parent_mi) {
+		return Ld_Found{kind = .Cffi_Lib, path = strings.concatenate({parent.path, "#lib"}), dir = parent.dir, third_party = parent.is_third_party}
+	}
 	if !parent.is_namespace {
 		f := ld_find_in(parent.dir, leaf)
 		f.third_party = parent.is_third_party
@@ -2185,8 +2205,8 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			fatal(pos, "import of '%s' is not supported: cannot read module '%s' (%s)", intern_get(name_id), intern_get(name_id), f.path)
 		}
 		data = pf.data
-	} else if f.kind == .Cffi_Ext {
-		src_text := ld_cffi_ext_source(intern_get(name_id), f.path)
+	} else if f.kind == .Cffi_Ext || f.kind == .Cffi_Lib {
+		src_text := ld_cffi_ext_source(intern_get(name_id), f.path) if f.kind == .Cffi_Ext else ld_cffi_lib_source(intern_get(name_id))
 		data = make([]byte, len(src_text))
 		copy(data, src_text)
 	} else {
@@ -5256,7 +5276,7 @@ ld_resolve_path :: proc(ctx: Ld_Ctx, stmt: u32, site: ^Ld_Site, text: string) ->
 		if k == 0 {
 			found_file = ld_find_top(part)
 		} else {
-			if !ld_modules[cur].is_package {
+			if !ld_modules[cur].is_package && !(ld_mod_is_ext(cur) && part == "lib") {
 				ld_site_fail(site, "ModuleNotFoundError", fmt.aprintf("No module named '%s'; '%s' is not a package", prefix, ld_modules[cur].name_text))
 				return -1
 			}
