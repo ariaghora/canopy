@@ -557,6 +557,8 @@ extern int descr_live;
 extern rt_class notimpl_cls;
 extern rt_class ellipsis_cls;
 extern rt_func rt_code_fn_replace;
+extern rt_func rt_code_fn_co_positions;
+extern rt_func rt_code_fn_co_lines;
 ntab_ent *ntab_find(const ntab *t, const rt_name *n);
 void ntab_put(ntab **tp, const rt_name *n, rt_val v);
 void rt_obj_extra_put(rt_obj *o, const rt_name *name, rt_val v);

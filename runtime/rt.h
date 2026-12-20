@@ -390,6 +390,7 @@ static inline rt_val rt_val_obj(rt_obj *o)                { return rt_val_ptr_ma
 /* ---------- per-thread runtime execution state (free-threaded, no GIL) ---------- */
 typedef struct { char *p; size_t len, cap; } rt_sbuf_scratch;
 struct rt_try;
+typedef struct rt_exc_link { rt_val handled; struct rt_exc_link *prev; } rt_exc_link;
 typedef struct rt_thread_state {
     int depth;
     int nest;
@@ -397,6 +398,7 @@ typedef struct rt_thread_state {
     struct rt_try *try_top;
     rt_val cur_exc;
     rt_val handled;
+    rt_exc_link *exc_chain;
     int unpack_mode;
     int repr_len;
     rt_sbuf_scratch sb;
@@ -448,6 +450,16 @@ static inline rt_thread_state *rt_tls_get(void)
 #define rt_cur_exc     (rt_tls_get()->cur_exc)
 #define rt_handled     (rt_tls_get()->handled)
 #define rt_unpack_mode (rt_tls_get()->unpack_mode)
+
+static inline rt_val rt_active_exc(void)
+{
+    rt_thread_state *ts = rt_tls_get();
+    if (rt_val_is_obj(ts->handled)) return ts->handled;
+    for (rt_exc_link *l = ts->exc_chain; l; l = l->prev) {
+        if (rt_val_is_obj(l->handled)) return l->handled;
+    }
+    return rt_val_none();
+}
 
 static inline void rt_enter(void)
 {
@@ -1609,7 +1621,7 @@ rt_val rt_call_kw(rt_val f, rt_val *args, int64_t nargs, const char *const *kn, 
 extern rt_class rt_type_int, rt_type_float, rt_type_bool, rt_type_str, rt_type_list, rt_type_dict, rt_type_tuple, rt_type_set, rt_type_frozenset,
     rt_type_NoneType, rt_type_function, rt_type_method, rt_type_type, rt_type_range, rt_type_view, rt_type_frozendict, rt_type_object,
     rt_type_generic_alias, rt_type_view_values, rt_type_view_items, rt_type_union, rt_type_complex, rt_type_super, rt_type_slice, rt_type_sentinel,
-    rt_type_code;   /* the builtin types as class values */
+    rt_type_code, rt_type_traceback, rt_type_frame;   /* the builtin types as class values */
 rt_val rt_class_getitem(rt_val cls, rt_val key);                         /* C[key]: __class_getitem__, else types.GenericAlias for list, dict, tuple, set, frozenset and type */
 #define object_cls rt_type_object                                        /* the runtime's own name for `object` */
 rt_val rt_val_type(rt_val v);                                            /* type(v) */
@@ -1691,6 +1703,7 @@ RT_EXC_LIST(RT_EXC_DECL)
 typedef struct rt_try { jmp_buf jb; struct rt_try *prev; int depth, nest, unpack, repr, locks; size_t sb; rt_val handled; } rt_try;
 /* rt_try_top, rt_cur_exc, rt_handled are per-thread macros on rt_tls_get() */
 void rt_exc_init(void);                  /* called by rt_init */
+rt_val rt_exc_get_tb(rt_val exc);        /* materialize & return exc.__traceback__ (None or traceback object) */
 void rt_try_push(rt_try *t);             /* saves the run-time state the runtime keeps (depth, nesting, string buffer, handled exception) */
 static inline void rt_try_pop(rt_try *t) { rt_try_top = t->prev; }
 rt_val rt_try_caught(rt_try *t);         /* after a throw: restores the state saved by the push and returns the exception */

@@ -86,16 +86,20 @@ void rt_gen_resume_check(int mode, rt_val sent)
 /* Run the body until the next yield (true: *out is the yielded value) or until it ends (false: *out is the return value, None for none). */
 static bool gen_run(rt_gen *g, int mode, rt_val sent, rt_val *out)
 {
-    rt_val saved = rt_handled;
-    rt_handled = g->handled;
+    rt_thread_state *ts = rt_tls_get();
+    rt_exc_link link = { ts->handled, ts->exc_chain };
+    ts->exc_chain = &link;
+    ts->handled = g->handled;
     g->state = GEN_RUNNING;
     rt_try t;
     rt_try_push(&t);
     if (RT_SETJMP(t.jb) == 0) {
         int y = g->resume(g, mode, sent, out);
         rt_try_pop(&t);
-        g->handled = rt_handled;
-        rt_handled = saved;
+        g->handled = ts->handled;
+        rt_gc_wb_val(&g->handled, g->handled);
+        ts->handled = link.handled;
+        ts->exc_chain = link.prev;
         g->state = y ? GEN_SUSPENDED : GEN_DONE;
         if (!y) { g->waiting = rt_val_none(); g->frame_obj = rt_val_none(); }
         return y != 0;
@@ -105,7 +109,8 @@ static bool gen_run(rt_gen *g, int mode, rt_val sent, rt_val *out)
     g->handled = rt_val_none();
     g->waiting = rt_val_none();
     g->frame_obj = rt_val_none();
-    rt_handled = saved;
+    ts->handled = link.handled;
+    ts->exc_chain = link.prev;
     if (rt_exc_match(exc, &rt_exc_StopIteration)) {
         /* PEP 479: a StopIteration that leaves the body is a RuntimeError caused by it */
         rt_val args[1];

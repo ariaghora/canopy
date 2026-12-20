@@ -10,8 +10,6 @@ typedef struct {
 static rt_class ty_mp_cls;
 static rt_class ty_ns_cls;
 static rt_class ty_cell_cls = { .name = "cell", .ready = RT_CLS_BUILTIN };
-static rt_class ty_tb_cls = { .name = "traceback", .ready = RT_CLS_BUILTIN };
-static rt_class ty_frame_cls = { .name = "frame", .ready = RT_CLS_BUILTIN };
 static rt_class ty_flp_cls = { .name = "FrameLocalsProxy", .ready = RT_CLS_BUILTIN };
 static rt_class ty_wrapper_cls = { .name = "wrapper_descriptor", .ready = RT_CLS_BUILTIN };
 static rt_class ty_mwrap_cls = { .name = "method-wrapper", .ready = RT_CLS_BUILTIN };
@@ -277,6 +275,7 @@ static void ty_init_classes(void)
     static int done;
     if (done) return;
     done = 1;
+    rt_exc_init();
     rt_gen_init_props();
     static const char *const mp_names[] = {
         "__getitem__", "__setitem__", "__delitem__", "__contains__", "__len__", "__iter__",
@@ -332,8 +331,8 @@ static void nm_build__types(rt_obj *m)
     nm_set(m, "SimpleNamespace", rt_val_class(&ty_ns_cls));
     nm_set(m, "CodeType", rt_val_class(&rt_type_code));
     nm_set(m, "CellType", rt_val_class(&ty_cell_cls));
-    nm_set(m, "TracebackType", rt_val_class(&ty_tb_cls));
-    nm_set(m, "FrameType", rt_val_class(&ty_frame_cls));
+    nm_set(m, "TracebackType", rt_val_class(&rt_type_traceback));
+    nm_set(m, "FrameType", rt_val_class(&rt_type_frame));
     nm_set(m, "FrameLocalsProxyType", rt_val_class(&ty_flp_cls));
     nm_set(m, "GetSetDescriptorType", rt_val_class(&rt_type_getset_descriptor));
     nm_set(m, "MemberDescriptorType", rt_val_class(&rt_type_member_descriptor));

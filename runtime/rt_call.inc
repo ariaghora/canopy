@@ -519,10 +519,29 @@ static const rt_sig code_replace_sig = { .nposonly = 1, .nkwonly = 0, .varargs =
 rt_func rt_code_fn_replace = {
     .fn = code_replace, .name = "code.replace", .nparams = 1, .pnames = code_replace_pnames, .sig = &code_replace_sig
 };
+static rt_val code_co_positions(rt_val *a, int64_t n)
+{
+    if (n != 1 || !rt_val_is_obj(a[0]) || rt_val_obj_ptr(a[0])->cls != &rt_type_code)
+        rt_fail("TypeError", "descriptor 'co_positions' requires a 'code' object");
+    rt_val pos_items[4] = { rt_val_none(), rt_val_none(), rt_val_none(), rt_val_none() };
+    rt_val pos = rt_val_tuple(rt_tuple_from(4, pos_items));
+    rt_val tup = rt_val_tuple(rt_tuple_from(1, &pos));
+    return rt_iter_builtin(tup, 0, rt_val_none());
+}
+static rt_val code_co_lines(rt_val *a, int64_t n)
+{
+    if (n != 1 || !rt_val_is_obj(a[0]) || rt_val_obj_ptr(a[0])->cls != &rt_type_code)
+        rt_fail("TypeError", "descriptor 'co_lines' requires a 'code' object");
+    return rt_iter_builtin(rt_val_tuple(rt_tuple_empty()), 0, rt_val_none());
+}
+rt_func rt_code_fn_co_positions = { .fn = code_co_positions, .name = "code.co_positions", .nparams = 1 };
+rt_func rt_code_fn_co_lines = { .fn = code_co_lines, .name = "code.co_lines", .nparams = 1 };
 static rt_slot code_slots[] = {
     RT_SLOT_FN("replace", rt_code_fn_replace),
+    RT_SLOT_FN("co_positions", rt_code_fn_co_positions),
+    RT_SLOT_FN("co_lines", rt_code_fn_co_lines),
 };
-rt_class rt_type_code = { .name = "code", .slots = code_slots, .nslots = 1, .ready = RT_CLS_BUILTIN };
+rt_class rt_type_code = { .name = "code", .slots = code_slots, .nslots = 3, .ready = RT_CLS_BUILTIN };
 rt_class rt_type_getset_descriptor = { .name = "getset_descriptor", .ready = RT_CLS_BUILTIN };
 rt_class rt_type_member_descriptor = { .name = "member_descriptor", .ready = RT_CLS_BUILTIN };
 

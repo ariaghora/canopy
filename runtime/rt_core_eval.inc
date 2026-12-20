@@ -6527,7 +6527,7 @@ static rt_val ev_code_getattr(rt_val *a, int64_t n)
     rt_attr_fail_obj(&rt_type_code, s);
 }
 
-static rt_slot ev_code_slots[] = { RT_SLOT("__repr__"), RT_SLOT("__getattr__"), RT_SLOT("replace") };
+static rt_slot ev_code_slots[] = { RT_SLOT("__repr__"), RT_SLOT("__getattr__"), RT_SLOT("replace"), RT_SLOT("co_positions"), RT_SLOT("co_lines") };
 static rt_slot ev_super_slots[] = { RT_SLOT("__getattr__") };
 static rt_slot ev_iter_slots[] = { RT_SLOT("__iter__"), RT_SLOT("__next__") };
 
@@ -6542,14 +6542,16 @@ static void ev_init_types(void)
 
     /* Attach __repr__ and __getattr__ to shared rt_type_code */
     rt_type_code.slots = ev_code_slots;
-    rt_type_code.nslots = 3;
+    rt_type_code.nslots = 5;
     rt_type_code.ready &= ~RT_CLS_READY;
-    static const char *const cnames[] = { "__repr__", "__getattr__", "replace" };
-    rt_val cfns[3];
+    static const char *const cnames[] = { "__repr__", "__getattr__", "replace", "co_positions", "co_lines" };
+    rt_val cfns[5];
     cfns[0] = rt_val_func(rt_func_new(ev_code_repr, "code.__repr__", -1, 0, NULL));
     cfns[1] = rt_val_func(rt_func_new(ev_code_getattr, "code.__getattr__", -1, 0, NULL));
     cfns[2] = rt_val_func(&rt_code_fn_replace);
-    rt_class_define(&rt_type_code, cnames, cfns, 3);
+    cfns[3] = rt_val_func(&rt_code_fn_co_positions);
+    cfns[4] = rt_val_func(&rt_code_fn_co_lines);
+    rt_class_define(&rt_type_code, cnames, cfns, 5);
 
     ev_super_cls.name = "super";
     ev_super_cls.slots = ev_super_slots;

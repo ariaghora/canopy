@@ -6,7 +6,6 @@
  * Not here (compile error with the name in the message): version, version_info, path, executable, flags, stdin/stdout/stderr, exit, ...
  * (docs/GAPS.md). */
 
-static rt_class sys_frame_class = { .name = "frame", .size = sizeof(rt_obj) };
 static rt_class sys_locals_class = { .name = "FrameLocalsProxy", .size = sizeof(rt_obj) };
 
 static rt_val sys_getfilesystemencoding(rt_val *a, int64_t n)
@@ -44,21 +43,45 @@ static rt_val sys_getframe(rt_val *a, int64_t n)
         rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(a[0]));
     }
     int64_t depth = (n == 1) ? (rt_val_is_bool(a[0]) ? (rt_val_bval(a[0]) ? 1 : 0) : rt_val_i48(a[0])) : 0;
-    rt_class_init(&sys_frame_class);
+    rt_exc_init();
+    rt_class_init(&rt_type_frame);
     rt_class_init(&sys_locals_class);
     rt_dict *fg = rt_dict_new();
     rt_dict_set(fg, sys_cstr("__name__"), sys_cstr("__main__"));
     rt_val ns_top = rt_cls_ns_top > 0 ? rt_cls_ns_stack[rt_cls_ns_top - 1] : rt_val_dict(rt_dict_new());
-    rt_obj *fb = rt_obj_new(&sys_frame_class, sizeof(rt_obj));
+    rt_obj *co = rt_obj_new(&rt_type_code, sizeof(rt_obj));
+    rt_val empty_t = rt_val_tuple(rt_tuple_empty());
+    nm_set(co, "co_filename", sys_cstr("<compiled>"));
+    nm_set(co, "co_name", sys_cstr("<module>"));
+    nm_set(co, "co_qualname", sys_cstr("<module>"));
+    nm_set(co, "co_firstlineno", rt_val_int(1));
+    nm_set(co, "co_argcount", rt_val_int(0));
+    nm_set(co, "co_posonlyargcount", rt_val_int(0));
+    nm_set(co, "co_kwonlyargcount", rt_val_int(0));
+    nm_set(co, "co_nlocals", rt_val_int(0));
+    nm_set(co, "co_flags", rt_val_int(0));
+    nm_set(co, "co_varnames", empty_t);
+    nm_set(co, "co_consts", empty_t);
+    nm_set(co, "co_names", empty_t);
+    nm_set(co, "co_freevars", empty_t);
+    nm_set(co, "co_cellvars", empty_t);
+    nm_set(co, "co_code", rt_bytes_lit("", 0));
+    rt_obj *fb = rt_obj_new(&rt_type_frame, sizeof(rt_obj));
+    nm_set(fb, "f_code", rt_val_obj(co));
     nm_set(fb, "f_locals", ns_top);
     nm_set(fb, "f_globals", rt_val_dict(fg));
+    nm_set(fb, "f_builtins", rt_val_dict(rt_dict_new()));
     nm_set(fb, "f_back", rt_val_none());
     nm_set(fb, "f_lineno", rt_val_int(1));
-    rt_obj *f = rt_obj_new(&sys_frame_class, sizeof(rt_obj));
+    nm_set(fb, "f_lasti", rt_val_int(0));
+    rt_obj *f = rt_obj_new(&rt_type_frame, sizeof(rt_obj));
+    nm_set(f, "f_code", rt_val_obj(co));
     nm_set(f, "f_locals", (depth >= 2 && rt_cls_ns_top > 0) ? ns_top : rt_val_obj(rt_obj_new(&sys_locals_class, sizeof(rt_obj))));
     nm_set(f, "f_globals", rt_val_dict(fg));
+    nm_set(f, "f_builtins", rt_val_dict(rt_dict_new()));
     nm_set(f, "f_back", rt_val_obj(fb));
     nm_set(f, "f_lineno", rt_val_int(1));
+    nm_set(f, "f_lasti", rt_val_int(0));
     return rt_val_obj(f);
 }
 
@@ -133,8 +156,9 @@ static rt_val sys_exc_info(rt_val *a, int64_t n)
 {
     (void)a;
     if (n != 0) rt_fail_fmt("TypeError", "exc_info() takes no arguments (%lld given)", (long long)n);
-    if (rt_val_is_obj(rt_handled)) {
-        rt_val items[3] = { rt_val_class(rt_val_obj_ptr(rt_handled)->cls), rt_handled, rt_val_none() };
+    rt_val active = rt_active_exc();
+    if (rt_val_is_obj(active)) {
+        rt_val items[3] = { rt_val_class(rt_val_obj_ptr(active)->cls), active, rt_exc_get_tb(active) };
         return rt_val_tuple(rt_tuple_from(3, items));
     }
     rt_val items[3] = { rt_val_none(), rt_val_none(), rt_val_none() };
@@ -144,7 +168,8 @@ static rt_val sys_exception(rt_val *a, int64_t n)
 {
     (void)a;
     if (n != 0) rt_fail_fmt("TypeError", "exception() takes no arguments (%lld given)", (long long)n);
-    return rt_val_is_obj(rt_handled) ? rt_handled : rt_val_none();
+    rt_val active = rt_active_exc();
+    return rt_val_is_obj(active) ? active : rt_val_none();
 }
 static rt_val sys_exit(rt_val *a, int64_t n)
 {

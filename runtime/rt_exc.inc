@@ -11,11 +11,133 @@ static rt_field exc_fields[] = {
     RT_FIELD("__cause__", offsetof(struct rt_exc, cause), -1),
     RT_FIELD("__context__", offsetof(struct rt_exc, context), -1),
     RT_FIELD("__suppress_context__", offsetof(struct rt_exc, suppress), -1),
-    RT_FIELD("__traceback__", offsetof(struct rt_exc, tb), -1),
 };
 static rt_slot exc_slots[] = { RT_SLOT("__init__"), RT_SLOT("__str__"), RT_SLOT("__repr__"), RT_SLOT("with_traceback") };
 
-rt_class rt_exc_BaseException = { "BaseException", exc_fields, 5, exc_slots, 4, NULL, 0, sizeof(struct rt_exc), NULL, NULL, RT_CLS_BUILTIN, NULL, 0, NULL, 0, 1, NULL, NULL };
+rt_class rt_exc_BaseException = { "BaseException", exc_fields, 4, exc_slots, 4, NULL, 0, sizeof(struct rt_exc), NULL, NULL, RT_CLS_BUILTIN | RT_CLS_GC_EXACT | RT_CLS_GC_VALS(5), NULL, 0, NULL, 0, 1, NULL, NULL };
+
+typedef struct rt_tb_obj {
+    rt_obj hdr;
+    rt_val tb_frame;
+    rt_val tb_next;
+    rt_val tb_lineno;
+    rt_val tb_lasti;
+} rt_tb_obj;
+
+static rt_field tb_fields[] = {
+    RT_FIELD("tb_frame", offsetof(rt_tb_obj, tb_frame), -1),
+    RT_FIELD("tb_lineno", offsetof(rt_tb_obj, tb_lineno), -1),
+    RT_FIELD("tb_lasti", offsetof(rt_tb_obj, tb_lasti), -1),
+};
+rt_class rt_type_traceback = {
+    .name = "traceback", .fields = tb_fields, .nfields = 3, .size = sizeof(rt_tb_obj),
+    .ready = RT_CLS_BUILTIN | RT_CLS_GC_EXACT | RT_CLS_GC_VALS(4),
+};
+
+static rt_val frame_clear_fn(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "frame.clear() takes no arguments (%lld given)", (long long)(n - 1));
+    (void)a;
+    return rt_val_none();
+}
+static rt_func frame_fn_clear = { .fn = frame_clear_fn, .name = "frame.clear", .nparams = 1 };
+static rt_slot frame_slots[] = { RT_SLOT_FN("clear", frame_fn_clear) };
+rt_class rt_type_frame = { .name = "frame", .slots = frame_slots, .nslots = 1, .size = sizeof(rt_obj), .ready = RT_CLS_BUILTIN };
+
+#define RT_EXC_TB_LAZY rt_val_int(1)
+
+static rt_val rt_tb_new_default(void)
+{
+    rt_obj *co = rt_obj_new(&rt_type_code, sizeof(rt_obj));
+    rt_val empty_t = rt_val_tuple(rt_tuple_empty());
+    rt_obj_extra_put(co, rt_name_c("co_filename"), rt_val_str(RT_STR("<compiled>")));
+    rt_obj_extra_put(co, rt_name_c("co_name"), rt_val_str(RT_STR("<module>")));
+    rt_obj_extra_put(co, rt_name_c("co_qualname"), rt_val_str(RT_STR("<module>")));
+    rt_obj_extra_put(co, rt_name_c("co_firstlineno"), rt_val_int(1));
+    rt_obj_extra_put(co, rt_name_c("co_argcount"), rt_val_int(0));
+    rt_obj_extra_put(co, rt_name_c("co_posonlyargcount"), rt_val_int(0));
+    rt_obj_extra_put(co, rt_name_c("co_kwonlyargcount"), rt_val_int(0));
+    rt_obj_extra_put(co, rt_name_c("co_nlocals"), rt_val_int(0));
+    rt_obj_extra_put(co, rt_name_c("co_flags"), rt_val_int(0));
+    rt_obj_extra_put(co, rt_name_c("co_varnames"), empty_t);
+    rt_obj_extra_put(co, rt_name_c("co_consts"), empty_t);
+    rt_obj_extra_put(co, rt_name_c("co_names"), empty_t);
+    rt_obj_extra_put(co, rt_name_c("co_freevars"), empty_t);
+    rt_obj_extra_put(co, rt_name_c("co_cellvars"), empty_t);
+    rt_obj_extra_put(co, rt_name_c("co_code"), rt_bytes_lit("", 0));
+
+    rt_dict *fg = rt_dict_new();
+    rt_dict_set(fg, rt_val_str(RT_STR("__name__")), rt_val_str(RT_STR("__main__")));
+    rt_obj *fr = rt_obj_new(&rt_type_frame, sizeof(rt_obj));
+    rt_obj_extra_put(fr, rt_name_c("f_code"), rt_val_obj(co));
+    rt_obj_extra_put(fr, rt_name_c("f_locals"), rt_val_dict(rt_dict_new()));
+    rt_obj_extra_put(fr, rt_name_c("f_globals"), rt_val_dict(fg));
+    rt_obj_extra_put(fr, rt_name_c("f_builtins"), rt_val_dict(rt_dict_new()));
+    rt_obj_extra_put(fr, rt_name_c("f_back"), rt_val_none());
+    rt_obj_extra_put(fr, rt_name_c("f_lineno"), rt_val_int(1));
+    rt_obj_extra_put(fr, rt_name_c("f_lasti"), rt_val_int(0));
+
+    rt_tb_obj *tb = (rt_tb_obj *)rt_obj_new(&rt_type_traceback, sizeof *tb);
+    tb->tb_frame = rt_val_obj(fr);
+    tb->tb_next = rt_val_none();
+    tb->tb_lineno = rt_val_int(1);
+    tb->tb_lasti = rt_val_int(0);
+    return rt_val_obj(&tb->hdr);
+}
+
+static rt_val tb_next_get(rt_val *a, int64_t n)
+{
+    if (n != 1 || !rt_val_is_obj(a[0]) || !rt_class_is_subclass(rt_val_obj_ptr(a[0])->cls, &rt_type_traceback))
+        rt_fail("TypeError", "descriptor 'tb_next' requires a 'traceback' object");
+    return ((rt_tb_obj *)rt_val_obj_ptr(a[0]))->tb_next;
+}
+
+static rt_val tb_next_set(rt_val *a, int64_t n)
+{
+    if (n != 2 || !rt_val_is_obj(a[0]) || !rt_class_is_subclass(rt_val_obj_ptr(a[0])->cls, &rt_type_traceback))
+        rt_fail("TypeError", "descriptor 'tb_next' requires a 'traceback' object");
+    rt_tb_obj *self = (rt_tb_obj *)rt_val_obj_ptr(a[0]);
+    rt_val v = a[1];
+    if (!rt_val_is_none(v)) {
+        if (!rt_val_is_obj(v) || !rt_class_is_subclass(rt_val_obj_ptr(v)->cls, &rt_type_traceback))
+            rt_fail_fmt("TypeError", "expected traceback object, got '%s'", tag_name(v));
+        rt_val cur = v;
+        while (rt_val_is_obj(cur)) {
+            if (rt_val_obj_ptr(cur) == &self->hdr) rt_fail("ValueError", "traceback loop detected");
+            cur = ((rt_tb_obj *)rt_val_obj_ptr(cur))->tb_next;
+        }
+    }
+    self->tb_next = v;
+    rt_gc_wb_val(&self->tb_next, v);
+    return rt_val_none();
+}
+
+static rt_val exc_tb_get_impl(struct rt_exc *e)
+{
+    if (rt_val_is_int(e->tb)) {
+        rt_val tb = rt_tb_new_default();
+        e->tb = tb;
+        rt_gc_wb_val(&e->tb, tb);
+        return tb;
+    }
+    return e->tb;
+}
+
+static void exc_tb_set_val(struct rt_exc *e, rt_val tb)
+{
+    if (!rt_val_is_none(tb) && !(rt_val_is_obj(tb) && rt_class_is_subclass(rt_val_obj_ptr(tb)->cls, &rt_type_traceback)))
+        rt_fail("TypeError", "__traceback__ must be a traceback or None");
+    e->tb = tb;
+    rt_gc_wb_val(&e->tb, tb);
+}
+
+rt_val rt_exc_get_tb(rt_val exc)
+{
+    if (!rt_exc_inited) rt_exc_init();
+    if (!rt_val_is_obj(exc) || !rt_class_is_subclass(rt_val_obj_ptr(exc)->cls, &rt_exc_BaseException))
+        return rt_val_none();
+    return exc_tb_get_impl((struct rt_exc *)rt_val_obj_ptr(exc));
+}
 #define RT_EXC_DEF(n, b) static rt_class *rt_bases_##n[1] = { &rt_exc_##b };                                                        \
     rt_class rt_exc_##n = { #n, NULL, 0, NULL, 0, NULL, 0, sizeof(struct rt_exc), NULL, NULL, RT_CLS_BUILTIN, rt_bases_##n, 1, NULL, 0, 1, NULL, NULL };
 RT_EXC_LIST(RT_EXC_DEF)
@@ -234,7 +356,23 @@ static rt_str exc_repr(rt_val self)
 
 static rt_val exc_str_fn(rt_val *a, int64_t n) { if (n != 1) rt_fail_fmt("TypeError", "expected 0 arguments, got %lld", (long long)n - 1); return rt_val_str(exc_str(a[0])); }
 static rt_val exc_repr_fn(rt_val *a, int64_t n) { if (n != 1) rt_fail_fmt("TypeError", "expected 0 arguments, got %lld", (long long)n - 1); return rt_val_str(exc_repr(a[0])); }
-static rt_val exc_with_tb_fn(rt_val *a, int64_t n) { (void)n; (void)exc_self(a[0]); return a[0]; }
+static rt_val exc_tb_get_fn(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "expected 0 arguments, got %lld", (long long)n - 1);
+    return exc_tb_get_impl(exc_self(a[0]));
+}
+static rt_val exc_tb_set_fn(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "expected 1 argument, got %lld", (long long)n - 1);
+    exc_tb_set_val(exc_self(a[0]), a[1]);
+    return rt_val_none();
+}
+static rt_val exc_with_tb_fn(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "BaseException.with_traceback() takes exactly one argument (%lld given)", (long long)(n - 1));
+    exc_tb_set_val(exc_self(a[0]), a[1]);
+    return a[0];
+}
 
 /* OSError.__init__: builds the instance only for a subclass with its own __init__ (see ose_use_init); otherwise __new__ did it all */
 static rt_val oserror_init_fn(rt_val *a, int64_t n)
@@ -304,6 +442,21 @@ void rt_exc_init(void)
         s->fn = rt_val_func(rt_func_new(fns[i], quals[i], -1, 0, NULL));
         s->set = 1;
     }
+    rt_val tb_prop = rt_property_new(
+        rt_val_func(rt_func_new(exc_tb_get_fn, "BaseException.__traceback__", -1, 0, NULL)),
+        rt_val_func(rt_func_new(exc_tb_set_fn, "BaseException.__traceback__", -1, 0, NULL)),
+        rt_val_none(), rt_val_none());
+    ntab_put((ntab **)&rt_exc_BaseException.extra, rt_name_c("__traceback__"), tb_prop);
+    rt_gc_register_class(&rt_exc_BaseException);
+    rt_gc_class_wb(&rt_exc_BaseException);
+    rt_val tbn_prop = rt_property_new(
+        rt_val_func(rt_func_new(tb_next_get, "traceback.tb_next", -1, 0, NULL)),
+        rt_val_func(rt_func_new(tb_next_set, "traceback.tb_next", -1, 0, NULL)),
+        rt_val_none(), rt_val_none());
+    ntab_put((ntab **)&rt_type_traceback.extra, rt_name_c("tb_next"), tbn_prop);
+    rt_gc_register_class(&rt_type_traceback);
+    rt_gc_class_wb(&rt_type_traceback);
+    rt_mro_cache_invalidate();
 }
 
 /* ---------- frames, throwing, catching ---------- */
@@ -341,7 +494,12 @@ static _Noreturn void uncaught(rt_val exc);
 static _Noreturn void raise_obj(rt_val exc, bool set_context)
 {
     struct rt_exc *e = (struct rt_exc *)rt_val_obj_ptr(exc);
-    if (set_context && rt_val_is_obj(rt_handled) && rt_val_obj_ptr(rt_handled) != rt_val_obj_ptr(exc)) e->context = rt_handled;
+    rt_val active = rt_active_exc();
+    if (set_context && rt_val_is_obj(active) && rt_val_obj_ptr(active) != rt_val_obj_ptr(exc)) {
+        e->context = active;
+        rt_gc_wb_val(&e->context, active);
+    }
+    if (rt_val_is_none(e->tb)) e->tb = RT_EXC_TB_LAZY;
     if (!rt_try_top) uncaught(exc);
     rt_try *t = rt_try_top;
     rt_try_top = t->prev;
@@ -400,6 +558,7 @@ void rt_raise_from(rt_val x, rt_val cause)
     struct rt_exc *s = (struct rt_exc *)rt_val_obj_ptr(e);
     if (rt_val_is_none(cause)) s->cause = cause;
     else s->cause = exc_normalize(cause, "exception causes must derive from BaseException");
+    rt_gc_wb_val(&s->cause, s->cause);
     s->suppress = rt_val_bool(true);
     raise_obj(e, true);
 }
@@ -407,8 +566,9 @@ void rt_raise_from(rt_val x, rt_val cause)
 void rt_reraise(void)
 {
     if (!rt_exc_inited) rt_exc_init();
-    if (!rt_val_is_obj(rt_handled)) rt_fail("RuntimeError", "No active exception to reraise");
-    raise_obj(rt_handled, false);
+    rt_val active = rt_active_exc();
+    if (!rt_val_is_obj(active)) rt_fail("RuntimeError", "No active exception to reraise");
+    raise_obj(active, false);
 }
 
 void rt_raise_again(rt_val exc) { if (!rt_exc_inited) rt_exc_init(); raise_obj(exc, false); }
