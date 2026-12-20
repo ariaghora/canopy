@@ -7296,7 +7296,7 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 		}
 		if fn_ok && symbols[fn_sym].kind == .Func {
 		// posixpath.py: `splitext.__doc__ = genericpath._splitext.__doc__`; a function keeps the attributes set on it in a table (func_attrs)
-		if ld_pos_is_lib_or_tp(nd.pos) {
+		if ld_pos_is_lib_or_tp(nd.pos) || text == "__annotate__" || text == "__annotations__" {
 			nodes[n].d = ATTR_DYNAMIC
 			ck_expr(nd.a, false)
 			return TY_VALUE
