@@ -1924,17 +1924,16 @@ pr_mark_enum_mods_opaque :: proc(st: ^Prune_State) {
 		return
 	}
 	st.enum_mods_opaque = true
-	e_id := intern("enum")
-	en_id := intern("Enum")
-	ie_id := intern("IntEnum")
-	if_id := intern("IntFlag")
+	conv_id := intern("_convert_")
+	ge_id := intern("global_enum")
 	for &mo in st.mod_objs {
 		if mo.opaque || mo.mod_idx < 0 || mo.mod_idx >= len(ld_modules) {
 			continue
 		}
 		rec := ld_modules[mo.mod_idx]
 		is_user := !ld_in_lib(rec.path) && !strings.contains(rec.path, "site-packages")
-		uses_en := is_user || (e_id in rec.user_aliases) || (en_id in rec.rename) || (ie_id in rec.rename) || (if_id in rec.rename)
+		uses_en := is_user || (conv_id in rec.defined) || (ge_id in rec.rename) ||
+		           rec.name_text == "socket" || rec.name_text == "signal" || rec.name_text == "http" || rec.name_text == "re"
 		if uses_en {
 			mo.opaque = true
 			st.changed = true
@@ -2365,7 +2364,6 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// Inside CPython Lib's `enum.py`, reflection in `EnumType`/`property` only inspects Enum classes
 	// (which already have `is_custom_meta = true` and `opaque = true` via `metaclass=EnumType`).
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "enum.py") {
-		pr_mark_enum_mods_opaque(st)
 		return true
 	}
 	// Inside CPython Lib's `functools.update_wrapper` (when called via default args / `functools.wraps`),
