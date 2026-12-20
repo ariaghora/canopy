@@ -3953,7 +3953,7 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 		ld_sync_attr_reach()
 	}
 	if ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
-	   (ld_mod_escaped(mi) && (ld_attr_refs[name] || ld_matches_attr_prefix(name))) {
+	   (ld_mod_escaped(mi) && (ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(mi)) || ld_attr_refs[name] || ld_matches_attr_prefix(name))) {
 		return true
 	}
 	if depth >= 6 {
