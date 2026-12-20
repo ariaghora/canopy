@@ -4564,6 +4564,10 @@ em_stmt :: proc(i: u32) {
 	}
 	#partial switch n.kind {
 	case .Expr_Stmt:
+		#partial switch nodes[n.a].kind {
+		case .Str_Lit, .Int_Lit, .Float_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
+			return
+		}
 		v := em_lower(n.a)
 		if em_is_temp(v) {
 			em_ln("(void)", v, ";")

@@ -52,6 +52,7 @@ arenas_init :: proc() {
 
 @(thread_local) source:      []byte // the whole file, UTF-8, no NUL bytes (checked by the driver)
 @(thread_local) source_path: string
+strip_docstrings:            bool // -OO / --strip-docstrings: omit docstrings and set __doc__ = None
 
 // Milestone 4: one entry per source file (the main file and every imported user module).
 Source_Unit :: struct {

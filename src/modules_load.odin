@@ -5735,6 +5735,10 @@ rw_module_attr :: proc(n: u32, target: int) {
 		return
 	}
 	if nd.b == intern("__doc__") {
+		if strip_docstrings {
+			nodes[n] = Node{kind = .None_Lit, pos = nd.pos}
+			return
+		}
 		root := ld_modules[target].root
 		if root != 0 {
 			stmts := list_get(nodes[root].a)
@@ -5820,6 +5824,10 @@ rw_expr :: proc(n: u32) {
 				return
 			}
 			if nd.a == intern("__doc__") && rw_mi > 0 && !(nd.a in ld_modules[rw_mi].defined) {
+				if strip_docstrings {
+					nodes[n] = Node{kind = .None_Lit, pos = nd.pos}
+					return
+				}
 				stmts := list_get(nodes[ld_modules[rw_mi].root].a)
 				if len(stmts) > 0 && nodes[stmts[0]].kind == .Expr_Stmt && nodes[nodes[stmts[0]].a].kind == .Str_Lit {
 					doc_nd := nodes[nodes[stmts[0]].a]

@@ -24,6 +24,7 @@ Options :: struct {
 	no_split:       bool, // --no-split
 	no_strip:       bool, // --no-strip
 	lib_notes:      bool, // --lib-notes
+	strip_docstrings: bool, // -OO / --strip-docstrings
 	pybridge:       bool, // --pybridge
 	pybridge_python: string, // --pybridge-python <path>
 	paths:          [dynamic]string, // --path dir (repeatable)
@@ -51,7 +52,7 @@ raise_stack_limit :: proc() {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [--pybridge] [--pybridge-python path] [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes]")
+	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [--pybridge] [--pybridge-python path] [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes] [-OO | --strip-docstrings]")
 	fmt.eprintln("  without -o, --emit-c, --dump-tokens or --dump-ast, canopy builds the executable ./file in the")
 	fmt.eprintln("  current directory (the source's base name without its extension; file.exe on Windows)")
 	fmt.eprintln("  --path dir adds a directory to the module search path after the script directory (repeatable; PYTHONPATH and site-packages are also searched)")
@@ -66,6 +67,7 @@ usage :: proc() -> ! {
 	fmt.eprintln("  notes about imports inside functions of CPython Lib files that canopy cannot compile (they raise ImportError when run)")
 	fmt.eprintln("  are collapsed into one line; --lib-notes prints each of them")
 	fmt.eprintln("  --pybridge enables the opt-in libpython bridge for C-extension wheels (.so/.pyd); --pybridge-python path selects the Python")
+	fmt.eprintln("  -OO / --strip-docstrings omits docstrings from emitted C and sets __doc__ = None (like python3 -OO)")
 	os.exit(2)
 }
 
@@ -160,6 +162,8 @@ parse_args :: proc() -> Options {
 			opts.no_split = true
 		case "--no-strip":
 			opts.no_strip = true
+		case "-OO", "--strip-docstrings":
+			opts.strip_docstrings = true
 		case:
 			if strings.has_prefix(arg, "-") || opts.input != "" {
 				usage()
@@ -483,6 +487,7 @@ main :: proc() {
 	context.allocator = vmem.arena_allocator(&whole_arena)
 	opts := parse_args()
 	ld_lib_notes_full = opts.lib_notes
+	strip_docstrings = opts.strip_docstrings
 	progress_init(opts.progress_off || opts.dump_tokens || opts.dump_ast, opts.progress_plain)
 
 	source_path = opts.input

@@ -789,7 +789,7 @@ p_rt_class :: proc(out: ^[dynamic]u32, pos: u32, name: u32, raw_name: u32, bases
 	append(&body_out, node_add(Node{kind = .Assign, pos = pos, a = rn_ns_sub_node(pos, intern("__module__")), b = p_mk(.Name, pos, u32(Name_Id.Dunder_Name))}))
 	append(&body_out, node_add(Node{kind = .Assign, pos = pos, a = rn_ns_sub_node(pos, intern("__qualname__")), b = rtc_str(pos, text)}))
 	append(&body_out, node_add(Node{kind = .Assign, pos = pos, a = rn_ns_sub_node(pos, intern("__firstlineno__")), b = p_int_node(pos, i64(first_line))}))
-	if doc != 0 {
+	if doc != 0 && !strip_docstrings {
 		append(&body_out, node_add(Node{kind = .Assign, pos = pos, a = rn_ns_sub_node(pos, intern("__doc__")), b = doc}))
 	}
 	for s in stmts {

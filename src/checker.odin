@@ -7795,6 +7795,10 @@ ck_globals_module_attr :: proc(n: u32, key: u32, store: bool) -> (Type_Id, bool)
 		if store {
 			fatal(pos, "globals()['__doc__'] = v is not supported: assigning the module docstring through globals() is not supported")
 		}
+		if strip_docstrings {
+			nodes[n] = Node{kind = .None_Lit, pos = pos}
+			return TY_NONE, true
+		}
 		doc := u32(0)
 		stmts := list_get(nodes[module_root].a)
 		if len(stmts) > 0 {
