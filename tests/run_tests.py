@@ -1644,7 +1644,7 @@ def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
         "print(uhelper.mul_add(7, 2), tpmod.tp_val(4), random.randint(1, 100))\n",
         encoding="utf-8",
     )
-    exp = sh([ctx.python, "-I", str(main_py)], ctx.timeout, cwd=wd, env_extra={"PYTHONPATH": str(tp_dir)})
+    exp = sh(["env", f"PYTHONPATH={tp_dir}", ctx.python, str(main_py)], ctx.timeout, cwd=wd)
     if exp.rc != 0:
         return Result("smoke", name, "fail", f"CPython oracle failed: {text(exp.err)}")
 
