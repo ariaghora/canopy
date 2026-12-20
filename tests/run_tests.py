@@ -1625,6 +1625,175 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     return Result("smoke", name, "fail" if report else "pass", report)
 
 
+def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
+    """Tiered -O2/-Oz default, --size, --O2, hidden visibility, and per-mode cache isolation."""
+    name = "smoke/opt-tiers-and-cache"
+    wd = workdir(ctx, "smoke", "opt-tiers-cache")
+    cache = wd / "cache"
+    cache.mkdir(exist_ok=True)
+    tp_dir = wd / "tp"
+    tp_dir.mkdir(exist_ok=True)
+    (wd / "uhelper.py").write_text("def mul_add(a: int, b: int) -> int:\n    return a * 3 + b\n", encoding="utf-8")
+    (tp_dir / "tpmod.py").write_text("def tp_val(x: int) -> int:\n    return x * 5 + 1\n", encoding="utf-8")
+    main_py = wd / "main.py"
+    main_py.write_text(
+        "import random\n"
+        "import uhelper\n"
+        "import tpmod\n"
+        "random.seed(11)\n"
+        "print(uhelper.mul_add(7, 2), tpmod.tp_val(4), random.randint(1, 100))\n",
+        encoding="utf-8",
+    )
+    exp = sh([ctx.python, "-I", str(main_py)], ctx.timeout, cwd=wd, env_extra={"PYTHONPATH": str(tp_dir)})
+    if exp.rc != 0:
+        return Result("smoke", name, "fail", f"CPython oracle failed: {text(exp.err)}")
+
+    cc_log = wd / "cc.log"
+    cc_wrap = wd / "log_cc.sh"
+    cc_wrap.write_text(
+        "#!/bin/sh\n"
+        f"echo \"CALL: $*\" >> {shlex.quote(str(cc_log))}\n"
+        f"exec {shlex.quote(ctx.cc)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    cc_wrap.chmod(0o755)
+
+    def build_mode(tag: str, extra: list[str]) -> tuple[Path | None, str, str]:
+        cc_log.write_text("", encoding="utf-8")
+        exe = wd / f"out_{tag}.bin"
+        cmd = [
+            "env", "-u", "PYTHONPATH", "-u", "VIRTUAL_ENV",
+            "CANOPY_SPLIT_STRICT=1",
+            f"CANOPY_CACHE_DIR={cache}",
+            str(ctx.canopy), str(main_py), "--path", str(tp_dir),
+            "-o", str(exe), "--cc", str(cc_wrap), "--progress",
+            *extra,
+        ]
+        p = sh(cmd, 180, cwd=wd)
+        if p.rc != 0 or not exe.is_file():
+            return None, "", f"{tag} build failed ({describe_rc(p)}):\n{text(p.err + p.out).strip()}"
+        got = sh([str(exe)], ctx.timeout, cwd=wd)
+        rep = compare_runs(exp, got)
+        if rep:
+            return None, "", f"{tag} output differed:\n{rep}"
+        return exe, cc_log.read_text(encoding="utf-8") + "\n" + text(p.err), ""
+
+    # 1. Default tiered build (cold)
+    exe_tier, log_tier, err = build_mode("tiered", [])
+    if err or exe_tier is None:
+        return Result("smoke", name, "fail", err)
+    tier_tu_cache = {f.name for f in cache.glob("tu-*.o")}
+    tier_rt_cache = {f.name for f in cache.glob("rt-*.o")}
+    calls_tier = [l for l in log_tier.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
+    tu0_calls = [l for l in calls_tier if "/tu0.c " in l]
+    rt_base_calls = [l for l in calls_tier if "/rt_base.c " in l]
+    rt_eval_calls = [l for l in calls_tier if "/rt_core_eval.c " in l]
+    if not tu0_calls or " -O2 " not in tu0_calls[0] or "-fvisibility=hidden" in tu0_calls[0]:
+        return Result("smoke", name, "fail", f"expected tu0 at -O2 without -fvisibility=hidden, got: {tu0_calls}")
+    if not rt_base_calls or " -O2 " not in rt_base_calls[0] or "-fvisibility=hidden" not in rt_base_calls[0]:
+        return Result("smoke", name, "fail", f"expected rt_base.c at -O2 -fvisibility=hidden, got: {rt_base_calls}")
+    if not rt_eval_calls or (" -Oz " not in rt_eval_calls[0] and " -Os " not in rt_eval_calls[0]) or "-fvisibility=hidden" not in rt_eval_calls[0]:
+        return Result("smoke", name, "fail", f"expected rt_core_eval.c at -Oz/-Os -fvisibility=hidden, got: {rt_eval_calls}")
+    tu_calls_tier = [l for l in calls_tier if "/tu" in l and "/tu0.c " not in l]
+    has_o2_tu = any(" -O2 " in l and "-fvisibility=hidden" in l for l in tu_calls_tier)
+    has_size_tu = any((" -Oz " in l or " -Os " in l) and "-fvisibility=hidden" in l for l in tu_calls_tier)
+    if not (has_o2_tu and has_size_tu):
+        return Result("smoke", name, "fail", f"expected both -O2 (user helper) and -Oz/-Os (stdlib/third-party) hidden split TUs; saw {len(tu_calls_tier)} calls")
+
+    # 2. --size build: must compile for size and isolate cache keys from tiered
+    _, log_size, err = build_mode("size", ["--size"])
+    if err:
+        return Result("smoke", name, "fail", err)
+    calls_size = [l for l in log_size.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
+    if not calls_size or any(" -O2 " in l for l in calls_size):
+        return Result("smoke", name, "fail", f"expected --size to compile all missed TUs at -Oz/-Os, got: {calls_size[:5]}")
+    after_size_tu = {f.name for f in cache.glob("tu-*.o")}
+    after_size_rt = {f.name for f in cache.glob("rt-*.o")}
+    if len(after_size_tu) <= len(tier_tu_cache) or len(after_size_rt) <= len(tier_rt_cache):
+        return Result("smoke", name, "fail", "expected --size to create distinct tu-*.o and rt-*.o cache entries")
+
+    # 3. --O2 build: must compile missed TUs at -O2 and isolate cache keys
+    _, log_o2, err = build_mode("o2", ["--O2"])
+    if err:
+        return Result("smoke", name, "fail", err)
+    calls_o2 = [l for l in log_o2.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
+    if not calls_o2 or any(" -Oz " in l or " -Os " in l for l in calls_o2):
+        return Result("smoke", name, "fail", f"expected --O2 to compile all missed TUs at -O2, got: {calls_o2[:5]}")
+
+    # 4. Warm default tiered build after --size and --O2: 100% cache hit (0 compiles)
+    _, log_warm, err = build_mode("tiered_warm", [])
+    if err:
+        return Result("smoke", name, "fail", err)
+    warm_compiles = [l for l in log_warm.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
+    if warm_compiles:
+        return Result("smoke", name, "fail", f"expected 0 compiles on warm tiered rebuild after --size/--O2, got {len(warm_compiles)}: {warm_compiles[:3]}")
+
+    # 5. On macOS, verify LC_DYLD_EXPORTS_TRIE stays tiny (hidden visibility + _main export)
+    if sys.platform == "darwin" and shutil.which("otool"):
+        ot = sh(["otool", "-l", str(exe_tier)], 30)
+        lines = text(ot.out).splitlines()
+        for idx, line in enumerate(lines):
+            if "LC_DYLD_EXPORTS_TRIE" in line:
+                for sub in lines[idx:idx + 5]:
+                    if "datasize" in sub:
+                        sz = int(sub.split()[-1])
+                        if sz > 4096:
+                            return Result("smoke", name, "fail", f"expected tiny LC_DYLD_EXPORTS_TRIE, got {sz} bytes")
+                break
+    return Result("smoke", name, "pass", "")
+
+
+def test_cc_flag_fallbacks(ctx: Ctx) -> Result:
+    """Compiler wrappers rejecting -Oz (or -Oz/-Os/-fvisibility=hidden) cleanly fall back to -Os / -O2."""
+    name = "smoke/cc-flag-fallbacks"
+    wd = workdir(ctx, "smoke", "cc-flag-fallbacks")
+    src = wd / "prog.py"
+    src.write_text("import random\nrandom.seed(3)\nprint(random.randint(1, 50))\n", encoding="utf-8")
+    exp = run_cpython(ctx, src, wd)
+
+    for case_name, reject, expect_flag, forbid_flag in [
+        ("no_oz_fallback_os", ("-Oz",), "-Os", "-Oz"),
+        ("no_size_no_vis_fallback_o2", ("-Oz", "-Os", "-fvisibility=hidden"), "-O2", "-fvisibility=hidden"),
+    ]:
+        case_dir = wd / case_name
+        case_dir.mkdir(exist_ok=True)
+        cache = case_dir / "cache"
+        cache.mkdir(exist_ok=True)
+        log_file = case_dir / "cc.log"
+        wrap = case_dir / "cc_wrap.sh"
+        rej_cases = "|".join(shlex.quote(r) for r in reject)
+        wrap.write_text(
+            "#!/bin/sh\n"
+            f"echo \"CALL: $*\" >> {shlex.quote(str(log_file))}\n"
+            "for a in \"$@\"; do\n"
+            f"  case \"$a\" in {rej_cases}) echo \"error: unsupported option $a\" >&2; exit 1 ;; esac\n"
+            "done\n"
+            f"exec {shlex.quote(ctx.cc)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrap.chmod(0o755)
+        exe = case_dir / "out.bin"
+        p = sh(
+            ["env", "CANOPY_SPLIT_STRICT=1", f"CANOPY_CACHE_DIR={cache}",
+             str(ctx.canopy), str(src), "--size", "-o", str(exe), "--cc", str(wrap)],
+            180, cwd=case_dir,
+        )
+        if p.rc != 0 or not exe.is_file():
+            return Result("smoke", name, "fail", f"{case_name} build failed ({describe_rc(p)}):\n{text(p.err + p.out).strip()}")
+        rep = compare_runs(exp, sh([str(exe)], ctx.timeout, cwd=case_dir))
+        if rep:
+            return Result("smoke", name, "fail", f"{case_name} output differed:\n{rep}")
+        calls = [l for l in log_file.read_text(encoding="utf-8").splitlines()
+                 if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
+        if not calls:
+            return Result("smoke", name, "fail", f"{case_name}: no compile calls logged")
+        if not any(f" {expect_flag} " in l for l in calls):
+            return Result("smoke", name, "fail", f"{case_name}: expected fallback flag {expect_flag}, got: {calls[:3]}")
+        if any(f" {forbid_flag} " in l for l in calls):
+            return Result("smoke", name, "fail", f"{case_name}: forbidden flag {forbid_flag} used in compile call")
+    return Result("smoke", name, "pass", "")
+
+
 def _write_ext_probe_cc_wrapper(
     wd: Path,
     cc: str,
@@ -2194,6 +2363,10 @@ def main() -> int:
                          (lambda f=smoke[0]: test_strip_and_no_strip(ctx, f))))
             jobs.append(("smoke", f"smoke/split-runtime-cache {smoke[0].name}",
                          (lambda f=smoke[0]: test_split_runtime_cache(ctx, f))))
+            jobs.append(("smoke", "smoke/opt-tiers-and-cache",
+                         (lambda: test_opt_tiers_and_cache(ctx))))
+            jobs.append(("smoke", "smoke/cc-flag-fallbacks",
+                         (lambda: test_cc_flag_fallbacks(ctx))))
             jobs.append(("smoke", "smoke/ext-lib-probe-missing-unguarded",
                          (lambda: test_ext_lib_probe_missing_unguarded(ctx))))
             jobs.append(("smoke", "smoke/ext-lib-probe-missing-guarded",
