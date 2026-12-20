@@ -3,10 +3,11 @@
 # cffi is not installed.
 try:
     import cffi
+    HAVE_CFFI = True
 except ImportError:
-    cffi = None
+    HAVE_CFFI = False
 
-if cffi is None:
+if not HAVE_CFFI:
     print("no cffi")
 else:
     ffi = cffi.FFI()
