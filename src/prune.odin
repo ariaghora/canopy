@@ -154,6 +154,7 @@ Prune_State :: struct {
 	deferred_by_sym:        map[u32][dynamic]u32, // g_sym -> deferred closure stmt nodes
 	deferred_sym_live:      map[u32]bool,
 	deferred_sym_scanned:   map[u32]bool,
+	rc_alias_syms:          map[u32]bool, // global aliases of `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable`)
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
 	mod_obj_vars:           [16]u32,      // stack-local names known to hold a ModuleType in current function
 	mod_obj_var_n:          int,
@@ -1276,10 +1277,22 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			//   [i  ] __canopy_cbodyN_K(__canopy_prepN[1])
 			//   [i+1] [__canopy_clsN_K = __canopy_prepN[0](...)]
 			//   [i+1 or i+2] K = [decos...](...)
+			// Note: circular-import modules may insert `__canopy_b_* = True` flag assignments between steps.
+			is_flag_assign :: proc(sn_id: u32) -> bool {
+				sn := nodes[sn_id]
+				return sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
+				       nodes[sn.b].kind == .Bool_Lit && strings.contains(intern_get(nodes[sn.a].a), "__canopy_b_")
+			}
 			if nd.kind == .Expr_Stmt {
 				rc_idx := cbody_call_idx(st, cbody_var_to_rc^, nd.a)
 				if rc_idx >= 0 && i > 0 {
-					prev := nodes[block[i - 1]]
+					prep_idx := i - 1
+					has_flags := false
+					for prep_idx > 0 && is_flag_assign(block[prep_idx]) {
+						prep_idx -= 1
+						has_flags = true
+					}
+					prev := nodes[block[prep_idx]]
 					if prev.kind == .Assign && prev.c == 0 && nodes[prev.a].kind == .Name && nodes[prev.a].b != 0 &&
 					   nodes[prev.b].kind == .Call && nodes[prev.b].builtin == .Cls_Prepare {
 						prep_sym := nodes[prev.a].b
@@ -1289,7 +1302,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 							continue
 						}
 						linked[rc_idx] = true
-						in_cond_linked[rc_idx] = in_cond
+						in_cond_linked[rc_idx] = in_cond || has_flags
 						rc := &st.rt_classes[rc_idx]
 						// Inspect metaclass argument `pargs[0]`.
 						if len(pargs) >= 1 {
@@ -1312,7 +1325,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						bases_stmt_idx := -1
 						if len(pargs) >= 3 && nodes[pargs[2]].kind == .Name && nodes[pargs[2]].b != 0 {
 							bsym_var := nodes[pargs[2]].b
-							for bi := i - 2; bi >= 0 && bi >= i - 16; bi -= 1 {
+							for bi := prep_idx - 1; bi >= 0 && bi >= prep_idx - 16; bi -= 1 {
 								bs := nodes[block[bi]]
 								if bs.kind == .Assign && bs.c == 0 && nodes[bs.a].kind == .Name && nodes[bs.a].b == bsym_var {
 									bases_stmt_idx = bi
@@ -1363,33 +1376,43 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						if bases_stmt_idx >= 0 {
 							append(&rc.site_stmts, block[bases_stmt_idx])
 						}
-						append(&rc.site_stmts, block[i - 1], s)
+						append(&rc.site_stmts, block[prep_idx], s)
 						has_prep_kws := nodes[prev.b].c != 0
 						if has_prep_kws {
 							rc.has_unknown_base = true
 						}
-						if i + 1 < len(block) {
-							next1 := nodes[block[i + 1]]
+						n1_idx := i + 1
+						for n1_idx < len(block) && is_flag_assign(block[n1_idx]) {
+							n1_idx += 1
+							in_cond_linked[rc_idx] = true
+						}
+						if n1_idx < len(block) {
+							next1 := nodes[block[n1_idx]]
 							if next1.kind == .Assign && next1.c == 0 && nodes[next1.a].kind == .Name && nodes[next1.a].b != 0 &&
 							   symbols[nodes[next1.a].b].kind == .Global {
 								lhs1 := nodes[next1.a].b
 								lhs1_name := intern_get(symbols[lhs1].name)
-								if strings.contains(lhs1_name, "__canopy_cls") && i + 2 < len(block) {
-									next2 := nodes[block[i + 2]]
+								n2_idx := n1_idx + 1
+								for n2_idx < len(block) && is_flag_assign(block[n2_idx]) {
+									n2_idx += 1
+									in_cond_linked[rc_idx] = true
+								}
+								if strings.contains(lhs1_name, "__canopy_cls") && n2_idx < len(block) {
+									next2 := nodes[block[n2_idx]]
 									if next2.kind == .Assign && next2.c == 0 && nodes[next2.a].kind == .Name && nodes[next2.a].b != 0 &&
 									   symbols[nodes[next2.a].b].kind == .Global {
 										rc.hidden_cls_sym = lhs1
 										rc.cls_sym = nodes[next2.a].b
-										append(&rc.site_stmts, block[i + 1], block[i + 2])
+										append(&rc.site_stmts, block[n1_idx], block[n2_idx])
 										if nodes[next2.b].kind == .Name && nodes[next2.b].b == lhs1 {
-											st.rt_alias_stmt[block[i + 2]] = rc_idx
+											st.rt_alias_stmt[block[n2_idx]] = rc_idx
 										} else if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next2.b, block, prep_sym, lhs1) {
 											rc.opaque = false
 										}
 									}
 								} else {
 									rc.cls_sym = lhs1
-									append(&rc.site_stmts, block[i + 1])
+									append(&rc.site_stmts, block[n1_idx])
 									if rc.opaque && !rc.is_custom_meta && pr_all_class_decos_safe(next1.b, block, prep_sym, 0) {
 										rc.opaque = false
 									}
@@ -1649,9 +1672,18 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				rsym := symbols[rhs.b]
 				if rsym.kind == .Func || rsym.kind == .Class {
 					is_pure_def = true
+					if rsym.kind == .Func {
+						ti := emf_tmpl_of_sym(rhs.b)
+						if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && pr_is_lib_runtime_checkable(ck_tmpls[ti].dyn_inst) {
+							st.rc_alias_syms[gsym] = true
+						}
+					}
 				} else if rsym.kind == .Global &&
 				          ((rhs.b in st.rt_by_sym) || (rhs.b in st.slot_tmpls_of_sym) || (rhs.b in st.deferred_by_sym)) {
 					is_pure_def = true
+					if st.rc_alias_syms[rhs.b] {
+						st.rc_alias_syms[gsym] = true
+					}
 				}
 			}
 			if !is_pure_def {
@@ -2584,6 +2616,18 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 		if _, is_alias := st.rt_alias_stmt[s]; is_alias {
 			return
 		}
+		// Aliasing `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable = typing.runtime_checkable`)
+		// preserves call-site scoping without marking `runtime_checkable` as an unconstrained escaping value.
+		if nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && st.rc_alias_syms[nodes[nd.a].b] &&
+		   nodes[nd.b].kind == .Name && nodes[nd.b].b != 0 {
+			if symbols[nodes[nd.b].b].kind == .Func {
+				ti := emf_tmpl_of_sym(nodes[nd.b].b)
+				if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && pr_is_lib_runtime_checkable(ck_tmpls[ti].dyn_inst) {
+					pr_mark_tmpl_dyn(st, ti, false)
+					return
+				}
+			}
+		}
 		allow_rhs := nd.c == 0 && nodes[nd.a].kind == .Name && pr_type_is_cls_or_inst(nodes[nd.a].type) && nodes[nd.b].type == nodes[nd.a].type
 		pr_scan_expr(st, nd.b, allow_rhs)
 		pr_scan_target(st, nd.a)
@@ -2822,6 +2866,9 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 				}
 				if _, ok := st.deferred_by_sym[nd.b]; ok {
 					pr_mark_deferred_sym(st, nd.b)
+				}
+				if st.rc_alias_syms[nd.b] {
+					pr_mark_computed_read_refl(st)
 				}
 			case .Builtin:
 				if sym.builtin == .Eval || sym.builtin == .Exec {
@@ -3154,6 +3201,19 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		// Handle slot-wrapped `_collections_abc._check_methods(C, *lit_methods)` cleanly
 		// without triggering `computed_read_refl` via `pr_mark_tmpl_dyn`.
 		if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+			if st.rc_alias_syms[nodes[nd.a].b] {
+				args := list_get(nd.b)
+				pr_mark_deferred_sym(st, nodes[nd.a].b)
+				if nd.c == 0 && len(args) == 1 {
+					if !pr_scope_reflect_receiver(st, args[0], nd.pos) {
+						pr_mark_computed_read_refl(st)
+					}
+				} else {
+					pr_mark_computed_read_refl(st)
+				}
+				pr_scan_call_args_typed(st, nd, nil, 0)
+				return
+			}
 			if tis, is_slot := st.slot_tmpls_of_sym[nodes[nd.a].b]; is_slot && len(tis) == 1 {
 				di := ck_tmpls[tis[0]].dyn_inst
 				if di >= 0 && pr_is_lib_check_methods(di) {
@@ -3821,6 +3881,7 @@ prune_program :: proc() {
 		deferred_by_sym   = make(map[u32][dynamic]u32, 64, context.temp_allocator),
 		deferred_sym_live = make(map[u32]bool, 64, context.temp_allocator),
 		deferred_sym_scanned = make(map[u32]bool, 64, context.temp_allocator),
+		rc_alias_syms     = make(map[u32]bool, 8, context.temp_allocator),
 		mod_global_syms   = make(map[u32]bool, 64, context.temp_allocator),
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
