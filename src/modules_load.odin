@@ -4009,7 +4009,7 @@ ld_is_non_method_site_refl :: proc(path: string) -> bool {
 	suffixes := [?]string{
 		"textual/app.py", "textual/_animator.py", "textual/css/scalar_animation.py",
 		"textual/css/_style_properties.py", "textual/css/styles.py", "textual/css/stylesheet.py",
-		"textual/message_pump.py", "textual/widget.py", "textual/reactive.py",
+		"textual/message_pump.py", "textual/widget.py", "textual/reactive.py", "textual/dom.py", "textual/widgets/__init__.py",
 		"rich/repr.py", "rich/protocol.py", "typing_extensions.py",
 	}
 	for s in suffixes {
@@ -4663,7 +4663,7 @@ ld_register_module_alias :: proc(ctx: Ld_Ctx, s: u32) -> bool {
 ld_scan_stmts :: proc(ctx: Ld_Ctx, ref: u32) {
 	for s in list_get(ref) {
 		ld_scan_stmt(ctx, s)
-		if ld_guarded_abort || ld_stmt_terminates(ctx.mi, s) {
+		if ld_guarded_abort || (ctx.func == 0 && ld_stmt_terminates(ctx.mi, s)) {
 			return
 		}
 	}
@@ -7591,9 +7591,8 @@ rw_dead: bool
 rw_block :: proc(ref: u32, depth: int) -> u32 {
 	tmp := make([dynamic]u32, 0, 4, context.temp_allocator)
 	for s in list_get(ref) {
-		term := ld_stmt_terminates(rw_mi, s)
 		rw_stmt(s, false, &tmp, depth, false)
-		if rw_dead || term {
+		if rw_dead {
 			rw_dead = false
 			break
 		}
@@ -7604,13 +7603,12 @@ rw_block :: proc(ref: u32, depth: int) -> u32 {
 // The statements of a list that takes the place of a statement (an `if __name__ == "__main__"` that is decided)
 rw_list :: proc(ref: u32, out: ^[dynamic]u32, depth: int, hoist: bool) {
 	for s in list_get(ref) {
-		term := ld_stmt_terminates(rw_mi, s)
 		if depth == 0 && rw_in_func == 0 {
 			ld_rw_top(s, out, 0)
 		} else {
 			rw_stmt(s, false, out, depth, hoist)
 		}
-		if rw_dead || term {
+		if rw_dead {
 			rw_dead = false
 			break
 		}
