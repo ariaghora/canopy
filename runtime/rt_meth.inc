@@ -160,7 +160,7 @@ bool bm_tab_ready;
 
 #define BM_DEFINE(id) \
     static rt_val bm_##id##_thunk(rt_val *a, int64_t n) { if (n < 1) rt_fail("TypeError", "descriptor '" #id "' needs an argument"); return rt_val_call_method_nm(a[0], bm_names[RT_BM_##id], a + 1, n - 1); } \
-    static rt_func bm_##id##_func = { bm_##id##_thunk, #id, -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
+    static rt_func bm_##id##_func = { bm_##id##_thunk, #id, -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
 BM_NAMES(BM_DEFINE)
 
 static void bm_reg_named(uint16_t bid, const char *name, rt_func *fn)

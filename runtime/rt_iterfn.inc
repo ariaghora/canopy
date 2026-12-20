@@ -278,11 +278,11 @@ static rt_val key_abs(rt_val *a, int64_t n) { (void)n; return rt_val_abs(a[0]); 
 static rt_val key_str(rt_val *a, int64_t n) { (void)n; return rt_val_str(rt_val_to_str(a[0])); }
 static rt_val key_repr(rt_val *a, int64_t n) { (void)n; return rt_val_str(rt_val_repr(a[0])); }
 static rt_val key_bool(rt_val *a, int64_t n) { (void)n; return rt_val_bool(rt_val_truthy(a[0])); }
-static rt_func key_len_fn = { key_len, "len", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
-static rt_func key_abs_fn = { key_abs, "abs", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
-static rt_func key_str_fn = { key_str, "str", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
-static rt_func key_repr_fn = { key_repr, "repr", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
-static rt_func key_bool_fn = { key_bool, "bool", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
+static rt_func key_len_fn = { key_len, "len", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
+static rt_func key_abs_fn = { key_abs, "abs", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
+static rt_func key_str_fn = { key_str, "str", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
+static rt_func key_repr_fn = { key_repr, "repr", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
+static rt_func key_bool_fn = { key_bool, "bool", 1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
 
 rt_val rt_key_builtin(const char *name)
 {

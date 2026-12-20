@@ -144,7 +144,7 @@ enum { PL_NAMES(PL_ENUM) PL_COUNT };
 static rt_val pl_dunder(int id, rt_val *a, int64_t n);
 #define PL_DEFINE(id)                                                                                                                                 \
     static rt_val pl_thunk_##id(rt_val *a, int64_t n) { return pl_dunder(PL_##id, a, n); }                                                              \
-    static rt_func pl_func_##id = { pl_thunk_##id, "__" #id "__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0 };
+    static rt_func pl_func_##id = { pl_thunk_##id, "__" #id "__", -1, 0, NULL, NULL, RT_VAL_INT_INIT(0), 0, NULL, 0, NULL, 0 };
 PL_NAMES(PL_DEFINE)
 #define PL_FPTR(id) &pl_func_##id,
 static rt_func *const pl_funcs[PL_COUNT] = { PL_NAMES(PL_FPTR) };
