@@ -808,9 +808,9 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 					if !(len(cargs) == 4 && pr_is_pure_expr(cargs[1]) && pr_is_pure_expr(cargs[2]) && pr_is_pure_expr(cargs[3])) {
 						rc.body_pure = false
 					}
-				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && nodes[rhs_p].kind == .Call && nodes[rhs_p].c == 0 &&
-				          (nodes[rhs_p].builtin == .Classmethod || nodes[rhs_p].builtin == .Staticmethod || nodes[rhs_p].builtin == .Property) {
-					rargs := list_get(nodes[rhs_p].b)
+				} else if _, rhs_d, ok_d := pr_is_ns_store(s, ns_param); ok_d && nodes[rhs_d].kind == .Call && nodes[rhs_d].c == 0 &&
+				          (nodes[rhs_d].builtin == .Classmethod || nodes[rhs_d].builtin == .Staticmethod || nodes[rhs_d].builtin == .Property) {
+					rargs := list_get(nodes[rhs_d].b)
 					for ra in rargs {
 						if !pr_is_pure_expr(ra) {
 							rc.body_pure = false
