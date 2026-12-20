@@ -140,7 +140,8 @@ native_receiver_has :: proc(recv: u32, method: u32) -> bool {
 	nd := nodes[recv]
 	mi := -1
 	if nd.kind == .Name {
-		if symbols[ck_lookup(nd.a, nd.pos)].kind != .Global {
+		lsym, lfound := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos))
+		if !lfound || symbols[lsym].kind != .Global {
 			return false
 		}
 		mi = native_value_module(recv, 0)
