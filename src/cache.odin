@@ -21,7 +21,7 @@ import "core:time"
 // A store writes a temporary file in the same directory and renames it, so concurrent canopy runs never see a
 // partial entry. Pruning keeps the newest RT_CACHE_KEEP runtime entries and TU_CACHE_KEEP module entries.
 
-RT_CACHE_FORMAT :: "canopy-object-4" // bump whenever object layout or key semantics change
+RT_CACHE_FORMAT :: "canopy-object-5" // bump whenever object layout or key semantics change
 RT_CACHE_KEEP :: 256 // pruning keeps the newest 256 runtime subsystem entries (`rt-...`)
 TU_CACHE_KEEP :: 2048 // and the newest 2048 module entries (`tu-...`); a hit makes an entry the newest
 EXT_PROBE_CACHE_KEEP :: 256 // and the newest 256 external C-library probe entries (`ext-*.probe`)
@@ -29,13 +29,93 @@ PCH_CACHE_KEEP :: 32 // and the newest 32 precompiled header pairs (`pch-*.pch` 
 CCFP_CACHE_KEEP :: 64 // and the newest 64 compiler fingerprint entries (`ccfp-*.fp`)
 CACHE_PRUNE_GRACE :: 15 * time.Minute // never prune entries touched recently (guards concurrent in-place linkers/PCH readers)
 
-// The flags of the runtime and module compiles. The compile command and the cache key both use this list, so they
-// cannot differ. On ELF platforms (Linux/BSD), -ffunction-sections and -fdata-sections pair with -Wl,--gc-sections
-// at link time; Mach-O dead-strips by subsection symbols automatically with -Wl,-dead_strip.
-when ODIN_OS == .Darwin || ODIN_OS == .Windows {
-	RT_CC_FLAGS := [?]string{"-std=c11", "-O2", "-c"}
-} else {
-	RT_CC_FLAGS := [?]string{"-std=c11", "-O2", "-ffunction-sections", "-fdata-sections", "-c"}
+// Probed compiler/linker capabilities cached alongside `cc_fingerprint`.
+Cc_Caps :: struct {
+	is_clang:     bool,
+	has_oz:       bool, // compiler accepts -Oz (and defines __OPTIMIZE_SIZE__ on clang)
+	has_os:       bool, // compiler accepts -Os (and defines __OPTIMIZE_SIZE__ on clang)
+	has_hidden:   bool, // compiler accepts -fvisibility=hidden
+	has_icf_safe: bool, // ELF linker accepts -Wl,--icf=safe
+}
+
+// Best size-optimization flag supported by `cc` (-Oz -> -Os -> -O2 fallback for compilers like GCC < 12 or TinyCC).
+cc_size_opt_flag :: proc(caps: Cc_Caps) -> string {
+	if caps.has_oz {
+		return "-Oz"
+	}
+	if caps.has_os {
+		return "-Os"
+	}
+	return "-O2"
+}
+
+// Build the exact compile flag list for one TU. Both the compiler invocation and the cache key use this list, so
+// tiered, --size, --O2, hidden-visibility, and main-TU objects can never collide in the cache.
+cc_compile_flags :: proc(caps: Cc_Caps, for_size: bool, hidden: bool) -> []string {
+	flags := make([dynamic]string, 0, 7)
+	append(&flags, "-std=c11")
+	append(&flags, cc_size_opt_flag(caps) if for_size else "-O2")
+	if hidden && caps.has_hidden {
+		append(&flags, "-fvisibility=hidden")
+	}
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		append(&flags, "-ffunction-sections", "-fdata-sections")
+	}
+	append(&flags, "-c")
+	return flags[:]
+}
+
+// Cold runtime units (stdlib/auxiliary C modules) compiled for size (-Oz/-Os) in tiered mode;
+// all core VM/GC/container/object/dispatch/numeric/string/event-loop units stay at -O2.
+rt_unit_is_cold :: proc(name: string) -> bool {
+	switch name {
+	case "rt_unicode", "rt_codecs",
+		"rt_core_abc", "rt_core_genalias", "rt_core_atexit", "rt_core_types",
+		"rt_core_codecs", "rt_core_eval", "rt_core_contextvars", "rt_core_string",
+		"rt_core_imp", "rt_core_signal", "rt_core_opcode", "rt_core__typing",
+		"rt_core_tokenize", "rt_core_unicodedata", "rt_core_warnings", "rt_core_ast",
+		"rt_core_marshal", "rt_core_ctypes", "rt_core_posixsubprocess",
+		"rt_core_termios", "rt_core_fcntl", "rt_core_socket", "rt_core_binascii",
+		"rt_core_scproxy":
+		return true
+	}
+	return false
+}
+
+rt_unit_for_size :: proc(mode: Opt_Mode, cold: bool) -> bool {
+	switch mode {
+	case .Size:
+		return true
+	case .Speed:
+		return false
+	case .Tiered:
+		return cold
+	}
+	return false
+}
+
+split_unit_for_size :: proc(mode: Opt_Mode, u: Split_Unit) -> bool {
+	switch mode {
+	case .Size:
+		return true
+	case .Speed:
+		return false
+	case .Tiered:
+		if u.owner == 0 {
+			return false // main user module: always -O2
+		}
+		if u.owner < 0 || u.init_only {
+			return true // canopy_sbox (-2) or init-only split unit: -Oz/-Os
+		}
+		if u.owner < len(ld_modules) {
+			m := ld_modules[u.owner]
+			if ld_in_lib(m.path) || m.is_third_party {
+				return true // CPython Lib/ or third-party (site-packages / PYTHONPATH / --path): -Oz/-Os
+			}
+		}
+		return false // user helper module alongside the script: -O2
+	}
+	return false
 }
 
 // Environment variables that change what the C compiler produces from the same source and flags.
@@ -344,8 +424,88 @@ rt_file_bytes :: proc(name: string, rt_dir: string, embedded: bool) -> (data: []
 cc_fp_cache_cc: string
 cc_fp_cache_val: string
 cc_fp_cache_ok: bool
-cc_fp_cache_is_clang: bool
+cc_fp_cache_caps: Cc_Caps
 cc_fp_cache_valid: bool
+
+cc_probe_compile_flag :: proc(cc: string, tmp: string, flags: []string, check_opt_size: bool) -> bool {
+	src_path := fmt.tprintf("%s/cap.c", tmp)
+	obj_path := fmt.tprintf("%s/cap.o", tmp)
+	src := "#ifndef __OPTIMIZE_SIZE__\n#error canopy_no_opt_size\n#endif\nint canopy_cap_probe(void) { return 0; }\n" if check_opt_size else "int canopy_cap_probe(void) { return 0; }\n"
+	if os.write_entire_file(src_path, transmute([]byte)src) != nil {
+		return false
+	}
+	_ = os.remove(obj_path)
+	cmd := make([dynamic]string, 0, len(flags) + 6, context.temp_allocator)
+	append(&cmd, cc, "-std=c11")
+	append(&cmd, ..flags)
+	append(&cmd, "-c", src_path, "-o", obj_path)
+	state, _, _, err := os.process_exec(os.Process_Desc{command = cmd[:]}, context.temp_allocator)
+	return err == nil && state.exit_code == 0 && os.is_file(obj_path)
+}
+
+cc_probe_caps :: proc(cc: string, is_clang: bool) -> Cc_Caps {
+	caps := Cc_Caps{is_clang = is_clang}
+	tmp, tmp_err := os.make_directory_temp("", "canopy-cccap-*", context.temp_allocator)
+	if tmp_err != nil {
+		return caps
+	}
+	defer os.remove_all(tmp)
+
+	// Fast common case (Clang / GCC 12+): probe -Oz and -fvisibility=hidden together in 1 subprocess.
+	if cc_probe_compile_flag(cc, tmp, {"-Oz", "-fvisibility=hidden"}, is_clang) {
+		caps.has_oz = true
+		caps.has_os = true
+		caps.has_hidden = true
+	} else {
+		caps.has_oz = cc_probe_compile_flag(cc, tmp, {"-Oz"}, is_clang)
+		if caps.has_oz {
+			caps.has_os = true
+		} else {
+			caps.has_os = cc_probe_compile_flag(cc, tmp, {"-Os"}, is_clang)
+		}
+		caps.has_hidden = cc_probe_compile_flag(cc, tmp, {"-fvisibility=hidden"}, false)
+	}
+
+	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
+		main_path := fmt.tprintf("%s/icf.c", tmp)
+		bin_path := fmt.tprintf("%s/icf.bin", tmp)
+		if os.write_entire_file(main_path, transmute([]byte)"int main(void) { return 0; }\n") == nil {
+			state, _, _, err := os.process_exec(
+				os.Process_Desc{command = {cc, "-std=c11", "-Wl,--icf=safe", main_path, "-o", bin_path}},
+				context.temp_allocator,
+			)
+			caps.has_icf_safe = err == nil && state.exit_code == 0 && os.is_file(bin_path)
+		}
+	}
+	return caps
+}
+
+cc_caps_encode :: proc(caps: Cc_Caps) -> string {
+	buf: [5]byte
+	buf[0] = '1' if caps.is_clang else '0'
+	buf[1] = '1' if caps.has_oz else '0'
+	buf[2] = '1' if caps.has_os else '0'
+	buf[3] = '1' if caps.has_hidden else '0'
+	buf[4] = '1' if caps.has_icf_safe else '0'
+	return strings.clone(string(buf[:]), context.temp_allocator)
+}
+
+cc_caps_decode :: proc(s: string) -> (caps: Cc_Caps, ok: bool) {
+	if len(s) != 5 {
+		return caps, false
+	}
+	for i in 0 ..< 5 {
+		if s[i] != '0' && s[i] != '1' {
+			return caps, false
+		}
+	}
+	caps.is_clang = s[0] == '1'
+	caps.has_oz = s[1] == '1'
+	caps.has_os = s[2] == '1'
+	caps.has_hidden = s[3] == '1'
+	caps.has_icf_safe = s[4] == '1'
+	return caps, true
+}
 
 // Key for disk-caching `cc_fingerprint`: resolved compiler path, binary size/mtime, relevant env vars,
 // and on macOS the active Xcode/CommandLineTools clang binary behind `/usr/bin/*` xcrun shims.
@@ -399,12 +559,12 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	}
 	cc_path, found := rt_find_cc(cc)
 	if !found {
-		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_caps, cc_fp_cache_valid = cc, "", false, {}, true
 		return "", false
 	}
 	info, stat_err := os.stat(cc_path, context.allocator)
 	if stat_err != nil {
-		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_valid = cc, "", false, true
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_caps, cc_fp_cache_valid = cc, "", false, {}, true
 		return "", false
 	}
 
@@ -415,7 +575,7 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 		fp_path = fmt.tprintf("%s/ccfp-%s.fp", cache_dir, meta_key)
 		if raw, rerr := os.read_entire_file(fp_path, context.temp_allocator); rerr == nil {
 			text := strings.trim_space(string(raw))
-			if len(text) == 66 && text[64] == ' ' && (text[65] == '0' || text[65] == '1') {
+			if len(text) == 70 && text[64] == ' ' {
 				valid_hex := true
 				for i in 0 ..< 64 {
 					c := text[i]
@@ -424,10 +584,9 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 						break
 					}
 				}
-				if valid_hex {
+				if caps, caps_ok := cc_caps_decode(text[65:70]); valid_hex && caps_ok {
 					res := strings.clone(text[:64])
-					is_clang := text[65] == '1'
-					cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, res, true, is_clang, true
+					cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_caps, cc_fp_cache_valid = cc, res, true, caps, true
 					return res, true
 				}
 			}
@@ -437,7 +596,7 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	version, v_ok := rt_cc_query(cc, "--version")
 	machine, m_ok := rt_cc_query(cc, "-dumpmachine")
 	if !v_ok || !m_ok {
-		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, "", false, false, true
+		cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_caps, cc_fp_cache_valid = cc, "", false, {}, true
 		return "", false
 	}
 	ctx: sha2.Context_256
@@ -454,12 +613,13 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	sha2.final(&ctx, digest[:])
 	res := rt_hex(digest[:])
 	is_clang := strings.contains(version, "clang")
-	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_is_clang, cc_fp_cache_valid = cc, res, true, is_clang, true
+	caps := cc_probe_caps(cc, is_clang)
+	cc_fp_cache_cc, cc_fp_cache_val, cc_fp_cache_ok, cc_fp_cache_caps, cc_fp_cache_valid = cc, res, true, caps, true
 
 	if fp_path != "" {
 		if os.is_dir(cache_dir) || os.make_directory_all(cache_dir, os.Permissions{.Read_User, .Write_User, .Execute_User}) == nil {
 			tmp_fp := fmt.tprintf("%s/.tmp-ccfp-%d.fp", cache_dir, os.get_pid())
-			payload := fmt.tprintf("%s %c\n", res, '1' if is_clang else '0')
+			payload := fmt.tprintf("%s %s\n", res, cc_caps_encode(caps))
 			if os.write_entire_file(tmp_fp, transmute([]byte)payload) == nil {
 				if os.rename(tmp_fp, fp_path) != nil {
 					_ = os.remove(tmp_fp)
@@ -472,11 +632,18 @@ cc_fingerprint :: proc(cc: string) -> (fp: string, ok: bool) {
 	return res, true
 }
 
+cc_caps :: proc(cc: string) -> Cc_Caps {
+	if _, ok := cc_fingerprint(cc); !ok {
+		return cc_probe_caps(cc, false)
+	}
+	return cc_fp_cache_caps
+}
+
 cc_is_clang :: proc(cc: string) -> bool {
 	if _, ok := cc_fingerprint(cc); !ok {
 		return false
 	}
-	return cc_fp_cache_is_clang
+	return cc_fp_cache_caps.is_clang
 }
 
 // Pre-initialize the common SHA-256 prefix for all generated TU cache keys (`RT_CACHE_FORMAT`, "tu", fp, flags, rt.h).
@@ -684,10 +851,11 @@ pch_cache_key :: proc(fp: string, flags: []string, single_threaded: bool, rt_h: 
 cache_ensure_rt_pch :: proc(
 	opts: Options,
 	cache_dir, fp: string,
+	flags: []string,
 	rt_h: []byte,
 	single_threaded: bool,
 ) -> (pch_path: string, ok: bool) {
-	key := pch_cache_key(fp, RT_CC_FLAGS[:], single_threaded, rt_h)
+	key := pch_cache_key(fp, flags, single_threaded, rt_h)
 	hdr_path := fmt.aprintf("%s/pch-%s.h", cache_dir, key)
 	pch_path = fmt.aprintf("%s/pch-%s.pch", cache_dir, key)
 	if os.is_file(pch_path) && os.is_file(hdr_path) {
@@ -714,7 +882,7 @@ cache_ensure_rt_pch :: proc(
 	tmp_pch := fmt.tprintf("%s/.tmp-pch-%s-%d.pch", cache_dir, key, os.get_pid())
 	cmd := make([dynamic]string, 0, 16, context.temp_allocator)
 	append(&cmd, opts.cc)
-	for flag in RT_CC_FLAGS {
+	for flag in flags {
 		if flag != "-c" {
 			append(&cmd, flag)
 		}

@@ -9,6 +9,12 @@ import "core:sys/posix"
 
 // Stage 5. Driver: command line, running the stages, calling the C compiler.
 
+Opt_Mode :: enum {
+	Tiered, // default: -O2 for user modules & hot core runtime, -Oz/-Os for stdlib/third-party/init TUs
+	Size,   // --size: whole-program -Oz (falling back to -Os)
+	Speed,  // --O2: whole-program -O2 (overrides tiered defaults)
+}
+
 Options :: struct {
 	input:       string,
 	output:      string,
@@ -23,6 +29,7 @@ Options :: struct {
 	progress_plain: bool, // --progress
 	no_split:       bool, // --no-split
 	no_strip:       bool, // --no-strip
+	opt_mode:       Opt_Mode, // default .Tiered, --size -> .Size, --O2 -> .Speed
 	lib_notes:      bool, // --lib-notes
 	strip_docstrings: bool, // -OO / --strip-docstrings
 	pybridge:       bool, // --pybridge
@@ -52,10 +59,12 @@ raise_stack_limit :: proc() {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [--pybridge] [--pybridge-python path] [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes] [-OO | --strip-docstrings]")
+	fmt.eprintln("usage: canopy file.py [-o out] [--emit-c out.c | --dump-tokens | --dump-ast] [--cc path] [--path dir]... [--size | --O2] [--pybridge] [--pybridge-python path] [-w] [-Werror] [-Wmixed] [--progress | --no-progress] [--no-split] [--no-strip] [--lib-notes] [-OO | --strip-docstrings]")
 	fmt.eprintln("  without -o, --emit-c, --dump-tokens or --dump-ast, canopy builds the executable ./file in the")
 	fmt.eprintln("  current directory (the source's base name without its extension; file.exe on Windows)")
 	fmt.eprintln("  --path dir adds a directory to the module search path after the script directory (repeatable; PYTHONPATH and site-packages are also searched)")
+	fmt.eprintln("  by default, user modules and the hot core runtime compile at -O2 while stdlib, third-party and init units")
+	fmt.eprintln("  compile for size (-Oz, falling back to -Os); --size compiles everything for size, --O2 compiles everything at -O2")
 	fmt.eprintln("  -w turns all warnings off; -Werror makes warnings errors (exit 1, no binary is written);")
 	fmt.eprintln("  -Wmixed warns when an untyped variable, field or return holds mixed types (stored as a tagged value)")
 	fmt.eprintln("  progress (stderr only): when stderr is a terminal canopy shows the Python files it parses and the C compiler steps on")
@@ -162,6 +171,10 @@ parse_args :: proc() -> Options {
 			opts.no_split = true
 		case "--no-strip":
 			opts.no_strip = true
+		case "--size":
+			opts.opt_mode = .Size
+		case "--O2":
+			opts.opt_mode = .Speed
 		case "-OO", "--strip-docstrings":
 			opts.strip_docstrings = true
 		case:
@@ -353,9 +366,10 @@ runtime_objects :: proc(opts: Options, rt_dir, tmp: string, embedded: bool) -> (
 			cache_index = cache_index_build(dir)
 		}
 	}
+	caps := cc_caps(opts.cc)
 	jobs := make([dynamic]Cc_Job)
 	rt_cached, rt_total: int
-	rt_objects, _, ext_libs, rt_cached, rt_total = queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
+	rt_objects, _, ext_libs, rt_cached, rt_total = queue_runtime_jobs(opts, caps, rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs)
 	if len(jobs) == 0 {
 		progress_keep("reusing the cached runtime")
 		return rt_objects, ext_libs, ""
@@ -413,18 +427,20 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 	if rt_msg != "" {
 		return rt_msg
 	}
+	caps := cc_caps(opts.cc)
 	program_object := strings.concatenate({tmp, "/program.o"})
 	progress_keep("compiling the program's C")
 	prog_args := make([dynamic]string)
-	append(&prog_args, ..RT_CC_FLAGS[:])
+	prog_flags := cc_compile_flags(caps, opts.opt_mode == .Size, false)
+	append(&prog_args, ..prog_flags)
 	append(&prog_args, c_path, "-I", rt_dir, "-o", program_object)
 	if msg := run_cc(opts, prog_args[:]); msg != "" {
 		return msg
 	}
 	progress_keep("linking %s", opts.output)
 	link_args := make([dynamic]string)
-	append(&link_args, "-O2")
-	append_link_flags(&link_args, opts)
+	append(&link_args, cc_size_opt_flag(caps) if opts.opt_mode == .Size else "-O2")
+	append_link_flags(&link_args, opts, caps)
 	append(&link_args, "-o", opts.output, program_object)
 	append_runtime_link_inputs(&link_args, strings.concatenate({tmp, "/libcanopy_rt.a"}), rt_objs[:])
 	append(&link_args, "-lm")
@@ -440,17 +456,24 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 }
 
 // Append platform dead-stripping and symbol-stripping flags to a link command.
-append_link_flags :: proc(args: ^[dynamic]string, opts: Options) {
+append_link_flags :: proc(args: ^[dynamic]string, opts: Options, caps: Cc_Caps) {
 	when ODIN_OS == .Darwin {
+		_ = caps
 		append(args, "-Wl,-dead_strip")
+		append(args, "-Wl,-exported_symbol,_main")
 		if !opts.no_strip {
 			append(args, "-Wl,-S", "-Wl,-x")
 		}
 	} else when ODIN_OS != .Windows {
 		append(args, "-Wl,--gc-sections")
+		if caps.has_icf_safe {
+			append(args, "-Wl,--icf=safe")
+		}
 		if !opts.no_strip {
 			append(args, "-Wl,-s")
 		}
+	} else {
+		_ = caps
 	}
 }
 

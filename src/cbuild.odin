@@ -321,17 +321,20 @@ Rt_Prep_Result :: struct {
 }
 
 Rt_Prep_Ctx :: struct {
-	rt_dir:    string,
-	tmp:       string,
-	embedded:  bool,
-	use_cache: bool,
-	cache_dir: string,
-	fp:        string,
-	index:     ^Cache_Index,
-	rt_h:      []byte,
-	rt_ih:     []byte,
-	has_hdrs:  bool,
-	results:   []Rt_Prep_Result,
+	opt_mode:    Opt_Mode,
+	flags_speed: []string,
+	flags_size:  []string,
+	rt_dir:      string,
+	tmp:         string,
+	embedded:    bool,
+	use_cache:   bool,
+	cache_dir:   string,
+	fp:          string,
+	index:       ^Cache_Index,
+	rt_h:        []byte,
+	rt_ih:       []byte,
+	has_hdrs:    bool,
+	results:     []Rt_Prep_Result,
 }
 
 rt_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
@@ -339,10 +342,11 @@ rt_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 	ctx := (^Rt_Prep_Ctx)(user_data)
 	for i in start ..< end {
 		u := RT_UNITS[i]
+		flags := ctx.flags_size if rt_unit_for_size(ctx.opt_mode, rt_unit_is_cold(u.name)) else ctx.flags_speed
 		obj := fmt.aprintf("%s/%s.o", ctx.tmp, u.name)
 		res := Rt_Prep_Result{obj = obj}
 		if ctx.use_cache && ctx.has_hdrs {
-			if k, k_ok := rt_unit_cache_key_with_headers(ctx.fp, ctx.rt_dir, ctx.embedded, RT_CC_FLAGS[:], u, ctx.rt_h, ctx.rt_ih); k_ok {
+			if k, k_ok := rt_unit_cache_key_with_headers(ctx.fp, ctx.rt_dir, ctx.embedded, flags, u, ctx.rt_h, ctx.rt_ih); k_ok {
 				res.key = k
 				if cached_path, hit := cache_lookup_path_indexed(ctx.cache_dir, ctx.index, "rt", k); hit {
 					res.obj = cached_path
@@ -370,6 +374,8 @@ append_unique_flags :: proc(dst: ^[dynamic]string, src: []string) {
 // Queue cache-miss compile jobs for all split runtime TUs (or fallback single rt.c for an unsplit CANOPY_RUNTIME).
 // Returns the ordered list of runtime `.o` paths, how many hit the cache, and total runtime unit count.
 queue_runtime_jobs :: proc(
+	opts: Options,
+	caps: Cc_Caps,
 	rt_dir: string,
 	tmp: string,
 	embedded: bool,
@@ -379,12 +385,15 @@ queue_runtime_jobs :: proc(
 	jobs: ^[dynamic]Cc_Job,
 	allow_parallel := true,
 ) -> (rt_objects: [dynamic]string, rt_keys: [dynamic]string, ext_libs: [dynamic]string, rt_cached: int, rt_total: int) {
+	rt_flags_speed := cc_compile_flags(caps, false, true)
+	rt_flags_size := cc_compile_flags(caps, true, true)
 	active_ext := ext_active_units()
 	if !rt_dir_is_split(rt_dir, embedded) {
 		obj := strings.concatenate({tmp, "/rt.o"})
 		append(&rt_objects, obj)
 		args := make([dynamic]string)
-		append(&args, ..RT_CC_FLAGS[:])
+		unsplit_flags := rt_flags_size if opts.opt_mode == .Size else rt_flags_speed
+		append(&args, ..unsplit_flags)
 		for ext in active_ext {
 			ef := ext_flags_for_unit(ext)
 			append(&args, strings.concatenate({"-D", ext.define}))
@@ -411,17 +420,20 @@ queue_runtime_jobs :: proc(
 	rt_ih, ih_ok := rt_file_bytes("rt_internal.h", rt_dir, embedded)
 	results := make([]Rt_Prep_Result, rt_total)
 	prep_ctx := Rt_Prep_Ctx {
-		rt_dir    = rt_dir,
-		tmp       = tmp,
-		embedded  = embedded,
-		use_cache = use_cache,
-		cache_dir = cache_dir,
-		fp        = fp,
-		index     = index,
-		rt_h      = rt_h,
-		rt_ih     = rt_ih,
-		has_hdrs  = h_ok && ih_ok,
-		results   = results,
+		opt_mode    = opts.opt_mode,
+		flags_speed = rt_flags_speed,
+		flags_size  = rt_flags_size,
+		rt_dir      = rt_dir,
+		tmp         = tmp,
+		embedded    = embedded,
+		use_cache   = use_cache,
+		cache_dir   = cache_dir,
+		fp          = fp,
+		index       = index,
+		rt_h        = rt_h,
+		rt_ih       = rt_ih,
+		has_hdrs    = h_ok && ih_ok,
+		results     = results,
 	}
 	min_par := 2 if allow_parallel else (rt_total + 1)
 	par_for(rt_total, min_par, 2, .Persist, &prep_ctx, rt_prep_worker)
@@ -434,8 +446,9 @@ queue_runtime_jobs :: proc(
 			rt_cached += 1
 			continue
 		}
+		u_flags := rt_flags_size if rt_unit_for_size(opts.opt_mode, rt_unit_is_cold(u.name)) else rt_flags_speed
 		args := make([dynamic]string)
-		append(&args, ..RT_CC_FLAGS[:])
+		append(&args, ..u_flags)
 		append(&args, strings.concatenate({rt_dir, "/", u.src}), "-I", rt_dir, "-o", res.obj)
 		append(jobs, Cc_Job {
 			module = -1,
@@ -447,13 +460,14 @@ queue_runtime_jobs :: proc(
 			size   = res.size,
 		})
 	}
+	cold_rt_flags := rt_flags_size if rt_unit_for_size(opts.opt_mode, true) else rt_flags_speed
 	for ext in active_ext {
 		u := ext.unit
 		_, ext_idx, _ := ext_unit_for_native_mod(ext.native_mod)
 		ef := ext_flags_for_unit(ext)
 		append_unique_flags(&ext_libs, ef.libs)
 		cc_flags := make([dynamic]string)
-		append(&cc_flags, ..RT_CC_FLAGS[:])
+		append(&cc_flags, ..cold_rt_flags)
 		if ext.define != "" {
 			append(&cc_flags, strings.concatenate({"-D", ext.define}))
 		}
@@ -498,7 +512,7 @@ queue_runtime_jobs :: proc(
 		plibs := pybridge_link_flags()
 		append(&ext_libs, ..plibs)
 		cc_flags := make([dynamic]string)
-		append(&cc_flags, ..RT_CC_FLAGS[:])
+		append(&cc_flags, ..cold_rt_flags)
 		append(&cc_flags, ..pflags)
 		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
 		rt_total += 1
@@ -621,19 +635,24 @@ Tu_Prep_Result :: struct {
 	label:     string,
 	key:       string,
 	size:      int,
+	for_size:  bool,
+	hidden:    bool,
 	hit:       bool,
 	write_err: string,
 }
 
 Tu_Prep_Ctx :: struct {
-	units:        []Split_Unit,
-	tmp:          string,
-	use_cache:    bool,
-	has_base_ctx: bool,
-	base_ctx:     sha2.Context_256,
-	cache_dir:    string,
-	index:        ^Cache_Index,
-	results:      []Tu_Prep_Result,
+	opt_mode:      Opt_Mode,
+	units:         []Split_Unit,
+	tmp:           string,
+	use_cache:     bool,
+	has_base_ctx:  bool,
+	base_ctx_main: sha2.Context_256,
+	base_ctx_hot:  sha2.Context_256,
+	base_ctx_size: sha2.Context_256,
+	cache_dir:     string,
+	index:         ^Cache_Index,
+	results:       []Tu_Prep_Result,
 }
 
 tu_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) {
@@ -643,12 +662,20 @@ tu_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 		u := ctx.units[i]
 		text := unit_text(u)
 		object := fmt.aprintf("%s/tu%d.o", ctx.tmp, i)
+		for_size := split_unit_for_size(ctx.opt_mode, u)
+		hidden := u.owner != 0
 		res := Tu_Prep_Result {
-			object = object,
-			size   = len(text),
+			object   = object,
+			size     = len(text),
+			for_size = for_size,
+			hidden   = hidden,
 		}
 		if ctx.use_cache && ctx.has_base_ctx {
-			key := tu_cache_key_finish(ctx.base_ctx, text)
+			base_ctx := ctx.base_ctx_main
+			if hidden {
+				base_ctx = ctx.base_ctx_size if for_size else ctx.base_ctx_hot
+			}
+			key := tu_cache_key_finish(base_ctx, text)
 			res.key = key
 			if cached_path, hit := cache_lookup_path_indexed(ctx.cache_dir, ctx.index, "tu", key); hit {
 				res.object = cached_path
@@ -685,10 +712,11 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 		}
 	}
 	strict := split_strict()
+	caps := cc_caps(opts.cc)
 	jobs := make([dynamic]Cc_Job)
 	objects := make([dynamic]string, 0, len(units))
 
-	rt_objects, rt_keys, ext_libs, rt_cached, rt_total := queue_runtime_jobs(rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
+	rt_objects, rt_keys, ext_libs, rt_cached, rt_total := queue_runtime_jobs(opts, caps, rt_dir, tmp, embedded, use_cache, cache_dir, fp, &cache_index, &jobs, len(units) > 1)
 	rt_missing := rt_total - rt_cached
 
 	total := len(units)
@@ -696,36 +724,65 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	done := 0
 	reused := 0
 
-	tu_base_ctx: sha2.Context_256
+	tu_flags_main := cc_compile_flags(caps, opts.opt_mode == .Size, false)
+	tu_flags_hot := cc_compile_flags(caps, false, true)
+	tu_flags_size := cc_compile_flags(caps, true, true)
+	same_hidden_flags := cc_size_opt_flag(caps) == "-O2"
+
+	base_ctx_main, base_ctx_hot, base_ctx_size: sha2.Context_256
 	has_base_ctx := false
 	if use_cache {
-		tu_base_ctx, has_base_ctx = tu_cache_key_init(fp, rt_dir, embedded, RT_CC_FLAGS[:])
+		ok_m, ok_h, ok_s: bool
+		base_ctx_main, ok_m = tu_cache_key_init(fp, rt_dir, embedded, tu_flags_main)
+		base_ctx_hot, ok_h = tu_cache_key_init(fp, rt_dir, embedded, tu_flags_hot)
+		if same_hidden_flags {
+			base_ctx_size, ok_s = base_ctx_hot, ok_h
+		} else {
+			base_ctx_size, ok_s = tu_cache_key_init(fp, rt_dir, embedded, tu_flags_size)
+		}
+		has_base_ctx = ok_m && ok_h && ok_s
 	}
 	prep_results := make([]Tu_Prep_Result, total)
 	prep_ctx := Tu_Prep_Ctx {
-		units        = units,
-		tmp          = tmp,
-		use_cache    = use_cache,
-		has_base_ctx = has_base_ctx,
-		base_ctx     = tu_base_ctx,
-		cache_dir    = cache_dir,
-		index        = &cache_index,
-		results      = prep_results,
+		opt_mode      = opts.opt_mode,
+		units         = units,
+		tmp           = tmp,
+		use_cache     = use_cache,
+		has_base_ctx  = has_base_ctx,
+		base_ctx_main = base_ctx_main,
+		base_ctx_hot  = base_ctx_hot,
+		base_ctx_size = base_ctx_size,
+		cache_dir     = cache_dir,
+		index         = &cache_index,
+		results       = prep_results,
 	}
 	par_for(total, 2, 2, .Persist, &prep_ctx, tu_prep_worker)
 
-	tu_misses := 0
+	hot_hidden_misses := 0
+	size_hidden_misses := 0
 	for res in prep_results {
-		if !res.hit {
-			tu_misses += 1
+		if !res.hit && res.hidden {
+			if res.for_size && !same_hidden_flags {
+				size_hidden_misses += 1
+			} else {
+				hot_hidden_misses += 1
+			}
 		}
 	}
-	pch_path := ""
-	if use_cache && tu_misses >= 4 && cc_is_clang(opts.cc) {
+	pch_hot := ""
+	pch_size := ""
+	if use_cache && (hot_hidden_misses >= 4 || size_hidden_misses >= 4) && caps.is_clang {
 		if rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded); h_ok {
 			single_threaded := len(units) > 0 && strings.has_prefix(unit_text(units[0]), "#define RT_SINGLE_THREADED")
-			if p, p_ok := cache_ensure_rt_pch(opts, cache_dir, fp, rt_h, single_threaded); p_ok {
-				pch_path = p
+			if hot_hidden_misses >= 4 {
+				if p, p_ok := cache_ensure_rt_pch(opts, cache_dir, fp, tu_flags_hot, rt_h, single_threaded); p_ok {
+					pch_hot = p
+				}
+			}
+			if size_hidden_misses >= 4 {
+				if p, p_ok := cache_ensure_rt_pch(opts, cache_dir, fp, tu_flags_size, rt_h, single_threaded); p_ok {
+					pch_size = p
+				}
 			}
 		}
 	}
@@ -744,9 +801,18 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 			return res.write_err, false
 		}
 		args := make([dynamic]string)
-		append(&args, ..RT_CC_FLAGS[:])
-		if pch_path != "" {
-			append(&args, "-include-pch", pch_path)
+		if !res.hidden {
+			append(&args, ..tu_flags_main)
+		} else if res.for_size && !same_hidden_flags {
+			append(&args, ..tu_flags_size)
+			if pch_size != "" {
+				append(&args, "-include-pch", pch_size)
+			}
+		} else {
+			append(&args, ..tu_flags_hot)
+			if pch_hot != "" {
+				append(&args, "-include-pch", pch_hot)
+			}
 		}
 		append(&args, res.c_path, "-I", rt_dir, "-o", res.object)
 		append(&jobs, Cc_Job {
@@ -819,8 +885,8 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 
 	progress_keep("linking %s", opts.output)
 	link_args := make([dynamic]string)
-	append(&link_args, "-O2")
-	append_link_flags(&link_args, opts)
+	append(&link_args, cc_size_opt_flag(caps) if opts.opt_mode == .Size else "-O2")
+	append_link_flags(&link_args, opts, caps)
 	append(&link_args, "-o", opts.output)
 	append(&link_args, ..objects[:])
 	rta_linked := false

@@ -19,8 +19,9 @@ import "core:strings"
 // file, as it always did.
 
 Split_Unit :: struct {
-	owner: int, // index of the module whose code this file holds (0: the main file)
-	text:  string, // the whole C file
+	owner:     int, // index of the module whose code this file holds (0: the main file, -2: canopy_sbox)
+	init_only: bool, // true when the unit defines only data/variables and module init helpers (no user functions)
+	text:      string, // the whole C file
 	full_text: string, // the file with every declaration it mentions, when that differs from `text` ("" otherwise)
 }
 
@@ -458,15 +459,28 @@ split_units_worker :: proc(worker_id: int, start: int, end: int, user_data: rawp
 			seen_pool[idx] = false
 		}
 
+		init_only := o != 0
+		if init_only {
+			for item_idx in bucket {
+				it := ctx.items[item_idx]
+				if it.kind == .Func {
+					if !strings.has_prefix(it.name, "canopy_init_m") && !strings.has_prefix(it.name, "canopy_getmod_") {
+						init_only = false
+						break
+					}
+				}
+			}
+		}
+
 		text0, saw_droppable := split_build_unit_text(ctx.preamble, ctx.pool, seed_decls[:], body_text, o, false)
 		if o == 0 || !saw_droppable {
-			ctx.out[oi] = Split_Unit{owner = o, text = text0}
+			ctx.out[oi] = Split_Unit{owner = o, init_only = init_only, text = text0}
 		} else {
 			text1, _ := split_build_unit_text(ctx.preamble, ctx.pool, seed_decls[:], body_text, o, true)
 			if text0 == text1 {
-				ctx.out[oi] = Split_Unit{owner = o, text = text0}
+				ctx.out[oi] = Split_Unit{owner = o, init_only = init_only, text = text0}
 			} else {
-				ctx.out[oi] = Split_Unit{owner = o, text = text1, full_text = text0}
+				ctx.out[oi] = Split_Unit{owner = o, init_only = init_only, text = text1, full_text = text0}
 			}
 		}
 	}
