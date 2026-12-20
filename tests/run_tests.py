@@ -1794,6 +1794,80 @@ def test_cc_flag_fallbacks(ctx: Ctx) -> Result:
     return Result("smoke", name, "pass", "")
 
 
+def test_strip_docstrings(ctx: Ctx) -> Result:
+    """-OO and --strip-docstrings strip docstrings to None matching python3 -OO and omit them from emitted C."""
+    name = "smoke/strip-docstrings"
+    wd = workdir(ctx, "smoke", "strip-docstrings")
+    (wd / "doc_mod.py").write_text(
+        '"""MODULE DOC UNIQUE MARKER 12345"""\n'
+        'def helper(x: int) -> int:\n'
+        '    """HELPER DOC UNIQUE MARKER 22222"""\n'
+        '    return x + 1\n'
+        '\n'
+        'def get_mod_docs() -> tuple[object, object]:\n'
+        '    return (__doc__, globals().get("__doc__"))\n',
+        encoding="utf-8",
+    )
+    prog = wd / "prog.py"
+    prog.write_text(
+        '"""MAIN DOC UNIQUE MARKER 67890"""\n'
+        'import doc_mod\n'
+        '\n'
+        'def make_classes() -> tuple[object, object, object]:\n'
+        '    class RtDoc:\n'
+        '        """CLASS DOC UNIQUE MARKER 99999"""\n'
+        '        x = 1\n'
+        '        def m(self) -> int:\n'
+        '            """METHOD DOC UNIQUE MARKER 88888"""\n'
+        '            return self.x\n'
+        '    class ExplicitDoc:\n'
+        '        __doc__ = "explicit custom doc"\n'
+        '    return (RtDoc.__doc__, RtDoc.__dict__.get("__doc__"), ExplicitDoc.__doc__)\n'
+        '\n'
+        'print("main_doc:", repr(__doc__))\n'
+        'print("main_globals_doc:", repr(globals().get("__doc__")))\n'
+        'print("mod_doc:", repr(doc_mod.__doc__))\n'
+        'print("mod_get_docs:", repr(doc_mod.get_mod_docs()))\n'
+        'print("classes:", repr(make_classes()))\n'
+        'print("helper:", doc_mod.helper(41))\n',
+        encoding="utf-8",
+    )
+
+    py_def = run_cpython(ctx, prog, wd)
+    py_oo = sh([ctx.py, "-OO", str(prog)], ctx.timeout, cwd=wd)
+    if py_oo.rc != 0:
+        return Result("smoke", name, "fail", f"python3 -OO failed: {text(py_oo.err + py_oo.out).strip()}")
+
+    for tag, flags, exp in [
+        ("default", [], py_def),
+        ("dash_OO", ["-OO"], py_oo),
+        ("long_flag", ["--strip-docstrings"], py_oo),
+    ]:
+        exe = wd / f"prog_{tag}"
+        b = sh([str(ctx.canopy), *flags, str(prog), "-o", str(exe)], ctx.timeout, cwd=wd)
+        if b.rc != 0 or not exe.is_file():
+            return Result("smoke", name, "fail", f"{tag} build failed ({describe_rc(b)}):\n{text(b.err + b.out).strip()}")
+        rep = compare_runs(exp, sh([str(exe)], ctx.timeout, cwd=wd))
+        if rep:
+            return Result("smoke", name, "fail", f"{tag} output differed:\n{rep}")
+
+    c_def = sh([str(ctx.canopy), "--emit-c", str(prog)], ctx.timeout, cwd=wd)
+    c_oo = sh([str(ctx.canopy), "-OO", "--emit-c", str(prog)], ctx.timeout, cwd=wd)
+    if c_def.rc != 0 or c_oo.rc != 0:
+        return Result("smoke", name, "fail", f"--emit-c failed: def={c_def.rc} oo={c_oo.rc}")
+    s_def = text(c_def.out)
+    s_oo = text(c_oo.out)
+    for marker in ("MAIN DOC UNIQUE MARKER 67890", "MODULE DOC UNIQUE MARKER 12345", "CLASS DOC UNIQUE MARKER 99999"):
+        if marker not in s_def:
+            return Result("smoke", name, "fail", f"expected default --emit-c to retain {marker!r}")
+        if marker in s_oo:
+            return Result("smoke", name, "fail", f"expected -OO --emit-c to strip {marker!r}")
+    for unused_marker in ("HELPER DOC UNIQUE MARKER 22222", "METHOD DOC UNIQUE MARKER 88888"):
+        if unused_marker in s_oo:
+            return Result("smoke", name, "fail", f"expected -OO --emit-c to strip {unused_marker!r}")
+    return Result("smoke", name, "pass", "")
+
+
 def _write_ext_probe_cc_wrapper(
     wd: Path,
     cc: str,
@@ -2367,6 +2441,8 @@ def main() -> int:
                          (lambda: test_opt_tiers_and_cache(ctx))))
             jobs.append(("smoke", "smoke/cc-flag-fallbacks",
                          (lambda: test_cc_flag_fallbacks(ctx))))
+            jobs.append(("smoke", "smoke/strip-docstrings",
+                         (lambda: test_strip_docstrings(ctx))))
             jobs.append(("smoke", "smoke/ext-lib-probe-missing-unguarded",
                          (lambda: test_ext_lib_probe_missing_unguarded(ctx))))
             jobs.append(("smoke", "smoke/ext-lib-probe-missing-guarded",
