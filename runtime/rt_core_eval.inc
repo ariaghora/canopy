@@ -6681,6 +6681,8 @@ static rt_val ev_builtins_dict_val(void)
 #define EV_BI_EXC(name, base) rt_dict_set(d, cstr_val(#name), rt_val_class(&rt_exc_##name));
     RT_EXC_LIST(EV_BI_EXC)
 #undef EV_BI_EXC
+    rt_dict_set(d, cstr_val("IOError"), rt_val_class(&rt_exc_OSError));
+    rt_dict_set(d, cstr_val("EnvironmentError"), rt_val_class(&rt_exc_OSError));
 
     /* Singletons */
     rt_dict_set(d, cstr_val("Ellipsis"), rt_ellipsis());

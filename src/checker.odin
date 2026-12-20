@@ -972,6 +972,12 @@ ck_classify_slots :: proc() {
 	counts := make(map[u32]int, 16, context.temp_allocator)
 	defs := make(map[u32]int, 16, context.temp_allocator)
 	ck_count_bindings(nodes[module_root].a, &counts, &defs)
+	for i := 1; i < len(nodes); i += 1 {
+		nd := nodes[i]
+		if nd.kind == .Name && .Global_Target in nd.flags && defs[nd.a] >= 1 {
+			counts[nd.a] += 1
+		}
+	}
 	def_pos := make(map[u32]u32, 16, context.temp_allocator)
 	if ck_eval_globals {
 		for stmt in list_get(nodes[module_root].a) {
@@ -1374,7 +1380,7 @@ CK_EXC_NAMES :: [?]string {
 	"UnicodeError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeTranslateError", "BytesWarning",
 	"DeprecationWarning", "EncodingWarning", "FutureWarning", "ImportWarning", "PendingDeprecationWarning",
 	"ResourceWarning", "RuntimeWarning", "SyntaxWarning", "UnicodeWarning", "UserWarning",
-	"BaseExceptionGroup", "ExceptionGroup",
+	"BaseExceptionGroup", "ExceptionGroup", "IOError", "EnvironmentError",
 }
 
 ck_init :: proc() {

@@ -1872,6 +1872,13 @@ em_name_plain_type :: proc(n: Node) -> Type_Id {
 	return TY_VALUE
 }
 
+em_exc_cname :: proc(name: string) -> string {
+	if name == "IOError" || name == "EnvironmentError" {
+		return "OSError"
+	}
+	return name
+}
+
 em_lower_name_plain :: proc(n: Node) -> string {
 	if n.d == ATTR_NATIVE && n.b == 0 {
 		mod_name := intern_get(n.c)
@@ -1888,7 +1895,7 @@ em_lower_name_plain :: proc(n: Node) -> string {
 		return em_temp(TY_VALUE, fmt.tprintf("rt_mod_global_get(%s, %s)", emf_c_lit(intern_get(n.c)), emf_c_lit(intern_get(n.a))))
 	}
 	if n.b != 0 && symbols[n.b].kind == .Builtin && symbols[n.b].builtin == .Exc_Class {
-		return em_temp(TY_VALUE, fmt.tprintf("rt_val_class(&rt_exc_%s)", intern_get(n.a)))
+		return em_temp(TY_VALUE, fmt.tprintf("rt_val_class(&rt_exc_%s)", em_exc_cname(intern_get(n.a))))
 	}
 	if n.b != 0 && symbols[n.b].kind == .Builtin && symbols[n.b].builtin == .Not_Implemented {
 		return em_temp(TY_VALUE, "rt_not_implemented()")
@@ -3608,7 +3615,7 @@ em_call :: proc(n: Node) -> string {
 	case .Globals:
 		return em_temp(TY_DICT, "rt_globals_dict()")
 	case .Exc_Class:
-		cls := intern_get(nodes[n.a].a)
+		cls := em_exc_cname(intern_get(nodes[n.a].a))
 		res: string
 		if len(args) == 0 {
 			res = em_temp(TY_VALUE, fmt.tprintf("rt_exc_make(&rt_exc_%s, 0, NULL)", cls))
@@ -4437,7 +4444,7 @@ em_handlers :: proc(hs: []u32, k: int, id: int) {
 	te := nodes[h.a]
 	cond: string
 	if te.kind == .Name && te.b != 0 && symbols[te.b].kind == .Builtin && symbols[te.b].builtin == .Exc_Class {
-		cond = fmt.tprintf("rt_exc_match(ex%d, &rt_exc_%s)", id, intern_get(te.a))
+		cond = fmt.tprintf("rt_exc_match(ex%d, &rt_exc_%s)", id, em_exc_cname(intern_get(te.a)))
 	} else {
 		v := em_lower(h.a)
 		cond = fmt.tprintf("rt_exc_match_val(ex%d, %s)", id, em_box(v, te.type))
@@ -5144,7 +5151,7 @@ emc_decl_class :: proc(cid: u32) {
 			} else if b.native {
 				parts[k] = fmt.tprintf("&%s", intern_get(b.name))
 			} else {
-				parts[k] = fmt.tprintf("&rt_exc_%s", intern_get(b.name))
+				parts[k] = fmt.tprintf("&rt_exc_%s", em_exc_cname(intern_get(b.name)))
 			}
 		}
 		em_ln("static rt_class *const cls_", cls, "_bases[] = { ", strings.join(parts, ", ", context.temp_allocator), " };")
@@ -5756,7 +5763,7 @@ emc_isinstance_classes :: proc(t: u32, xv: string, sb: ^strings.Builder) {
 				if strings.builder_len(sb^) > 0 {
 					strings.write_string(sb, " || ")
 				}
-				strings.write_string(sb, fmt.tprintf("rt_val_isinstance_class(%s, &rt_exc_%s)", xv, intern_get(nodes[m].a)))
+				strings.write_string(sb, fmt.tprintf("rt_val_isinstance_class(%s, &rt_exc_%s)", xv, em_exc_cname(intern_get(nodes[m].a))))
 			}
 			continue
 		}
