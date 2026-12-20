@@ -195,6 +195,15 @@ ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getatt
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
 ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed getattr/__dict__
+ld_deferred_globals:     [dynamic]Ld_Def_Global
+ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
+
+Ld_Def_Global :: struct {
+	mi:      int,
+	name:    u32,
+	expr:    u32,
+	scanned: bool,
+}
 
 Ld_Attr_Key :: struct {
 	mi:   int,
@@ -2981,6 +2990,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_mods := len(ld_modules)
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
+	saved_def_globals := len(ld_deferred_globals)
 	saved_user_refl := ld_user_computed_refl
 	saved_lib_refl := ld_lib_computed_refl
 	saved_chains := len(ld_attr_chains)
@@ -3090,6 +3100,16 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		for k in drop_mga {
 			delete_key(&ld_mod_getattr_fn, k)
+		}
+		resize(&ld_deferred_globals, saved_def_globals)
+		drop_dg := make([dynamic]u64, 0, 8, context.temp_allocator)
+		for k in ld_deferred_global_set {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_dg, k)
+			}
+		}
+		for k in drop_dg {
+			delete_key(&ld_deferred_global_set, k)
 		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
@@ -3438,6 +3458,62 @@ ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
 	return true
 }
 
+// Returns true if `deco` is a known side-effect-free stdlib method wrapper decorator
+// (`contextlib.contextmanager`/`asynccontextmanager`, `functools.lru_cache`/`cache`/`cached_property`)
+// that wraps a function at class creation time without calling its body.
+ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32) -> bool {
+	dn := nodes[deco]
+	// Handle decorator factory calls like `@lru_cache(maxsize=128)` -> inspect callee `dn.a`.
+	if dn.kind == .Call {
+		dn = nodes[dn.a]
+	}
+	if dn.kind == .Name {
+		if ld_modules[mi].defined[dn.a] {
+			return false
+		}
+		for st in ld_modules[mi].sites {
+			if site, known := ld_sites[st]; known {
+				for b in site.binds {
+					if b.kind == .Attr && b.name == dn.a && b.target >= 0 && b.target < len(ld_modules) {
+						mt := ld_modules[b.target].name_text
+						at := intern_get(b.attr)
+						if mt == "contextlib" && (at == "asynccontextmanager" || at == "contextmanager") {
+							return true
+						}
+						if mt == "functools" && (at == "lru_cache" || at == "cache" || at == "cached_property") {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	if dn.kind == .Attribute && nodes[dn.a].kind == .Name {
+		base_name := nodes[dn.a].a
+		at := intern_get(dn.b)
+		if ld_modules[mi].defined[base_name] {
+			return false
+		}
+		for st in ld_modules[mi].sites {
+			if site, known := ld_sites[st]; known {
+				for b in site.binds {
+					if b.kind == .Alias && b.name == base_name && b.target >= 0 && b.target < len(ld_modules) {
+						mt := ld_modules[b.target].name_text
+						if mt == "contextlib" && (at == "asynccontextmanager" || at == "contextmanager") {
+							return true
+						}
+						if mt == "functools" && (at == "lru_cache" || at == "cache" || at == "cached_property") {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Scans a non-opaque runtime class body (`__canopy_cbodyN_K(__canopy_nsN)`), deferring lifted method bodies
 // until their attribute name (or dunder/protocol/reflection) becomes reachable in `ld_fixpoint`.
 ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
@@ -3479,6 +3555,7 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 				kname_id := nodes[kname].a
 				matched_rhs := false
 				rhs2 := nodes[s2.b]
+				scan_deco_expr: u32 = 0
 				if rhs2.kind == .Name && rhs2.a == vname {
 					matched_rhs = true
 				} else if rhs2.kind == .Call && rhs2.c == 0 && len(list_get(rhs2.b)) == 1 &&
@@ -3489,6 +3566,10 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 						if (ct == "classmethod" || ct == "staticmethod" || ct == "property") && !ld_modules[ctx.mi].defined[cal.a] {
 							matched_rhs = true
 						}
+					}
+					if !matched_rhs && ld_is_safe_meth_wrapper(ctx.mi, rhs2.a) {
+						matched_rhs = true
+						scan_deco_expr = rhs2.a
 					} else if cal.kind == .Attribute {
 						at := intern_get(cal.b)
 						if (at == "setter" || at == "getter" || at == "deleter") &&
@@ -3507,6 +3588,9 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 					ld_scan_expr(cargs[1])
 					ld_scan_expr(cargs[2])
 					ld_scan_expr(cargs[3])
+					if scan_deco_expr != 0 {
+						ld_scan_expr(scan_deco_expr)
+					}
 					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = kname_id
 					si += 1
 					continue
@@ -3928,6 +4012,19 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 ld_fixpoint :: proc() {
 	for {
 		changed := false
+		for i := 0; i < len(ld_deferred_globals); i += 1 {
+			dg := &ld_deferred_globals[i]
+			if dg.scanned {
+				continue
+			}
+			if ld_all_reachable || ld_globals_mods[dg.mi] || ld_mod_escaped(dg.mi) || ld_mod_ref(dg.mi, dg.name, 0) {
+				dg.scanned = true
+				saved_source, saved_path, saved_cur := ld_enter(dg.mi)
+				ld_scan_expr(dg.expr)
+				ld_leave(saved_source, saved_path, saved_cur)
+				changed = true
+			}
+		}
 		if par_worker_count() > 1 {
 			batch := make([dynamic]int, 0, 32, context.temp_allocator)
 			for i := 0; i < len(ld_funcs); i += 1 {
@@ -4478,6 +4575,55 @@ ld_scan_stmts :: proc(ctx: Ld_Ctx, ref: u32) {
 	}
 }
 
+// Returns true if `e` is a side-effect-free container/literal expression whose only Name
+// references are earlier top-level `def` functions of module `mi` (cannot raise at import time).
+ld_is_pure_container_expr :: proc(mi: int, e: u32, pos: u32) -> bool {
+	if e == 0 {
+		return false
+	}
+	nd := nodes[e]
+	#partial switch nd.kind {
+	case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit:
+		return true
+	case .Name:
+		// Only allow earlier top-level `def` in the same module (guaranteed bound before `pos`).
+		for f in ld_funcs {
+			if f.mi == mi && f.cls == 0 && f.name == nd.a && nodes[f.node].pos < pos {
+				return true
+			}
+		}
+		return false
+	case .Tuple_Display, .List_Display:
+		for item in list_get(nd.a) {
+			if !ld_is_pure_container_expr(mi, item, pos) {
+				return false
+			}
+		}
+		return true
+	case .Dict_Display:
+		items := list_get(nd.a)
+		for i := 0; i + 1 < len(items); i += 2 {
+			kn := nodes[items[i]]
+			if kn.kind != .Str_Lit && kn.kind != .Int_Lit && kn.kind != .Bool_Lit && kn.kind != .None_Lit {
+				return false
+			}
+			if !ld_is_pure_container_expr(mi, items[i + 1], pos) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+ld_is_pure_dict_key :: proc(e: u32) -> bool {
+	if e == 0 {
+		return false
+	}
+	k := nodes[e].kind
+	return k == .Str_Lit || k == .Int_Lit || k == .Bool_Lit || k == .None_Lit
+}
+
 ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 	nd := nodes[s]
 	inner := ctx
@@ -4561,6 +4707,28 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				ld_scan_expr(cargs[3])
 				ld_mod_getattr_fn[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = true
 				return
+			}
+		}
+		// Defer pure module-level container globals (e.g. `shutil._ARCHIVE_FORMATS = {'tar': (_make_tarball, ...)}`)
+		// and their constant-key subscript updates until the global is referenced.
+		if ctx.func == 0 && ctx.mi > 0 && nd.c == 0 && !ld_globals_mods[ctx.mi] && !ld_modules[ctx.mi].self_replaced {
+			if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) != "__all__" && !ck_is_dunder(nodes[nd.a].a) {
+				rhs_k := nodes[nd.b].kind
+				if (rhs_k == .Dict_Display || rhs_k == .List_Display || rhs_k == .Tuple_Display) &&
+				   ld_is_pure_container_expr(ctx.mi, nd.b, nd.pos) {
+					gname := nodes[nd.a].a
+					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = gname, expr = nd.b})
+					ld_deferred_global_set[ld_ref_key(ctx.mi, gname)] = true
+					return
+				}
+			} else if nodes[nd.a].kind == .Subscript && nodes[nodes[nd.a].a].kind == .Name {
+				gname := nodes[nodes[nd.a].a].a
+				if ld_deferred_global_set[ld_ref_key(ctx.mi, gname)] &&
+				   ld_is_pure_dict_key(nodes[nd.a].b) &&
+				   ld_is_pure_container_expr(ctx.mi, nd.b, nd.pos) {
+					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = gname, expr = nd.b})
+					return
+				}
 			}
 		}
 		ld_scan_expr(nd.a, false)
@@ -8010,6 +8178,8 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_rt_meth_name)
 	clear(&ld_mod_getattr_fn)
 	clear(&ld_attr_prefixes)
+	clear(&ld_deferred_globals)
+	clear(&ld_deferred_global_set)
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
 	ld_needs_rewrite = false
