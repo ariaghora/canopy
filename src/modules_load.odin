@@ -4133,6 +4133,14 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			cn = intern_get(callee.b)
 			is_dyn_imp = cn == "import_module" || cn == "__import__"
 		}
+		if callee.kind == .Attribute && cn == "get" &&
+		   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "modules" &&
+		   len(args) >= 1 && nodes[args[0]].kind == .Str_Lit {
+			resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[args[0]].a))
+			if resolved != "" {
+				append(&ld_escaped_mod_names, Ld_Esc_Name{mi = cur, name = resolved})
+			}
+		}
 		if is_dyn_imp {
 			if len(args) > 0 && nodes[args[0]].kind == .Str_Lit {
 				resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[args[0]].a))
