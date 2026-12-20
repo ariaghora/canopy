@@ -1405,7 +1405,7 @@ em_is_val :: proc(t: Type_Id) -> bool {
 // Operands of these static types make an operator dynamic (the checker's ck_is_dyn).
 em_is_dyn :: proc(t: Type_Id) -> bool {
 	#partial switch types[t].kind {
-	case .Value, .List, .Dict, .Tuple, .Instance:
+	case .Value, .List, .Dict, .Tuple, .Instance, .Class_Obj:
 		return true
 	}
 	return false

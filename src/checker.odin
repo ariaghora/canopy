@@ -5111,7 +5111,7 @@ ck_expr :: proc(n: u32, cond: bool) -> Type_Id {
 	case .Bool_Op:
 		ty = ck_bool_op(n, nd, cond)
 	case .Compare:
-		ty = ck_compare(nd)
+		ty = ck_compare(nd, cond)
 	case .If_Exp:
 		ck_cond(nd.a)
 		entry := ck_flow_clone(ck_flow) if have_walrus else Ck_Flow{}
@@ -5730,7 +5730,29 @@ ck_cmp_view_ok :: proc(ops: []u32, k: int) -> bool {
 	return true
 }
 
-ck_compare :: proc(nd: Node) -> Type_Id {
+ck_is_rich_operand :: proc(t: Type_Id) -> bool {
+	#partial switch types[t].kind {
+	case .Value, .Instance, .Class_Obj:
+		return true
+	}
+	return false
+}
+
+ck_can_richcmp :: proc(op: Op, a, b: Type_Id) -> bool {
+	#partial switch op {
+	case .Eq, .Ne:
+		return ck_is_rich_operand(a) || ck_is_rich_operand(b)
+	case .Lt, .Le, .Gt, .Ge:
+		if ck_is_rich_operand(a) || ck_is_rich_operand(b) {
+			return true
+		}
+		ak, bk := types[a].kind, types[b].kind
+		return (ak == .List && bk == .List) || (ak == .Tuple && bk == .Tuple)
+	}
+	return false
+}
+
+ck_compare :: proc(nd: Node, cond: bool) -> Type_Id {
 	ops := list_get(nd.b)
 	prev_node := nd.a
 	prev := ck_expr_view(nd.a, ck_cmp_view_ok(ops, 0))
@@ -5745,11 +5767,8 @@ ck_compare :: proc(nd: Node) -> Type_Id {
 		}
 		if prev != TY_INVALID && cur != TY_INVALID {
 			ck_compare_link(nd, op, prev_node, prev, rhs, cur)
-			if pybridge_enabled && (ck_is_dyn(prev) || ck_is_dyn(cur)) {
-				#partial switch op {
-				case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
-					rich_dyn = true
-				}
+			if !cond && ck_can_richcmp(op, prev, cur) {
+				rich_dyn = true
 			}
 		}
 		prev = cur

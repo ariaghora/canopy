@@ -7050,20 +7050,20 @@ static rt_val ev_apply_augop(EvOp op, rt_val lhs, rt_val rhs)
     return res;
 }
 
-static rt_bool ev_apply_cmp(EvOp op, rt_val a, rt_val b)
+static rt_val ev_apply_cmp(EvOp op, rt_val a, rt_val b)
 {
     switch (op) {
-    case EV_OP_EQ:    return rt_veq(a, b);
-    case EV_OP_NE:    return rt_vne(a, b);
-    case EV_OP_LT:    return rt_vlt(a, b);
-    case EV_OP_LE:    return rt_vle(a, b);
-    case EV_OP_GT:    return rt_vgt(a, b);
-    case EV_OP_GE:    return rt_vge(a, b);
-    case EV_OP_IN:    return rt_val_contains(b, a);
-    case EV_OP_NOTIN: return !rt_val_contains(b, a);
-    case EV_OP_IS:    return rt_val_is(a, b);
-    case EV_OP_ISNOT: return !rt_val_is(a, b);
-    default:          return false;
+    case EV_OP_EQ:    return rt_val_richcmp(RT_PYCMP_EQ, a, b);
+    case EV_OP_NE:    return rt_val_richcmp(RT_PYCMP_NE, a, b);
+    case EV_OP_LT:    return rt_val_richcmp(RT_PYCMP_LT, a, b);
+    case EV_OP_LE:    return rt_val_richcmp(RT_PYCMP_LE, a, b);
+    case EV_OP_GT:    return rt_val_richcmp(RT_PYCMP_GT, a, b);
+    case EV_OP_GE:    return rt_val_richcmp(RT_PYCMP_GE, a, b);
+    case EV_OP_IN:    return rt_val_bool(rt_val_contains(b, a));
+    case EV_OP_NOTIN: return rt_val_bool(!rt_val_contains(b, a));
+    case EV_OP_IS:    return rt_val_bool(rt_val_is(a, b));
+    case EV_OP_ISNOT: return rt_val_bool(!rt_val_is(a, b));
+    default:          return rt_val_bool(false);
     }
 }
 
@@ -7723,12 +7723,14 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
     }
     case EV_N_COMPARE: {
         rt_val lhs = ev_eval_expr(F, n->u.cmp.left);
+        rt_val res = rt_val_bool(true);
         for (int i = 0; i < n->u.cmp.len; i++) {
             rt_val rhs = ev_eval_expr(F, n->u.cmp.comparators[i]);
-            if (!ev_apply_cmp(n->u.cmp.ops[i], lhs, rhs)) return rt_val_bool(false);
+            res = ev_apply_cmp(n->u.cmp.ops[i], lhs, rhs);
+            if (i + 1 < n->u.cmp.len && !rt_vtruthy(res)) return res;
             lhs = rhs;
         }
-        return rt_val_bool(true);
+        return res;
     }
     case EV_N_IFEXP:
         return rt_vtruthy(ev_eval_expr(F, n->u.ifexp.cond))
@@ -9911,7 +9913,7 @@ static int ev_bc_run(EvGenObj *G, int *mode_io, rt_val *sent_io, rt_val *out)
         case EV_OP_CMP: {
             rt_val b = ev_gen_pop(G);
             rt_val a = ev_gen_pop(G);
-            ev_gen_push(G, rt_val_bool(ev_apply_cmp((EvOp)ins.arg, a, b) != 0));
+            ev_gen_push(G, ev_apply_cmp((EvOp)ins.arg, a, b));
             break;
         }
         case EV_OP_GETATTR: {

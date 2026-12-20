@@ -1319,7 +1319,7 @@ rt_val rt_val_neg(rt_val a);  rt_val rt_val_pos(rt_val a);  rt_val rt_val_invert
 rt_bool rt_val_eq(rt_val a, rt_val b);  rt_bool rt_val_ne(rt_val a, rt_val b);
 rt_bool rt_val_lt(rt_val a, rt_val b);  rt_bool rt_val_le(rt_val a, rt_val b);
 rt_bool rt_val_gt(rt_val a, rt_val b);  rt_bool rt_val_ge(rt_val a, rt_val b);      /* TypeError: '<' not supported between instances of 'int' and 'str' */
-rt_val rt_val_richcmp(int op, rt_val a, rt_val b);                                  /* op: 0=EQ, 1=NE, 2=LT, 3=LE, 4=GT, 5=GE; returns ndarray or bool */
+rt_val rt_val_richcmp(int op, rt_val a, rt_val b);                                  /* op: 0=EQ, 1=NE, 2=LT, 3=LE, 4=GT, 5=GE; returns rich comparison result (may be non-bool) */
 rt_bool rt_val_truthy(rt_val a);
 static inline rt_val rt_vadd(rt_val a, rt_val b) { return rt_val_both_int(a, b) ? rt_val_int(rt_val_i48(a) + rt_val_i48(b)) : rt_val_add(a, b); }
 static inline rt_val rt_vappend(rt_val a, rt_val b) { return rt_val_both_int(a, b) ? rt_val_int(rt_val_i48(a) + rt_val_i48(b)) : rt_val_append(a, b); }

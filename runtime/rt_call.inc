@@ -670,7 +670,9 @@ rt_bool rt_obj_cmp(const char *m, const char *rm, rt_val a, rt_val b, rt_val *ou
 
 rt_bool rt_obj_cmp_nm(const rt_name *m, const rt_name *rm, rt_val a, rt_val b, rt_val *out)
 {
-    bool b_first = rt_val_is_obj(a) && rt_val_is_obj(b) && rt_val_obj_ptr(a)->cls != rt_val_obj_ptr(b)->cls && rt_class_is_subclass(rt_val_obj_ptr(b)->cls, rt_val_obj_ptr(a)->cls);
+    rt_class *ca = rt_val_is_obj(a) ? rt_val_obj_ptr(a)->cls : (rt_val_is_class(a) && cls_live ? cls_meta(rt_val_class_ptr(a)) : NULL);
+    rt_class *cb = rt_val_is_obj(b) ? rt_val_obj_ptr(b)->cls : (rt_val_is_class(b) && cls_live ? cls_meta(rt_val_class_ptr(b)) : NULL);
+    bool b_first = ca && cb && ca != cb && rt_class_is_subclass(cb, ca);
     if (b_first && binop_try_nm(b, rm, a, out)) return true;
     if (binop_try_nm(a, m, b, out)) return true;
     if (!b_first && binop_try_nm(b, rm, a, out)) return true;

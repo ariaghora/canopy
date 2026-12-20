@@ -259,7 +259,7 @@ static rt_bool view_eq(rt_val a, rt_val b)
     return false;
 }
 
-#define RT_EQ_RARE ((1u << RT_T_OBJ) | (1u << RT_T_VIEW) | (1u << RT_T_BYTES) | (1u << RT_T_BYTEARRAY) | (1u << RT_T_MEMVIEW))
+#define RT_EQ_RARE ((1u << RT_T_OBJ) | (1u << RT_T_CLASS) | (1u << RT_T_VIEW) | (1u << RT_T_BYTES) | (1u << RT_T_BYTEARRAY) | (1u << RT_T_MEMVIEW))
 _Static_assert(RT_T_OBJ < 32 && RT_T_VIEW < 32 && RT_T_BYTES < 32 && RT_T_BYTEARRAY < 32 && RT_T_MEMVIEW < 32, "the tags of instances, views and bytes fit a 32-bit mask");
 
 /* The instance paths of the generic operations live in these helpers, which return the result (RT_T_DUMMY: no special method answered), so that
@@ -300,92 +300,106 @@ static rt_val obj_iadd_val(rt_val a, rt_val b)
     return r;
 }
 
-rt_bool rt_val_eq(rt_val a, rt_val b)
+static rt_val val_eq_val(rt_val a, rt_val b)
 {
-    if (IS_NUM(a) && IS_NUM(b)) return rt_num_cmp(a, b) == 0;
-    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->cmp_bool(RT_PYCMP_EQ, a, b);
+    if (IS_NUM(a) && IS_NUM(b)) return rt_val_bool(rt_num_cmp(a, b) == 0);
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->richcmp(RT_PYCMP_EQ, a, b);
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
-        return rt_complex_ops->eq(a, b);
+        return rt_val_bool(rt_complex_ops->eq(a, b));
     if (rt_val_tag(a) != rt_val_tag(b) || ((RT_EQ_RARE >> rt_val_tag(a)) & 1u)) {      /* the rare cases: different tags, instances (their __eq__), views */
-        if (rt_val_is_obj(a) || rt_val_is_obj(b)) {
+        if (rt_val_is_obj(a) || rt_val_is_obj(b) || rt_val_is_class(a) || rt_val_is_class(b)) {
             rt_val r = obj_cmp_val(rt_wk(RT_WK_EQ), rt_wk(RT_WK_EQ), a, b);
-            if (!rt_val_is_dummy(r)) return rt_val_truthy(r);
+            if (!rt_val_is_dummy(r)) return r;
         }
-        if (IS_NUM(a)) return false;
-        if (RT_BYTESLIKE_P(a) && RT_BYTESLIKE_P(b)) return rt_bytes_ops->eq(a, b);      /* bytes, bytearray and memoryview compare by content, across the three types */
-        if (rt_val_is_view(a) || rt_val_is_view(b)) return view_eq(a, b);
-        if (rt_val_tag(a) != rt_val_tag(b)) return false;
+        if (IS_NUM(a)) return rt_val_bool(false);
+        if (RT_BYTESLIKE_P(a) && RT_BYTESLIKE_P(b)) return rt_val_bool(rt_bytes_ops->eq(a, b));      /* bytes, bytearray and memoryview compare by content, across the three types */
+        if (rt_val_is_view(a) || rt_val_is_view(b)) return rt_val_bool(view_eq(a, b));
+        if (rt_val_tag(a) != rt_val_tag(b)) return rt_val_bool(false);
     }
     switch (rt_val_tag(a)) {
-    case RT_T_NONE: return true;
+    case RT_T_NONE: return rt_val_bool(true);
     case RT_T_STR: {
         const rt_str *sa = rt_val_str_ptr(a), *sb = rt_val_str_ptr(b);
-        if (sa == sb) return true;
-        if (sa->len != sb->len) return false;
+        if (sa == sb) return rt_val_bool(true);
+        if (sa->len != sb->len) return rt_val_bool(false);
         int64_t ha = ((const rt_str_box *)sa)->py_hash, hb = ((const rt_str_box *)sb)->py_hash;
-        if (ha != -1 && hb != -1 && ha != hb) return false;
-        return sa->len == 0 || memcmp(sa->p, sb->p, (size_t)sa->len) == 0;
+        if (ha != -1 && hb != -1 && ha != hb) return rt_val_bool(false);
+        return rt_val_bool(sa->len == 0 || memcmp(sa->p, sb->p, (size_t)sa->len) == 0);
     }
     case RT_T_LIST: {
-        if (rt_val_list_ptr(a) == rt_val_list_ptr(b)) return true;
-        if (rt_val_list_ptr(a)->len != rt_val_list_ptr(b)->len) return false;
+        if (rt_val_list_ptr(a) == rt_val_list_ptr(b)) return rt_val_bool(true);
+        if (rt_val_list_ptr(a)->len != rt_val_list_ptr(b)->len) return rt_val_bool(false);
         if (rt_val_list_ptr(a)->kind == RT_LIST_INT && rt_val_list_ptr(b)->kind == RT_LIST_INT)
-            return rt_val_list_ptr(a)->len == 0 || memcmp(rt_val_list_ptr(a)->u.i, rt_val_list_ptr(b)->u.i, (size_t)rt_val_list_ptr(a)->len * sizeof(rt_int)) == 0;
+            return rt_val_bool(rt_val_list_ptr(a)->len == 0 || memcmp(rt_val_list_ptr(a)->u.i, rt_val_list_ptr(b)->u.i, (size_t)rt_val_list_ptr(a)->len * sizeof(rt_int)) == 0);
         rt_enter();
         for (int64_t i = 0; i < rt_val_list_ptr(a)->len && i < rt_val_list_ptr(b)->len; i++) {
-            if (!rt_key_eq(rt_list_item(rt_val_list_ptr(a), i), rt_list_item(rt_val_list_ptr(b), i))) { rt_leave(); return false; }
+            if (!rt_key_eq(rt_list_item(rt_val_list_ptr(a), i), rt_list_item(rt_val_list_ptr(b), i))) { rt_leave(); return rt_val_bool(false); }
         }
         rt_leave();
-        return rt_val_list_ptr(a)->len == rt_val_list_ptr(b)->len;
+        return rt_val_bool(rt_val_list_ptr(a)->len == rt_val_list_ptr(b)->len);
     }
     case RT_T_TUPLE: {
         const rt_tuple *ta = rt_val_tuple_ptr(a), *tb = rt_val_tuple_ptr(b);
-        if (ta == tb) return true;
-        if (ta->len != tb->len) return false;
-        if (ta->py_hash != -1 && tb->py_hash != -1 && ta->py_hash != tb->py_hash) return false;
+        if (ta == tb) return rt_val_bool(true);
+        if (ta->len != tb->len) return rt_val_bool(false);
+        if (ta->py_hash != -1 && tb->py_hash != -1 && ta->py_hash != tb->py_hash) return rt_val_bool(false);
         rt_enter();
-        for (int64_t i = 0; i < ta->len; i++) if (!rt_key_eq(ta->items[i], tb->items[i])) { rt_leave(); return false; }
+        for (int64_t i = 0; i < ta->len; i++) if (!rt_key_eq(ta->items[i], tb->items[i])) { rt_leave(); return rt_val_bool(false); }
         rt_leave();
-        return true;
+        return rt_val_bool(true);
     }
     case RT_T_DICT: {
         const rt_dict *x = rt_val_dict_ptr(a), *y = rt_val_dict_ptr(b);
-        if (x == y) return true;
-        if (x->len != y->len) return false;
+        if (x == y) return rt_val_bool(true);
+        if (x->len != y->len) return rt_val_bool(false);
         rt_enter();
         for (int64_t i = 0; i < x->nent; i++) {
             const rt_dict_entry *e = &x->ent[i];
             if (rt_val_is_dummy(e->key)) continue;
             int64_t j = dict_find((rt_dict *)y, e->key, e->hash, NULL);
-            if (j < 0 || !rt_val_eq(e->value, y->ent[j].value)) { rt_leave(); return false; }
+            if (j < 0 || !rt_val_eq(e->value, y->ent[j].value)) { rt_leave(); return rt_val_bool(false); }
         }
         rt_leave();
-        return true;
+        return rt_val_bool(true);
     }
-    case RT_T_OBJ: return rt_val_obj_ptr(a) == rt_val_obj_ptr(b);
-    case RT_T_SET: return rt_set_ops->eq(rt_val_set_ptr(a), rt_val_set_ptr(b));
-    case RT_T_CLASS: return rt_val_class_ptr(a) == rt_val_class_ptr(b);
-    case RT_T_FUNC: return rt_val_func_ptr(a) == rt_val_func_ptr(b);
-    case RT_T_BOUND: return rt_val_bound_ptr(a) == rt_val_bound_ptr(b) || (rt_val_tag(rt_val_bound_ptr(a)->self) == rt_val_tag(rt_val_bound_ptr(b)->self) && val_ident(rt_val_bound_ptr(a)->self) == val_ident(rt_val_bound_ptr(b)->self) && val_ident(rt_val_bound_ptr(a)->fn) == val_ident(rt_val_bound_ptr(b)->fn));
+    case RT_T_OBJ: return rt_val_bool(rt_val_obj_ptr(a) == rt_val_obj_ptr(b));
+    case RT_T_SET: return rt_val_bool(rt_set_ops->eq(rt_val_set_ptr(a), rt_val_set_ptr(b)));
+    case RT_T_CLASS: return rt_val_bool(rt_val_class_ptr(a) == rt_val_class_ptr(b));
+    case RT_T_FUNC: return rt_val_bool(rt_val_func_ptr(a) == rt_val_func_ptr(b));
+    case RT_T_BOUND: return rt_val_bool(rt_val_bound_ptr(a) == rt_val_bound_ptr(b) || (rt_val_tag(rt_val_bound_ptr(a)->self) == rt_val_tag(rt_val_bound_ptr(b)->self) && val_ident(rt_val_bound_ptr(a)->self) == val_ident(rt_val_bound_ptr(b)->self) && val_ident(rt_val_bound_ptr(a)->fn) == val_ident(rt_val_bound_ptr(b)->fn)));
     case RT_T_RANGE: {
         const rt_range *x = rt_val_range_ptr(a), *y = rt_val_range_ptr(b);
-        if (x->big || y->big) return range_eq_big(x, y);
-        if (x->len != y->len) return false;
-        if (x->len == 0) return true;
-        return x->start == y->start && (x->len == 1 || x->step == y->step);
+        if (x->big || y->big) return rt_val_bool(range_eq_big(x, y));
+        if (x->len != y->len) return rt_val_bool(false);
+        if (x->len == 0) return rt_val_bool(true);
+        return rt_val_bool(x->start == y->start && (x->len == 1 || x->step == y->step));
     }
-    default: return false;
+    default: return rt_val_bool(false);
     }
+}
+
+static rt_val val_ne_val(rt_val a, rt_val b)
+{
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->richcmp(RT_PYCMP_NE, a, b);
+    if (rt_val_is_obj(a) || rt_val_is_obj(b) || rt_val_is_class(a) || rt_val_is_class(b)) {
+        rt_val r = obj_cmp_val(rt_wk(RT_WK_NE), rt_wk(RT_WK_NE), a, b);
+        if (!rt_val_is_dummy(r)) return r;
+    }
+    return rt_val_bool(!rt_val_eq(a, b));
+}
+
+rt_bool rt_val_eq(rt_val a, rt_val b)
+{
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->cmp_bool(RT_PYCMP_EQ, a, b);
+    rt_val r = val_eq_val(a, b);
+    return rt_val_is_bool(r) ? rt_val_i48(r) != 0 : rt_val_truthy(r);
 }
 
 rt_bool rt_val_ne(rt_val a, rt_val b)
 {
     if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->cmp_bool(RT_PYCMP_NE, a, b);
-    if (rt_val_is_obj(a) || rt_val_is_obj(b)) {
-        rt_val r = obj_cmp_val(rt_wk(RT_WK_NE), rt_wk(RT_WK_NE), a, b);
-        if (!rt_val_is_dummy(r)) return rt_val_truthy(r);
-    }
-    return !rt_val_eq(a, b);
+    rt_val r = val_ne_val(a, b);
+    return rt_val_is_bool(r) ? rt_val_i48(r) != 0 : rt_val_truthy(r);
 }
 
 enum { ORD_LT, ORD_LE, ORD_GT, ORD_GE };
@@ -395,7 +409,7 @@ static bool ord_ints(int64_t x, int64_t y, int op)
     switch (op) { case ORD_LT: return x < y; case ORD_LE: return x <= y; case ORD_GT: return x > y; default: return x >= y; }
 }
 
-static bool val_order(rt_val a, rt_val b, int op);
+static rt_val val_order_val(rt_val a, rt_val b, int op);
 
 bool view_setlike(rt_val v) { return rt_val_is_view(v) && rt_val_view_ptr(v)->kind != RT_VIEW_VALUES; }
 
@@ -428,62 +442,72 @@ static int view_order(rt_val a, rt_val b, int op)
     }
 }
 
-static bool seq_order(const rt_val *x, int64_t nx, const rt_val *y, int64_t ny, int op)
+static rt_val seq_order_val(const rt_val *x, int64_t nx, const rt_val *y, int64_t ny, int op)
 {
     int64_t i = 0;
     rt_enter();
-    while (i < nx && i < ny && rt_val_eq(x[i], y[i])) i++;
-    bool r = i >= nx || i >= ny ? ord_ints(nx, ny, op) : val_order(x[i], y[i], op);
+    while (i < nx && i < ny && rt_key_eq(x[i], y[i])) i++;
+    rt_val r = i >= nx || i >= ny ? rt_val_bool(ord_ints(nx, ny, op)) : val_order_val(x[i], y[i], op);
     rt_leave();
     return r;
 }
 
-static bool list_order(rt_list *x, rt_list *y, int op)
+static rt_val list_order_val(rt_list *x, rt_list *y, int op)
 {
     if (x->kind == RT_LIST_INT && y->kind == RT_LIST_INT) {
         int64_t nx = x->len, ny = y->len, i = 0;
         const rt_int *xi = x->u.i, *yi = y->u.i;
         while (i < nx && i < ny && xi[i] == yi[i]) i++;
-        return i >= nx || i >= ny ? ord_ints(nx, ny, op) : ord_ints(xi[i], yi[i], op);
+        return rt_val_bool(i >= nx || i >= ny ? ord_ints(nx, ny, op) : ord_ints(xi[i], yi[i], op));
     }
     int64_t i = 0;
     rt_enter();
-    while (i < x->len && i < y->len && rt_val_eq(rt_list_item(x, i), rt_list_item(y, i))) i++;
-    bool r = i >= x->len || i >= y->len ? ord_ints(x->len, y->len, op) : val_order(rt_list_item(x, i), rt_list_item(y, i), op);
+    while (i < x->len && i < y->len && rt_key_eq(rt_list_item(x, i), rt_list_item(y, i))) i++;
+    rt_val r = i >= x->len || i >= y->len ? rt_val_bool(ord_ints(x->len, y->len, op)) : val_order_val(rt_list_item(x, i), rt_list_item(y, i), op);
     rt_leave();
     return r;
 }
 
-static bool val_order(rt_val a, rt_val b, int op)
+static rt_val val_order_val(rt_val a, rt_val b, int op)
 {
     static const char *const syms[] = { "<", "<=", ">", ">=" };
     if (IS_NUM(a) && IS_NUM(b)) {
         int c = rt_num_cmp(a, b);
-        if (c == 2) return false;
-        return ord_ints(c, 0, op);
+        if (c == 2) return rt_val_bool(false);
+        return rt_val_bool(ord_ints(c, 0, op));
     }
     if (rt_val_tag(a) == rt_val_tag(b)) {
-        if (rt_val_is_str(a)) return ord_ints(rt_str_cmp(*rt_val_str_ptr(a), *rt_val_str_ptr(b)), 0, op);
-        if (rt_val_is_list(a)) return list_order(rt_val_list_ptr(a), rt_val_list_ptr(b), op);
-        if (rt_val_is_tuple(a)) return seq_order(rt_val_tuple_ptr(a)->items, rt_val_tuple_ptr(a)->len, rt_val_tuple_ptr(b)->items, rt_val_tuple_ptr(b)->len, op);
-        if (rt_val_is_set(a)) return rt_set_ops->order(rt_val_set_ptr(a), rt_val_set_ptr(b), op);
+        if (rt_val_is_str(a)) return rt_val_bool(ord_ints(rt_str_cmp(*rt_val_str_ptr(a), *rt_val_str_ptr(b)), 0, op));
+        if (rt_val_is_list(a)) return list_order_val(rt_val_list_ptr(a), rt_val_list_ptr(b), op);
+        if (rt_val_is_tuple(a)) return seq_order_val(rt_val_tuple_ptr(a)->items, rt_val_tuple_ptr(a)->len, rt_val_tuple_ptr(b)->items, rt_val_tuple_ptr(b)->len, op);
+        if (rt_val_is_set(a)) return rt_val_bool(rt_set_ops->order(rt_val_set_ptr(a), rt_val_set_ptr(b), op));
     }
-    if (RT_BYTES_P(a) && RT_BYTES_P(b)) return ord_ints(rt_bytes_ops->cmp(a, b), 0, op);     /* bytes and bytearray order by content; a memoryview is unordered */
+    if (RT_BYTES_P(a) && RT_BYTES_P(b)) return rt_val_bool(ord_ints(rt_bytes_ops->cmp(a, b), 0, op));     /* bytes and bytearray order by content; a memoryview is unordered */
     if (rt_val_is_view(a) || rt_val_is_view(b)) {
         int r = view_order(a, b, op);
-        if (r >= 0) return r;
+        if (r >= 0) return rt_val_bool(r != 0);
     }
+    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) {
+        static const int py_ops[] = { RT_PYCMP_LT, RT_PYCMP_LE, RT_PYCMP_GT, RT_PYCMP_GE };
+        return rt_pybridge_ops->richcmp(py_ops[op], a, b);
+    }
+    if (rt_val_is_obj(a) || rt_val_is_obj(b) || rt_val_is_class(a) || rt_val_is_class(b)) {
+        static const int names[] = { RT_WK_LT, RT_WK_LE, RT_WK_GT, RT_WK_GE };
+        static const int reflected[] = { RT_WK_GT, RT_WK_GE, RT_WK_LT, RT_WK_LE };
+        rt_val r = obj_cmp_val(rt_wk(names[op]), rt_wk(reflected[op]), a, b);
+        if (!rt_val_is_dummy(r)) return r;
+    }
+    rt_fail_fmt("TypeError", "'%s' not supported between instances of '%s' and '%s'", syms[op], tag_name(a), tag_name(b));
+}
+
+static bool val_order(rt_val a, rt_val b, int op)
+{
     if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) {
         static const int py_ops[] = { RT_PYCMP_LT, RT_PYCMP_LE, RT_PYCMP_GT, RT_PYCMP_GE };
         return rt_pybridge_ops->cmp_bool(py_ops[op], a, b);
     }
-    if (rt_val_is_obj(a) || rt_val_is_obj(b)) {
-        static const int names[] = { RT_WK_LT, RT_WK_LE, RT_WK_GT, RT_WK_GE };
-        static const int reflected[] = { RT_WK_GT, RT_WK_GE, RT_WK_LT, RT_WK_LE };
-        rt_val r = obj_cmp_val(rt_wk(names[op]), rt_wk(reflected[op]), a, b);
-        if (!rt_val_is_dummy(r)) return rt_val_truthy(r);
-    }
-    rt_fail_fmt("TypeError", "'%s' not supported between instances of '%s' and '%s'", syms[op], tag_name(a), tag_name(b));
+    rt_val r = val_order_val(a, b, op);
+    return rt_val_is_bool(r) ? rt_val_i48(r) != 0 : rt_val_truthy(r);
 }
 
 rt_bool rt_val_lt(rt_val a, rt_val b) { return val_order(a, b, ORD_LT); }
@@ -493,14 +517,13 @@ rt_bool rt_val_ge(rt_val a, rt_val b) { return val_order(a, b, ORD_GE); }
 
 rt_val rt_val_richcmp(int op, rt_val a, rt_val b)
 {
-    if ((rt_val_is_pyobj(a) || rt_val_is_pyobj(b)) && rt_pybridge_ops) return rt_pybridge_ops->richcmp(op, a, b);
     switch (op) {
-    case RT_PYCMP_EQ: return rt_val_bool(rt_val_eq(a, b));
-    case RT_PYCMP_NE: return rt_val_bool(rt_val_ne(a, b));
-    case RT_PYCMP_LT: return rt_val_bool(rt_val_lt(a, b));
-    case RT_PYCMP_LE: return rt_val_bool(rt_val_le(a, b));
-    case RT_PYCMP_GT: return rt_val_bool(rt_val_gt(a, b));
-    default: return rt_val_bool(rt_val_ge(a, b));
+    case RT_PYCMP_EQ: return val_eq_val(a, b);
+    case RT_PYCMP_NE: return val_ne_val(a, b);
+    case RT_PYCMP_LT: return val_order_val(a, b, ORD_LT);
+    case RT_PYCMP_LE: return val_order_val(a, b, ORD_LE);
+    case RT_PYCMP_GT: return val_order_val(a, b, ORD_GT);
+    default: return val_order_val(a, b, ORD_GE);
     }
 }
 
