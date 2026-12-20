@@ -336,27 +336,22 @@ static rt_class ft_kw_cls = {
 
 /* ---------- partial(func, /, *args, **keywords) ---------- */
 
+/* Dedicated thread-local cycle guard for partial.__repr__ (independent of rt_val_repr()'s
+ * own repr_n = 0 reset so recursive rt_val_repr() calls inside partial.__repr__ detect cycles). */
+static _Thread_local const void *ft_repr_stack[64];
+static _Thread_local int ft_repr_len;
+
 static bool ft_repr_enter(const void *p)
 {
-    rt_thread_state *ts = rt_tls_get();
-    for (int i = 0; i < ts->repr_len; i++) if (ts->repr_stack[i] == p) return false;
-    if (ts->repr_len >= ts->repr_cap) {
-        int nc = ts->repr_cap ? ts->repr_cap * 2 : 32;
-        if (nc > RT_NEST_LIMIT + 16) nc = RT_NEST_LIMIT + 16;
-        if (ts->repr_len >= nc) rt_recursion_fail();
-        const void **ns = (const void **)realloc(ts->repr_stack, (size_t)nc * sizeof *ns);
-        if (!ns) rt_fail("MemoryError", "");
-        ts->repr_stack = ns;
-        ts->repr_cap = nc;
-    }
-    ts->repr_stack[ts->repr_len++] = p;
+    for (int i = 0; i < ft_repr_len; i++) if (ft_repr_stack[i] == p) return false;
+    if (ft_repr_len >= 64) rt_recursion_fail();
+    ft_repr_stack[ft_repr_len++] = p;
     return true;
 }
 
 static void ft_repr_leave(void)
 {
-    rt_thread_state *ts = rt_tls_get();
-    if (ts->repr_len > 0) ts->repr_len--;
+    if (ft_repr_len > 0) ft_repr_len--;
 }
 
 static rt_partial_obj *ft_partial_self(rt_val v, const char *meth)
@@ -618,37 +613,47 @@ static rt_val ft_partial_repr(rt_val *a, int64_t n)
         return rt_val_str(sb_take(mark));
     }
 
-    size_t mark = g_sb.len;
-    sb_put(mod_s.p, (size_t)mod_s.len);
-    sb_putc('.');
-    sb_put(qn_s.p, (size_t)qn_s.len);
-    sb_putc('(');
+    volatile size_t mark = g_sb.len;
+    rt_try t;
+    rt_try_push(&t);
+    if (RT_SETJMP(t.jb) == 0) {
+        sb_put(mod_s.p, (size_t)mod_s.len);
+        sb_putc('.');
+        sb_put(qn_s.p, (size_t)qn_s.len);
+        sb_putc('(');
 
-    rt_str fn_r = rt_val_repr(p->fn);
-    sb_put(fn_r.p, (size_t)fn_r.len);
+        rt_str fn_r = rt_val_repr(p->fn);
+        sb_put(fn_r.p, (size_t)fn_r.len);
 
-    rt_tuple *pargs = rt_val_tuple_ptr(p->args);
-    for (int64_t i = 0; i < pargs->len; i++) {
-        rt_str ar = rt_val_repr(pargs->items[i]);
-        sb_puts(", ");
-        sb_put(ar.p, (size_t)ar.len);
+        rt_tuple *pargs = rt_val_tuple_ptr(p->args);
+        for (int64_t i = 0; i < pargs->len; i++) {
+            rt_str ar = rt_val_repr(pargs->items[i]);
+            sb_puts(", ");
+            sb_put(ar.p, (size_t)ar.len);
+        }
+
+        rt_dict *pkw = rt_val_dict_ptr(p->kw);
+        for (int64_t i = 0; i < pkw->nent; i++) {
+            const rt_dict_entry *e = &pkw->ent[i];
+            if (rt_val_is_dummy(e->key)) continue;
+            rt_str ks = rt_val_to_str(e->key);
+            rt_str vr = rt_val_repr(e->value);
+            sb_puts(", ");
+            sb_put(ks.p, (size_t)ks.len);
+            sb_putc('=');
+            sb_put(vr.p, (size_t)vr.len);
+        }
+
+        sb_putc(')');
+        rt_try_pop(&t);
+        ft_repr_leave();
+        return rt_val_str(sb_take(mark));
+    } else {
+        rt_val exc = rt_try_caught(&t);
+        g_sb.len = mark;
+        ft_repr_leave();
+        rt_raise_again(exc);
     }
-
-    rt_dict *pkw = rt_val_dict_ptr(p->kw);
-    for (int64_t i = 0; i < pkw->nent; i++) {
-        const rt_dict_entry *e = &pkw->ent[i];
-        if (rt_val_is_dummy(e->key)) continue;
-        rt_str ks = rt_val_to_str(e->key);
-        rt_str vr = rt_val_repr(e->value);
-        sb_puts(", ");
-        sb_put(ks.p, (size_t)ks.len);
-        sb_putc('=');
-        sb_put(vr.p, (size_t)vr.len);
-    }
-
-    sb_putc(')');
-    ft_repr_leave();
-    return rt_val_str(sb_take(mark));
 }
 
 static rt_val ft_partial_reduce(rt_val *a, int64_t n)
