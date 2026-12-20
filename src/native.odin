@@ -796,7 +796,7 @@ SYS_NATIVE_ATTRS := [?]string {
 	"settrace", "gettrace", "setprofile", "getprofile", "_settraceallthreads", "_setprofileallthreads",
 	"get_asyncgen_hooks", "set_asyncgen_hooks", "is_finalizing",
 	"meta_path", "path", "path_hooks", "path_importer_cache", "dont_write_bytecode", "pycache_prefix", "_stdlib_dir",
-	"_xoptions",
+	"_xoptions", "_framework",
 }
 
 // The attribute names of the objects sys hands out (sys.implementation.name, sys._getframe().f_locals): known attribute names for a Value receiver.

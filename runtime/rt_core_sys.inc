@@ -473,6 +473,7 @@ static void nm_build_sys(rt_obj *m)
     nm_set(m, "pycache_prefix", rt_val_none());
     nm_set(m, "_stdlib_dir", rt_val_none());
     nm_set(m, "_xoptions", rt_val_dict(rt_dict_new()));
+    nm_set(m, "_framework", sys_cstr(""));
     if (rt_io_std_stream_hook) {
         rt_val s0 = rt_io_std_stream_hook(0);
         rt_val s1 = rt_io_std_stream_hook(1);
