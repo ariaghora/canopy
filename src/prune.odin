@@ -2532,6 +2532,35 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 	}
 	// 6. Call through a Value (closure, bound method, class object, callable object)
 	if nd.builtin == .None && Method(nd.d) == .Call_Value {
+		// Handle slot-wrapped `_collections_abc._check_methods(C, *lit_methods)` cleanly
+		// without triggering `computed_read_refl` via `pr_mark_tmpl_dyn`.
+		if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+			if tis, is_slot := st.slot_tmpls_of_sym[nodes[nd.a].b]; is_slot && len(tis) == 1 {
+				di := ck_tmpls[tis[0]].dyn_inst
+				if di >= 0 && pr_is_lib_check_methods(di) {
+					args := list_get(nd.b)
+					all_lit := nd.c == 0 && len(args) >= 1
+					if all_lit {
+						for k := 1; k < len(args); k += 1 {
+							if nodes[args[k]].kind != .Str_Lit {
+								all_lit = false
+								break
+							}
+						}
+					}
+					pr_mark_inst(st, di)
+					if all_lit {
+						for k := 1; k < len(args); k += 1 {
+							pr_mark_global_attr(st, nodes[args[k]].a)
+						}
+					} else {
+						pr_mark_computed_read_refl(st)
+					}
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
+			}
+		}
 		pr_check_metaclass_call(st, nd)
 		pr_scan_expr(st, nd.a, false)
 		pr_scan_call_args_typed(st, nd, nil, 0)
@@ -2711,10 +2740,18 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 	// 11. All other builtins (len, isinstance, sorted, closure, etc.)
 	// `__canopy_mod_set(__canopy_m, "name", val)` only populates a module dict;
 	// registering `_collections_abc._check_methods` there is not a dynamic non-literal call.
-	if nd.builtin == .Misc_Fn && nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "__canopy_mod_set" {
+	if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "__canopy_mod_set" {
 		args := list_get(nd.b)
-		if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 && symbols[nodes[args[2]].b].kind == .Func {
-			ti := emf_tmpl_of_sym(nodes[args[2]].b)
+		if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 {
+			sym2 := symbols[nodes[args[2]].b]
+			ti := -1
+			if sym2.kind == .Func {
+				ti = emf_tmpl_of_sym(nodes[args[2]].b)
+			} else if sym2.kind == .Global {
+				if tis, is_slot := st.slot_tmpls_of_sym[nodes[args[2]].b]; is_slot && len(tis) == 1 {
+					ti = tis[0]
+				}
+			}
 			if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 && pr_is_lib_check_methods(ck_tmpls[ti].dyn_inst) {
 				pr_scan_expr(st, args[0], false)
 				pr_scan_expr(st, args[1], false)
