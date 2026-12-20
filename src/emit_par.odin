@@ -330,7 +330,8 @@ em_par_patch_worker :: proc(worker_id: int, start: int, end: int, user_data: raw
 // Uses the parallel worker pool when there are enough items; falls back to direct sequential
 // emission for small programs so single-file builds pay zero overhead.
 em_emit_bodies_and_thunks :: proc(stmts: []u32) {
-	items := make([dynamic]Em_Par_Item, 0, len(ck_insts) + len(cmethods), context.temp_allocator)
+	items := make([dynamic]Em_Par_Item, 0, len(ck_insts) + len(cmethods))
+	defer delete(items)
 	for inst, ii in ck_insts {
 		if inst.used {
 			append(&items, Em_Par_Item{kind = .Func_Body, idx = ii})
@@ -360,7 +361,7 @@ em_emit_bodies_and_thunks :: proc(stmts: []u32) {
 	// file (adding strings, attributes, or calls) never shifts global canopy_sbox / canopy_nm /
 	// IC indices of cached imported modules.
 	if source_is_combined && len(items) > 1 {
-		ordered := make([dynamic]Em_Par_Item, 0, len(items), context.temp_allocator)
+		ordered := make([dynamic]Em_Par_Item, 0, len(items))
 		for item in items {
 			if em_item_owner(item) != 0 {
 				append(&ordered, item)
@@ -371,6 +372,7 @@ em_emit_bodies_and_thunks :: proc(stmts: []u32) {
 				append(&ordered, item)
 			}
 		}
+		delete(items)
 		items = ordered
 	}
 

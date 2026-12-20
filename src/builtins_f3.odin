@@ -31,6 +31,44 @@ ck_pow_builtin_complex :: proc(lt, rt: Type_Id, lhs, rhs: u32, pos: u32) {
 	}
 }
 
+ck_misc_kw_slots :: proc(nd: Node, name: string, pnames: []string, min_req: int) -> (slots: [3]u32, count: int) {
+	pos_args := list_get(nd.b)
+	kws := list_get(nd.c)
+	if len(pos_args) > len(pnames) {
+		fatal(nd.pos, "%s() takes at most %d arguments (%d given)", name, len(pnames), len(pos_args))
+	}
+	for arg, i in pos_args {
+		slots[i] = arg
+	}
+	for i := 0; i + 1 < len(kws); i += 2 {
+		kname := intern_get(kws[i])
+		idx := -1
+		for pn, j in pnames {
+			if pn == kname {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 {
+			fatal(nd.pos, "'%s' is an invalid keyword argument for %s()", kname, name)
+		}
+		if slots[idx] != 0 {
+			fatal(nd.pos, "argument for %s() given by name ('%s') and position (%d)", name, kname, idx + 1)
+		}
+		slots[idx] = kws[i + 1]
+	}
+	for i in 0 ..< min_req {
+		if slots[i] == 0 {
+			fatal(nd.pos, "%s() missing required argument '%s' (pos %d)", name, pnames[i], i + 1)
+		}
+	}
+	count = len(pnames)
+	for count > min_req && slots[count - 1] == 0 {
+		count -= 1
+	}
+	return
+}
+
 ck_misc_builtin :: proc(nd: Node, name: string) -> Type_Id {
 	switch name {
 	case "callable":
@@ -100,22 +138,22 @@ ck_misc_builtin :: proc(nd: Node, name: string) -> Type_Id {
 		}
 		return TY_VALUE
 	case "pow":
-		args := ck_args(nd, name, 2, 3)
+		slots, argc := ck_misc_kw_slots(nd, name, []string{"base", "exp", "mod"}, 2)
 		arg_types: [3]Type_Id
-		for arg, i in args {
-			arg_types[i] = ck_expr(arg, false)
+		for i in 0 ..< argc {
+			arg_types[i] = ck_expr(slots[i], false)
 		}
 		// pow(a, b, None) means pow(a, b) (rt_f3_pow), and a third argument of unknown type may hold None: both follow the rule of `**` as well
-		if len(args) == 2 || arg_types[2] == TY_NONE || arg_types[2] == TY_VALUE {
-			ck_pow_builtin_complex(arg_types[0], arg_types[1], args[0], args[1], nd.pos)
+		if argc == 2 || arg_types[2] == TY_NONE || arg_types[2] == TY_VALUE {
+			ck_pow_builtin_complex(arg_types[0], arg_types[1], slots[0], slots[1], nd.pos)
 		}
 		return TY_VALUE
 	case "round":
-		args := ck_args(nd, name, 1, 2)
-		first := ck_expr(args[0], false)
+		slots, argc := ck_misc_kw_slots(nd, name, []string{"number", "ndigits"}, 1)
+		first := ck_expr(slots[0], false)
 		second := TY_NONE
-		if len(args) == 2 {
-			second = ck_expr(args[1], false)
+		if argc == 2 {
+			second = ck_expr(slots[1], false)
 		}
 		if first == TY_INVALID || second == TY_INVALID {
 			return TY_INVALID
@@ -143,8 +181,39 @@ em_misc_call :: proc(n: Node) -> string {
 	if name == "dir" && len(args) == 0 {
 		return em_dir_zero(n)
 	}
-	arr := em_array(em_elements(args))
-	r := em_temp(TY_VALUE, fmt.tprintf("rt_f3_%s(%s, %d)", name, arr, len(args)))
+	if n.c == 0 {
+		arr := em_array(em_elements(args))
+		r := em_temp(TY_VALUE, fmt.tprintf("rt_f3_%s(%s, %d)", name, arr, len(args)))
+		return em_coerce_atom(r, TY_VALUE, n.type, n.pos)
+	}
+	pnames: []string
+	switch name {
+	case "round":
+		pnames = []string{"number", "ndigits"}
+	case "pow":
+		pnames = []string{"base", "exp", "mod"}
+	}
+	slot_vals: [3]string
+	for arg, i in args {
+		slot_vals[i] = em_box(em_lower(arg), nodes[arg].type)
+	}
+	kws := list_get(n.c)
+	for i := 0; i + 1 < len(kws); i += 2 {
+		kname := intern_get(kws[i])
+		val := em_box(em_lower(kws[i + 1]), nodes[kws[i + 1]].type)
+		for pn, j in pnames {
+			if pn == kname {
+				slot_vals[j] = val
+				break
+			}
+		}
+	}
+	count := len(pnames)
+	for count > 0 && slot_vals[count - 1] == "" {
+		count -= 1
+	}
+	arr := em_array(slot_vals[:count])
+	r := em_temp(TY_VALUE, fmt.tprintf("rt_f3_%s(%s, %d)", name, arr, count))
 	return em_coerce_atom(r, TY_VALUE, n.type, n.pos)
 }
 
