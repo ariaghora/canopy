@@ -186,7 +186,7 @@ print("dir_local:", check_zero_dir(3))
 
 
 # 5. __subclasses__() keeping an otherwise-unreferenced subclass alive
-class PluginBase:
+class PluginBase(metaclass=type):
     pass
 
 
@@ -194,7 +194,7 @@ class HiddenPlugin(PluginBase):
     plugin_id = "hidden_v1"
 
 
-sub_names = sorted([c.__name__ for c in PluginBase.__subclasses__()])
+sub_names = sorted([c.__name__ for c in getattr(PluginBase, "__subclasses__")()])
 print("subclasses:", sub_names)
 
 
