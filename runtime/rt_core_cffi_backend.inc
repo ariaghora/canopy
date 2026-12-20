@@ -1647,8 +1647,7 @@ static rt_val cffi_cdata_getitem(rt_val *a, int64_t n)
             if (stop > cd->arr_len) stop = cd->arr_len;
         }
         int64_t count = (stop > start) ? (stop - start) : 0;
-        cffi_ctype *pct = cffi_make_ptr(elem);
-        return cffi_cdata_val(cffi_cdata_new(cffi_make_arr(elem, count), cd->data + start * elem->size, count * elem->size, 0, a[0])), (void)pct, cffi_cdata_val(cffi_cdata_new(cffi_make_arr(elem, count), cd->data + start * elem->size, count * elem->size, 0, a[0]));
+        return cffi_cdata_val(cffi_cdata_new(cffi_make_arr(elem, count), cd->data + start * elem->size, count * elem->size, 0, a[0]));
     }
     int64_t idx = cffi_norm_index(cffi_to_i64(a[1]), cd);
     return cffi_read_c_value(elem, cd->data + idx * elem->size, a[0]);
