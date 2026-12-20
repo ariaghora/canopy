@@ -2805,9 +2805,10 @@ static rt_val cffi_do_newp(cffi_ctype *ct, rt_val init)
             }
             if (count < 0) rt_fail("ValueError", "negative array length");
         }
-        cffi_cdata *cd = cffi_cdata_new(cffi_make_arr(elem, count), NULL, count * elem->size, 1, rt_val_none());
+        cffi_ctype *act = (ct->length < 0) ? ct : cffi_make_arr(elem, count);
+        cffi_cdata *cd = cffi_cdata_new(act, NULL, count * elem->size, 1, rt_val_none());
         cd->arr_len = count;
-        cffi_init_buffer(cd->ct, cd->data, count * elem->size, init, cffi_cdata_val(cd));
+        cffi_init_buffer((ct->length < 0) ? cffi_make_arr(elem, count) : act, cd->data, count * elem->size, init, cffi_cdata_val(cd));
         return cffi_cdata_val(cd);
     }
     rt_fail_fmt("TypeError", "expected a pointer or array ctype, got '%s'", ct->cname);
