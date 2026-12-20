@@ -2843,6 +2843,12 @@ static rt_val cffi_do_cast(cffi_ctype *ct, rt_val src)
             if (cffi_is_pointer_like(sc->ct)) src = cffi_u64_to_val((uint64_t)(uintptr_t)sc->data);
             else src = cffi_read_c_value(sc->ct, sc->data, rt_val_none());
         }
+        if (rt_val_is_float(src) && !(ct->kind == CFFI_K_PRIMITIVE && ct->is_float)) {
+            double dv = (double)rt_val_flt(src);
+            if (dv != dv) rt_fail("ValueError", "cannot convert float NaN to integer");
+            if (dv >= 9.2e18 || dv <= -9.2e18) rt_fail("OverflowError", "float out of range for cast");
+            src = rt_val_int((rt_int)dv);
+        }
         cffi_write_c_value(ct, cd->data, src, rt_val_none());
         return cffi_cdata_val(cd);
     }
