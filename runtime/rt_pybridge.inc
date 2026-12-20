@@ -345,6 +345,33 @@ static void pyb_alias_pop(pyb_alias_ctx *ctx)
     ctx->cap = 0;
 }
 
+static void pyb_sync_inst_to_rt(CanopyInstObject *inst, rt_obj *ro, int depth)
+{
+    if (!inst || !ro || !inst->dict || !PyDict_Check(inst->dict) || depth > 32) return;
+    PyObject *k, *v;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(inst->dict, &pos, &k, &v)) {
+        Py_ssize_t klen = 0;
+        const char *ks = PyUnicode_AsUTF8AndSize(k, &klen);
+        if (!ks) { PyErr_Clear(); continue; }
+        rt_str kcopy = pyb_copy_str(ks, (int64_t)klen);
+        const rt_name *nm = rt_name_intern(kcopy);
+        rt_val cv = pyb_py_to_rt(v, depth + 1);
+        rt_obj_extra_put(ro, nm, cv);
+    }
+}
+
+static void pyb_alias_sync_and_pop(pyb_alias_ctx *ctx)
+{
+    for (size_t i = 0; i < ctx->len; i++) {
+        PyObject *po = ctx->ents[i].py_obj;
+        if (po && PyObject_TypeCheck(po, &CanopyInstType) && rt_val_is_obj(ctx->ents[i].orig)) {
+            pyb_sync_inst_to_rt((CanopyInstObject *)po, rt_val_obj_ptr(ctx->ents[i].orig), 0);
+        }
+    }
+    pyb_alias_pop(ctx);
+}
+
 static PyObject *pyb_alias_find_rt(void *rt_ptr)
 {
     if (!pyb_cur_alias || !rt_ptr) return NULL;
@@ -1320,26 +1347,17 @@ static rt_val pyb_py_to_rt(PyObject *obj, int depth)
     }
     if (PyObject_TypeCheck(obj, &CanopyInstType)) {
         CanopyInstObject *inst = (CanopyInstObject *)obj;
-        if (inst->root) return inst->root->fn;
+        if (inst->root) {
+            if (rt_val_is_obj(inst->root->fn)) pyb_sync_inst_to_rt(inst, rt_val_obj_ptr(inst->root->fn), depth);
+            return inst->root->fn;
+        }
         rt_class *c = pyb_cls_cache_find_py((PyObject *)Py_TYPE(obj));
         if (c) {
             (void)rt_class_is_subclass(c, &rt_type_object);
             rt_obj *ro = rt_obj_new(c, c->size ? c->size : sizeof(rt_obj));
             rt_val rv = rt_val_obj(ro);
             inst->root = pyb_cb_root_new(rv);
-            if (inst->dict && PyDict_Check(inst->dict)) {
-                PyObject *k, *v;
-                Py_ssize_t pos = 0;
-                while (PyDict_Next(inst->dict, &pos, &k, &v)) {
-                    Py_ssize_t klen = 0;
-                    const char *ks = PyUnicode_AsUTF8AndSize(k, &klen);
-                    if (!ks) { PyErr_Clear(); continue; }
-                    rt_str kcopy = pyb_copy_str(ks, (int64_t)klen);
-                    const rt_name *nm = rt_name_intern(kcopy);
-                    rt_val cv = pyb_py_to_rt(v, depth + 1);
-                    rt_obj_extra_put(ro, nm, cv);
-                }
-            }
+            pyb_sync_inst_to_rt(inst, ro, depth);
             return rv;
         }
     }
@@ -1723,7 +1741,7 @@ static rt_val pyb_call_impl(PyObject *callable, rt_val *args, int64_t nargs, con
         pyb_raise_from_pyerr(gstate);
     }
     rt_val out = pyb_py_to_rt(res, 0);
-    pyb_alias_pop(&alias);
+    pyb_alias_sync_and_pop(&alias);
     Py_DECREF(ptup);
     Py_XDECREF(pkw);
     Py_DECREF(res);
@@ -1768,7 +1786,7 @@ static rt_val pyb_call_method(rt_val recv, const rt_name *n, rt_val *args, int64
         pyb_raise_from_pyerr(gstate);
     }
     rt_val out = pyb_py_to_rt(res, 0);
-    pyb_alias_pop(&alias);
+    pyb_alias_sync_and_pop(&alias);
     Py_DECREF(ptup);
     Py_DECREF(meth);
     Py_DECREF(res);
