@@ -4547,7 +4547,7 @@ prune_program :: proc() {
 			if !st.inst_live[mo.inst_idx] {
 				continue
 			}
-			keep_all := st.all_mods_opaque || st.all_reflection || mo.opaque
+			keep_all := st.all_mods_opaque || st.all_reflection || st.computed_read_refl || mo.opaque
 			mo_stmts := list_get(nodes[mo.if_node].b)
 			for e_idx in 0 ..< len(mo.entries) {
 				e := &mo.entries[e_idx]
