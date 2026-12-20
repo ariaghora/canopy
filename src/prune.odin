@@ -42,6 +42,7 @@ Prune_Rt_Class :: struct {
 	has_bases:      bool,
 	has_unknown_base: bool,
 	is_custom_meta: bool,
+	has_cls_attr_read: bool, // true if `K.<attr>` was read directly on the class symbol (possible unbound method call)
 	defines_init_subclass: bool,
 	in_lib_random:  bool,
 	opaque:         bool,
@@ -73,8 +74,11 @@ Prune_Log :: struct {
 	cls_all_slots:          [dynamic]int,
 	cls_attrs:              [dynamic]Prune_Cls_Attr,
 	global_attrs:           [dynamic]u32,
+	global_prefixes:        [dynamic]string,
 	rt_used:                [dynamic]int,
 	rt_opaque:              [dynamic]int,
+	rt_hier_opaque:         [dynamic]int,
+	rt_cls_attr_read:       [dynamic]int,
 	all_reflection:         bool,
 	has_custom_metaclass:   bool,
 	has_user_init_subclass: bool,
@@ -93,6 +97,8 @@ Prune_State :: struct {
 	cls_all_slots:          []bool,
 	cls_dyn_attrs:          map[u64]bool,
 	global_dyn_attrs:       map[u32]bool,
+	global_attr_prefixes:   map[string]bool,
+	rt_hier_marked:         []bool,
 	all_reflection:         bool,
 	has_custom_metaclass:   bool,
 	has_user_init_subclass: bool,
@@ -104,6 +110,12 @@ Prune_State :: struct {
 	rt_owner_of_inst:       map[int]int, // lifted method ck_insts idx -> owning rt_classes idx
 	changed:                bool,
 	cur_ret_type:           Type_Id,
+	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
+	cur_self_sym:           u32, // first parameter symbol (`self`/`cls`) of current runtime class method
+	mro_loop_sym:           u32, // loop var symbol in `for cls in self.__class__.__mro__:`
+	mro_loop_rc:            int, // owning rt_classes idx for `mro_loop_sym` (-1 otherwise)
+	const_loop_sym:         u32, // loop var symbol in `for k in ("a", "b"):`
+	const_loop_items:       u32, // list ref of Str_Lit items for `const_loop_sym`
 	dict_id:                u32,
 	subclasses_id:          u32,
 	init_id:                u32,
@@ -246,6 +258,76 @@ pr_is_lib_meta_def :: proc(pos: u32, cls_name: string) -> bool {
 		return true
 	}
 	if cls_name == "_DeprecateByteStringMeta" && strings.has_suffix(p, "_collections_abc.py") {
+		return true
+	}
+	return false
+}
+
+// Returns the leading non-empty constant string prefix of `n` (e.g. `f"watch_{x}"` -> `"watch_"`).
+pr_expr_str_prefix :: proc(n: u32) -> string {
+	cur := n
+	for cur != 0 {
+		nd := nodes[cur]
+		if nd.kind == .Str_Lit {
+			return intern_get(nd.a)
+		}
+		if nd.kind == .Binary && nd.op == .Add {
+			cur = nd.a
+			continue
+		}
+		break
+	}
+	return ""
+}
+
+// True when `n` is a known module object expression (`__canopy_m`, `__canopy_natmod_*`, `__canopy_modobj_*`, `__canopy_getmod_*()`).
+pr_is_module_obj_expr :: proc(n: u32) -> bool {
+	if n == 0 {
+		return false
+	}
+	nd := nodes[n]
+	if nd.kind == .Name {
+		txt := intern_get(nd.a)
+		return txt == "__canopy_m" || strings.has_prefix(txt, "__canopy_natmod_") || strings.has_prefix(txt, "__canopy_modobj_")
+	}
+	if nd.kind == .Call && nodes[nd.a].kind == .Name {
+		txt := intern_get(nodes[nd.a].a)
+		return strings.has_prefix(txt, "__canopy_getmod_") || txt == "__canopy_mkmod"
+	}
+	return false
+}
+
+// True when an `eval`/`exec` call is a known safe CPython stdlib template code generator
+// that executes generated class/method boilerplate in a fresh dict without reflecting on unrelated classes.
+pr_is_safe_lib_eval_exec :: proc(pos: u32) -> bool {
+	if !source_is_combined {
+		return false
+	}
+	p := path_at(pos)
+	if !ld_in_lib(p) {
+		return false
+	}
+	return strings.has_suffix(p, "collections/__init__.py") ||
+		strings.has_suffix(p, "collections\\__init__.py") ||
+		strings.has_suffix(p, "dataclasses.py") ||
+		strings.has_suffix(p, "hashlib.py")
+}
+
+// True when `e` is `self.__class__.__mro__` or `cls.__mro__` for the current runtime class method.
+pr_is_self_mro_expr :: proc(st: ^Prune_State, e: u32) -> bool {
+	if st.cur_rt_cls < 0 || st.cur_self_sym == 0 || e == 0 {
+		return false
+	}
+	nd := nodes[e]
+	if nd.kind != .Attribute || intern_get(nd.b) != "__mro__" {
+		return false
+	}
+	base := nodes[nd.a]
+	if base.kind == .Name && base.b == st.cur_self_sym {
+		return true
+	}
+	if base.kind == .Attribute && intern_get(base.b) == "__class__" &&
+	   nodes[base.a].kind == .Name && nodes[base.a].b == st.cur_self_sym {
 		return true
 	}
 	return false
@@ -1318,6 +1400,117 @@ pr_mark_global_attr :: proc(st: ^Prune_State, attr: u32) {
 	}
 }
 
+pr_mark_global_prefix :: proc(st: ^Prune_State, pfx: string) {
+	if pfx == "" {
+		return
+	}
+	if !st.global_attr_prefixes[pfx] {
+		if st.log != nil {
+			append(&st.log.global_prefixes, pfx)
+			return
+		}
+		st.global_attr_prefixes[pfx] = true
+		st.changed = true
+	}
+}
+
+pr_matches_global_prefix :: proc(st: ^Prune_State, attr: u32) -> bool {
+	if len(st.global_attr_prefixes) == 0 {
+		return false
+	}
+	text := intern_get(attr)
+	for pfx in st.global_attr_prefixes {
+		if strings.has_prefix(text, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+pr_mark_rt_cls_attr_read :: proc(st: ^Prune_State, rc_idx: int) {
+	if rc_idx < 0 || rc_idx >= len(st.rt_classes) {
+		return
+	}
+	if !st.rt_classes[rc_idx].has_cls_attr_read {
+		if st.log != nil {
+			append(&st.log.rt_cls_attr_read, rc_idx)
+			return
+		}
+		st.rt_classes[rc_idx].has_cls_attr_read = true
+		st.changed = true
+	}
+}
+
+// Marks runtime class `rc_idx` and its entire inheritance hierarchy (ancestors + descendants,
+// plus any runtime class with an unresolved dynamic base) as reflective/opaque, without poisoning
+// unrelated classes across the program.
+pr_mark_rt_hierarchy_opaque :: proc(st: ^Prune_State, rc_idx: int) {
+	if rc_idx < 0 || rc_idx >= len(st.rt_classes) {
+		return
+	}
+	if st.log != nil {
+		if !st.rt_hier_marked[rc_idx] {
+			append(&st.log.rt_hier_opaque, rc_idx)
+		}
+		return
+	}
+	if st.rt_hier_marked[rc_idx] {
+		return
+	}
+	st.rt_hier_marked[rc_idx] = true
+	pr_mark_rt_opaque(st, rc_idx)
+	pr_mark_rt_used(st, rc_idx)
+	for b in st.rt_classes[rc_idx].base_rts {
+		pr_mark_rt_hierarchy_opaque(st, b)
+	}
+	for s in st.rt_classes[rc_idx].sub_rts {
+		pr_mark_rt_hierarchy_opaque(st, s)
+	}
+	for i in 0 ..< len(st.rt_classes) {
+		if st.rt_classes[i].has_unknown_base {
+			pr_mark_rt_opaque(st, i)
+			pr_mark_rt_used(st, i)
+		}
+	}
+}
+
+// Resolves whether expression `obj` is a receiver whose reflection can be soundly scoped
+// (returns true if handled without falling back to global `all_reflection`).
+pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool {
+	if pr_is_module_obj_expr(obj) {
+		return true
+	}
+	if cid, ok := pr_node_static_cls_cid(obj); ok {
+		pr_mark_cls_all_slots(st, cid)
+		return true
+	}
+	on := nodes[obj]
+	if on.kind == .Name && on.b != 0 {
+		if rc_idx, ok := st.rt_by_sym[on.b]; ok {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
+			return true
+		}
+		if rc_idx, ok := st.rt_by_hidden[on.b]; ok {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
+			return true
+		}
+		if st.mro_loop_sym != 0 && on.b == st.mro_loop_sym && st.mro_loop_rc >= 0 {
+			pr_mark_rt_hierarchy_opaque(st, st.mro_loop_rc)
+			return true
+		}
+		if st.cur_rt_cls >= 0 && st.cur_self_sym != 0 && on.b == st.cur_self_sym {
+			// For user-code classes where `K.m` was read directly on the class symbol, an unbound
+			// call `K.m(other_obj)` could pass an unrelated receiver; stay conservative there.
+			is_lib_or_tp := source_is_combined && (ld_in_lib(path_at(pos)) || strings.contains(path_at(pos), "site-packages"))
+			if is_lib_or_tp || !st.rt_classes[st.cur_rt_cls].has_cls_attr_read {
+				pr_mark_rt_hierarchy_opaque(st, st.cur_rt_cls)
+				return true
+			}
+		}
+	}
+	return false
+}
+
 pr_mark_all_reflection :: proc(st: ^Prune_State) {
 	if !st.all_reflection {
 		if st.log != nil {
@@ -1412,8 +1605,18 @@ pr_scan_target :: proc(st: ^Prune_State, target: u32) {
 		// Target write: does not count as a read of a runtime class symbol or escaping function value.
 		return
 	case .Subscript:
-		pr_scan_expr(st, tn.a, false)
-		pr_scan_expr(st, tn.b, false)
+		// `obj.__dict__["const"] = val` only accesses attribute `"const"`.
+		if nodes[tn.a].kind == .Attribute && nodes[tn.a].b == st.dict_id && nodes[tn.b].kind == .Str_Lit {
+			if cid, ok := pr_node_static_cls_cid(nodes[tn.a].a); ok {
+				pr_mark_cls_attr(st, cid, nodes[tn.b].a)
+			} else if !pr_is_module_obj_expr(nodes[tn.a].a) && pr_may_be_user_obj(nodes[nodes[tn.a].a].type) {
+				pr_mark_global_attr(st, nodes[tn.b].a)
+			}
+			pr_scan_expr(st, nodes[tn.a].a, false)
+		} else {
+			pr_scan_expr(st, tn.a, false)
+			pr_scan_expr(st, tn.b, false)
+		}
 	case .Attribute:
 		switch tn.d {
 		case ATTR_FIELD:
@@ -1530,7 +1733,33 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 	case .For:
 		pr_scan_expr(st, nd.b, false)
 		pr_scan_target(st, nd.a)
+		saved_mro_sym, saved_mro_rc := st.mro_loop_sym, st.mro_loop_rc
+		saved_cl_sym, saved_cl_items := st.const_loop_sym, st.const_loop_items
+		if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+			if pr_is_self_mro_expr(st, nd.b) {
+				st.mro_loop_sym = nodes[nd.a].b
+				st.mro_loop_rc = st.cur_rt_cls
+			} else {
+				itn := nodes[nd.b]
+				if itn.kind == .Tuple_Display || itn.kind == .List_Display || itn.kind == .Set_Display {
+					all_str := true
+					items := list_get(itn.a)
+					for item in items {
+						if nodes[item].kind != .Str_Lit {
+							all_str = false
+							break
+						}
+					}
+					if all_str && len(items) > 0 {
+						st.const_loop_sym = nodes[nd.a].b
+						st.const_loop_items = itn.a
+					}
+				}
+			}
+		}
 		pr_scan_stmts(st, nd.c)
+		st.mro_loop_sym, st.mro_loop_rc = saved_mro_sym, saved_mro_rc
+		st.const_loop_sym, st.const_loop_items = saved_cl_sym, saved_cl_items
 	case .Return:
 		if nd.a != 0 {
 			allow_ret := pr_type_is_cls_or_inst(st.cur_ret_type) && nodes[nd.a].type == st.cur_ret_type
@@ -1661,7 +1890,9 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 				}
 			case .Builtin:
 				if sym.builtin == .Eval || sym.builtin == .Exec {
-					pr_mark_all_reflection(st)
+					if !pr_is_safe_lib_eval_exec(nd.pos) {
+						pr_mark_all_reflection(st)
+					}
 				}
 			}
 		}
@@ -1672,7 +1903,29 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 		}
 	case .Unary, .Starred:
 		pr_scan_expr(st, nd.a, false)
-	case .Binary, .Bool_Op, .Subscript:
+	case .Binary, .Bool_Op:
+		pr_scan_expr(st, nd.a, false)
+		pr_scan_expr(st, nd.b, false)
+	case .Subscript:
+		// Exact sound pattern: `obj.__dict__["const"]` observes only `"const"`,
+		// and `obj.__dict__[f"pfx_{...}"]` observes only prefix `"pfx_"`.
+		if nodes[nd.a].kind == .Attribute && nodes[nd.a].b == st.dict_id {
+			if nodes[nd.b].kind == .Str_Lit {
+				if cid, ok := pr_node_static_cls_cid(nodes[nd.a].a); ok {
+					pr_mark_cls_attr(st, cid, nodes[nd.b].a)
+				} else if !pr_is_module_obj_expr(nodes[nd.a].a) && pr_may_be_user_obj(nodes[nodes[nd.a].a].type) {
+					pr_mark_global_attr(st, nodes[nd.b].a)
+				}
+				pr_scan_expr(st, nodes[nd.a].a, false)
+				return
+			}
+			if pfx := pr_expr_str_prefix(nd.b); pfx != "" {
+				pr_mark_global_prefix(st, pfx)
+				pr_scan_expr(st, nodes[nd.a].a, false)
+				pr_scan_expr(st, nd.b, false)
+				return
+			}
+		}
 		pr_scan_expr(st, nd.a, false)
 		pr_scan_expr(st, nd.b, false)
 	case .Walrus:
@@ -1728,8 +1981,50 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 	case .List_Comp, .Gen_Exp:
 		for cl in list_get(nd.b) {
 			cf := nodes[cl]
+			// Exact sound pattern: `[... for x in dir(obj) if x.startswith("pfx")]`
+			// observes only attribute names starting with the constant prefix(es).
+			dir_filtered := false
+			if nodes[cf.a].kind == .Name && nodes[cf.a].b != 0 &&
+			   nodes[cf.b].kind == .Call && nodes[cf.b].builtin == .Misc_Fn &&
+			   nodes[nodes[cf.b].a].kind == .Name && intern_get(nodes[nodes[cf.b].a].a) == "dir" &&
+			   len(list_get(nodes[cf.b].b)) == 1 {
+				lvar_sym := nodes[cf.a].b
+				for cond in list_get(cf.c) {
+					cn := nodes[cond]
+					if cn.kind == .Call && nodes[cn.a].kind == .Attribute &&
+					   nodes[nodes[cn.a].a].kind == .Name && nodes[nodes[cn.a].a].b == lvar_sym &&
+					   intern_get(nodes[cn.a].b) == "startswith" {
+						sargs := list_get(cn.b)
+						if len(sargs) >= 1 {
+							sa := nodes[sargs[0]]
+							if sa.kind == .Str_Lit && intern_get(sa.a) != "" {
+								pr_mark_global_prefix(st, intern_get(sa.a))
+								dir_filtered = true
+							} else if sa.kind == .Tuple_Display {
+								all_str := len(list_get(sa.a)) > 0
+								for it in list_get(sa.a) {
+									if nodes[it].kind != .Str_Lit || intern_get(nodes[it].a) == "" {
+										all_str = false
+										break
+									}
+								}
+								if all_str {
+									for it in list_get(sa.a) {
+										pr_mark_global_prefix(st, intern_get(nodes[it].a))
+									}
+									dir_filtered = true
+								}
+							}
+						}
+					}
+				}
+			}
 			pr_scan_target(st, cf.a)
-			pr_scan_expr(st, cf.b, false)
+			if dir_filtered {
+				pr_scan_expr(st, list_get(nodes[cf.b].b)[0], false)
+			} else {
+				pr_scan_expr(st, cf.b, false)
+			}
 			for cond in list_get(cf.c) {
 				pr_scan_expr(st, cond, false)
 			}
@@ -1760,9 +2055,19 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 			// No user objects involved.
 		case ATTR_DYNAMIC:
 			ot := nodes[nd.a].type
+			// Record direct attribute reads `K.attr` on runtime class symbols (possible unbound method fetch).
+			if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+				if rc_idx, ok := st.rt_by_sym[nodes[nd.a].b]; ok {
+					pr_mark_rt_cls_attr_read(st, rc_idx)
+				}
+			}
 			if nd.b == st.dict_id {
 				// `type.__dict__` only reads the builtin type's namespace, never user/runtime classes.
 				if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && symbols[nodes[nd.a].b].kind == .Builtin && symbols[nodes[nd.a].b].builtin == .Type {
+					return
+				}
+				if pr_is_module_obj_expr(nd.a) {
+					pr_scan_expr(st, nd.a, false)
 					return
 				}
 				if ot != TY_INVALID && types[ot].kind == .Class_Obj {
@@ -1770,6 +2075,8 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 				} else if cid, ok := pr_node_inst_cid(nd.a); ok {
 					// Instance.__dict__ holds instance fields, not class methods.
 					pr_mark_cls_escapes(st, cid)
+				} else if pr_scope_reflect_receiver(st, nd.a, nd.pos) {
+					// Handled via scoped reflection on receiver/hierarchy.
 				} else if pr_may_be_user_obj(ot) {
 					pr_mark_all_reflection(st)
 				}
@@ -1842,6 +2149,40 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		callee := nodes[nd.a]
 		if callee.kind == .Attribute {
 			pr_check_native_wrapper_name(st, callee.b)
+			// Exact sound patterns on `obj.__dict__`:
+			//   `obj.__dict__.get("const", ...)` / `.pop("const", ...)` / `.setdefault("const", ...)`
+			//   `obj.__dict__.get(f"pfx_{...}", ...)`
+			//   `__canopy_m.__dict__.update(...)` (synthetic module dict init)
+			if nodes[callee.a].kind == .Attribute && nodes[callee.a].b == st.dict_id {
+				mname := intern_get(callee.b)
+				recv := nodes[callee.a].a
+				if pr_is_module_obj_expr(recv) {
+					pr_scan_expr(st, recv, false)
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
+				cargs := list_get(nd.b)
+				if (mname == "get" || mname == "pop" || mname == "setdefault") && len(cargs) >= 1 {
+					if nodes[cargs[0]].kind == .Str_Lit {
+						if cid, ok := pr_node_static_cls_cid(recv); ok {
+							pr_mark_cls_attr(st, cid, nodes[cargs[0]].a)
+						} else if pr_may_be_user_obj(nodes[recv].type) {
+							pr_mark_global_attr(st, nodes[cargs[0]].a)
+						}
+						pr_scan_expr(st, recv, false)
+						for extra in cargs[1:] {
+							pr_scan_expr(st, extra, false)
+						}
+						return
+					}
+					if pfx := pr_expr_str_prefix(cargs[0]); pfx != "" {
+						pr_mark_global_prefix(st, pfx)
+						pr_scan_expr(st, recv, false)
+						pr_scan_call_args_typed(st, nd, nil, 0)
+						return
+					}
+				}
+			}
 			if callee.b == st.update_id {
 				// `d.update(m)` invokes m.keys() when m is a user mapping
 				pr_mark_global_attr(st, st.keys_id)
@@ -1918,6 +2259,8 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 						pr_mark_cls_all_slots(st, int(types[ot].a))
 					} else if cid, ok := pr_node_inst_cid(args[0]); ok {
 						pr_mark_cls_escapes(st, cid)
+					} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
+						// Scoped reflection on receiver/hierarchy.
 					} else if pr_may_be_user_obj(ot) {
 						pr_mark_all_reflection(st)
 					}
@@ -1940,8 +2283,20 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				return
 			}
 			// Computed attribute name (ATTR_COMPUTED)
-			if cid, ok := pr_node_static_cls_cid(args[0]); ok {
+			if pfx := pr_expr_str_prefix(args[1]); pfx != "" {
+				pr_mark_global_prefix(st, pfx)
+			} else if st.const_loop_sym != 0 && nodes[args[1]].kind == .Name && nodes[args[1]].b == st.const_loop_sym {
+				for item in list_get(st.const_loop_items) {
+					if cid, ok := pr_node_static_cls_cid(args[0]); ok {
+						pr_mark_cls_attr(st, cid, nodes[item].a)
+					} else if pr_may_be_user_obj(ot) {
+						pr_mark_global_attr(st, nodes[item].a)
+					}
+				}
+			} else if cid, ok := pr_node_static_cls_cid(args[0]); ok {
 				pr_mark_cls_all_slots(st, cid)
+			} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
+				// Scoped to known module, runtime class, or self/cls hierarchy.
 			} else if pr_may_be_user_obj(ot) {
 				pr_mark_all_reflection(st)
 			}
@@ -1976,13 +2331,17 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		pr_mark_global_attr(st, st.throw_id)
 		pr_mark_global_attr(st, st.close_id)
 	case .Eval, .Exec:
-		pr_mark_all_reflection(st)
+		if !pr_is_safe_lib_eval_exec(nd.pos) {
+			pr_mark_all_reflection(st)
+		}
 	case .Misc_Fn:
 		if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "dir" {
 			args := list_get(nd.b)
 			if len(args) == 1 {
 				if cid, ok := pr_node_static_cls_cid(args[0]); ok {
 					pr_mark_cls_all_slots(st, cid)
+				} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
+					// Scoped to known module, runtime class, or self/cls hierarchy.
 				} else if pr_may_be_user_obj(nodes[args[0]].type) {
 					pr_mark_all_reflection(st)
 				}
@@ -2112,10 +2471,29 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		inst := ck_insts[item.idx]
 		fn := nodes[inst.node]
 		saved_ret := st.cur_ret_type
+		saved_rc, saved_self := st.cur_rt_cls, st.cur_self_sym
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
+		if owner_rc, has_owner := st.rt_owner_of_inst[item.idx]; has_owner {
+			st.cur_rt_cls = owner_rc
+			st.cur_self_sym = 0
+			params := list_get(fn.b)
+			// First non-env parameter (lifted closures may prepend `__canopy_env`).
+			for k := 0; k + 2 < len(params); k += 3 {
+				pn := intern_get(params[k])
+				if strings.has_prefix(pn, "__canopy_env") {
+					continue
+				}
+				st.cur_self_sym = params[k + 2]
+				break
+			}
+		} else {
+			st.cur_rt_cls = -1
+			st.cur_self_sym = 0
+		}
 		pr_scan_params_defaults(st, fn.b)
 		pr_scan_stmts(st, fn.c)
 		st.cur_ret_type = saved_ret
+		st.cur_rt_cls, st.cur_self_sym = saved_rc, saved_self
 	}
 }
 
@@ -2166,11 +2544,20 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		for a in lg.global_attrs {
 			pr_mark_global_attr(st, a)
 		}
+		for pfx in lg.global_prefixes {
+			pr_mark_global_prefix(st, pfx)
+		}
 		for rc_idx in lg.rt_used {
 			pr_mark_rt_used(st, rc_idx)
 		}
 		for rc_idx in lg.rt_opaque {
 			pr_mark_rt_opaque(st, rc_idx)
+		}
+		for rc_idx in lg.rt_hier_opaque {
+			pr_mark_rt_hierarchy_opaque(st, rc_idx)
+		}
+		for rc_idx in lg.rt_cls_attr_read {
+			pr_mark_rt_cls_attr_read(st, rc_idx)
 		}
 	}
 }
@@ -2201,11 +2588,14 @@ prune_program :: proc() {
 		cls_all_slots     = make([]bool, n_classes, context.temp_allocator),
 		cls_dyn_attrs     = make(map[u64]bool, 64, context.temp_allocator),
 		global_dyn_attrs  = make(map[u32]bool, 128, context.temp_allocator),
+		global_attr_prefixes = make(map[string]bool, 32, context.temp_allocator),
 		cbody_of_inst     = make(map[int]int, 32, context.temp_allocator),
 		rt_by_sym         = make(map[u32]int, 32, context.temp_allocator),
 		rt_by_hidden      = make(map[u32]int, 16, context.temp_allocator),
 		rt_alias_stmt     = make(map[u32]int, 16, context.temp_allocator),
 		rt_owner_of_inst  = make(map[int]int, 64, context.temp_allocator),
+		cur_rt_cls        = -1,
+		mro_loop_rc       = -1,
 		dict_id           = intern("__dict__"),
 		subclasses_id     = intern("__subclasses__"),
 		init_id           = intern("__init__"),
@@ -2233,6 +2623,7 @@ prune_program :: proc() {
 
 	top_stmts := list_get(nodes[module_root].a)
 	pr_link_rt_class_sites(&st, top_stmts)
+	st.rt_hier_marked = make([]bool, len(st.rt_classes), context.temp_allocator)
 
 	// Root 1: module top-level statements.
 	st.cur_ret_type = TY_INVALID
@@ -2301,7 +2692,7 @@ prune_program :: proc() {
 				need = true
 			} else if st.cls_dyn_attrs[ck_ckey(cid, cm.name)] {
 				need = true
-			} else if st.cls_escapes[cid] && (st.global_dyn_attrs[cm.name] || ck_is_dunder(cm.name)) {
+			} else if st.cls_escapes[cid] && (st.global_dyn_attrs[cm.name] || ck_is_dunder(cm.name) || pr_matches_global_prefix(&st, cm.name)) {
 				need = true
 			}
 			if need {
@@ -2321,7 +2712,7 @@ prune_program :: proc() {
 				if m.live {
 					continue
 				}
-				if keep_all || (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder)) || (rc.has_bases && st.global_dyn_attrs[m.key_name]) {
+				if keep_all || (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) || (rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
 					m.live = true
 					pr_mark_inst(&st, m.target_inst)
 					// Scan closure capture/default args now that this method is live.
