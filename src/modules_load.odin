@@ -8113,6 +8113,8 @@ ld_emit_sync_items :: proc(mi: int, pos: u32, items: []Ld_Sync_Item, out: ^[dyna
 			ntext := intern_get(item.native)
 			if ntext == "sys" {
 				val = node_add(Node{kind = .Name, pos = pos, a = ld_ensure_sys_natmod()})
+			} else if !native_module_known(ntext) {
+				continue
 			} else {
 				alias_nm := intern(strings.concatenate({"__canopy_natmod_", ntext}))
 				key := fmt.tprintf("%s|0|%d|false", ntext, alias_nm)
@@ -8608,12 +8610,24 @@ ld_detect_dyn_attr_mods :: proc() {
 				}
 			}
 		}
+		has_getframe := false
+		has_f_globals := false
+		has_dict_mut := false
 		for idx := rec.node_start; idx < rec.node_end; idx += 1 {
 			nd := nodes[idx]
 			#partial switch nd.kind {
 			case .Attribute:
-				if intern_get(nd.b) == "_getframe" {
-					getframe_mods[mi] = true
+				an := intern_get(nd.b)
+				if an == "_getframe" {
+					has_getframe = true
+				} else if an == "f_globals" {
+					has_f_globals = true
+				}
+			case .Del:
+				for t in list_get(nd.a) {
+					if nodes[t].kind == .Subscript {
+						has_dict_mut = true
+					}
 				}
 			case .Call:
 				args := list_get(nd.b)
@@ -8627,6 +8641,7 @@ ld_detect_dyn_attr_mods :: proc() {
 				} else if nodes[nd.a].kind == .Attribute {
 					mname := intern_get(nodes[nd.a].b)
 					if mname == "update" || mname == "setdefault" || mname == "pop" || mname == "clear" {
+						has_dict_mut = true
 						recv := nodes[nodes[nd.a].a]
 						if recv.kind == .Call && nodes[recv.a].kind == .Name && len(list_get(recv.b)) == 0 {
 							fn := intern_get(nodes[recv.a].a)
@@ -8646,6 +8661,7 @@ ld_detect_dyn_attr_mods :: proc() {
 				}
 			case .Assign:
 				if nodes[nd.a].kind == .Subscript {
+					has_dict_mut = true
 					sub_obj := nodes[nodes[nd.a].a]
 					if sub_obj.kind == .Call && nodes[sub_obj.a].kind == .Name && len(list_get(sub_obj.b)) == 0 {
 						fn := intern_get(nodes[sub_obj.a].a)
@@ -8663,6 +8679,9 @@ ld_detect_dyn_attr_mods :: proc() {
 					}
 				}
 			}
+		}
+		if has_getframe && has_f_globals && has_dict_mut && !ld_in_lib(rec.path) {
+			getframe_mods[mi] = true
 		}
 	}
 	// Any module importing from a helper module that inspects caller frames via sys._getframe (e.g. anyio._lazyimport)
