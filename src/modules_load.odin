@@ -146,6 +146,7 @@ Loaded_Module :: struct {
 	all_names:    [dynamic]u32,
 	star_from:    [dynamic]int,
 	sites:        [dynamic]u32,
+	uncond_defs:  map[u32]bool, // unconditional top-level def/class/assign names never deleted at top level
 }
 
 Ld_Import_Info :: struct {
@@ -1588,6 +1589,14 @@ ld_main_guard :: proc(mi: int, cond: u32) -> int {
 				}
 			}
 		}
+		if hg := ld_hasattr_mod_guard(mi, cond); hg != 0 {
+			return hg
+		}
+		if nd.kind == .Unary && nd.op == .Not {
+			if hg := ld_hasattr_mod_guard(mi, nd.a); hg != 0 {
+				return 1 if hg == 2 else 2
+			}
+		}
 	}
 	if nd.kind != .Compare || nodes[nd.a].kind != .Name || nodes[nd.a].a != u32(Name_Id.Dunder_Name) {
 		return 0
@@ -1600,6 +1609,56 @@ ld_main_guard :: proc(mi: int, cond: u32) -> int {
 		return 1
 	}
 	if words[0] == u32(Op.Ne) {
+		return 2
+	}
+	return 0
+}
+
+// Fold `hasattr(stdlib_mod, "name")` -> 2 (true) in Lib/site-packages when `stdlib_mod` is an
+// already-loaded CPython Lib module whose AST unconditionally defines `name` at top level and
+// never deletes it (e.g. `typing_extensions.py` Python-3.8..3.14 compatibility `if hasattr(typing, ...)`).
+ld_hasattr_mod_guard :: proc(mi: int, cond: u32) -> int {
+	if cond == 0 {
+		return 0
+	}
+	nd := nodes[cond]
+	if nd.kind != .Call || nd.c != 0 || nodes[nd.a].kind != .Name || intern_get(nodes[nd.a].a) != "hasattr" {
+		return 0
+	}
+	args := list_get(nd.b)
+	if len(args) != 2 || nodes[args[0]].kind != .Name || nodes[args[1]].kind != .Str_Lit {
+		return 0
+	}
+	mod_var := nodes[args[0]].a
+	attr_id := nodes[args[1]].a
+	tmi := -1
+	if u_tmi, ok := ld_modules[mi].user_aliases[mod_var]; ok {
+		tmi = u_tmi
+	} else {
+		for s in list_get(nodes[ld_modules[mi].root].a) {
+			sn := nodes[s]
+			if sn.kind != .Import {
+				continue
+			}
+			words := list_get(sn.a)
+			for i := 0; i + 1 < len(words); i += 2 {
+				bound := words[i + 1] if words[i + 1] != 0 else words[i]
+				if bound == mod_var {
+					if found_mi, has_m := ld_by_name[words[i]]; has_m {
+						tmi = found_mi
+					}
+					break
+				}
+			}
+			if tmi >= 0 {
+				break
+			}
+		}
+	}
+	if tmi <= 0 || tmi >= len(ld_modules) || ld_modules[tmi].self_replaced || !ld_in_lib(ld_modules[tmi].path) {
+		return 0
+	}
+	if ld_modules[tmi].uncond_defs[attr_id] {
 		return 2
 	}
 	return 0
@@ -2127,6 +2186,29 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 	}
 	ld_modules[idx].root = module_root
 	ld_modules[idx].node_end = u32(len(nodes))
+	if ld_in_lib(f.path) {
+		dels := make(map[u32]bool, 8, context.temp_allocator)
+		for s in list_get(nodes[module_root].a) {
+			sn := nodes[s]
+			#partial switch sn.kind {
+			case .Func_Def, .Class_Def:
+				ld_modules[idx].uncond_defs[sn.a] = true
+			case .Assign:
+				if sn.c == 0 && nodes[sn.a].kind == .Name {
+					ld_modules[idx].uncond_defs[nodes[sn.a].a] = true
+				}
+			case .Del:
+				for t in list_get(sn.a) {
+					if nodes[t].kind == .Name {
+						dels[nodes[t].a] = true
+					}
+				}
+			}
+		}
+		for d in dels {
+			delete_key(&ld_modules[idx].uncond_defs, d)
+		}
+	}
 	ld_static_names(idx, nodes[module_root].a)
 	if ld_in_lib(f.path) {
 		ld_declare_lib_dead_names(idx)

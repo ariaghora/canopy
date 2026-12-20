@@ -464,6 +464,9 @@ pr_is_module_obj_expr :: proc(st: ^Prune_State, n: u32) -> bool {
 			return true
 		}
 		if nd.b == 0 {
+			if txt == "sys" {
+				return true
+			}
 			if _, is_alias := ck_mod_aliases[nd.a]; is_alias {
 				return true
 			}
@@ -1868,6 +1871,9 @@ pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 			return
 		}
 		if on.b == 0 {
+			if txt == "sys" {
+				return
+			}
 			if alias, is_alias := ck_mod_aliases[on.a]; is_alias && alias.kind != .None {
 				return
 			}
