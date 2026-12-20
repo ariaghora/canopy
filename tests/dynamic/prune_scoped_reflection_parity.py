@@ -173,8 +173,16 @@ class Bag:
 
 b = Bag(7)
 b.__dict__.update({"b": 8})
-print("vars_inst:", sorted(vars(b).items()))
+print("dict_inst:", sorted(b.__dict__.items()))
 print("dict_get:", Bag.__dict__.get("cls_tag"), "hidden_bag_method" in Bag.__dict__)
+
+
+def check_zero_dir(x: int) -> list[str]:
+    y = x + 1
+    return dir()
+
+
+print("dir_local:", check_zero_dir(3))
 
 
 # 5. __subclasses__() keeping an otherwise-unreferenced subclass alive
