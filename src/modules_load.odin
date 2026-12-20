@@ -5878,16 +5878,16 @@ ld_compute_attr :: proc(mi: int, stmt: u32, b: Ld_Bind) {
 		ld_modules[mi].user_aliases[b.name] = t
 		return
 	}
-	exp, found := ld_modules[b.target].exports[b.attr]
-	if found {
-		ld_bind_from(mi, stmt, b.name, exp)
-		return
-	}
 	if ld_modules[b.target].has_dyn_attrs {
 		copy_name := ld_mangle(mi, b.name)
 		ld_modules[mi].rename[b.name] = copy_name
 		ld_add_export(mi, b.name, .Global, copy_name, false, 0)
 		ld_record_mod_get(stmt, copy_name, intern(ld_shown_name(b.target)), b.attr)
+		return
+	}
+	exp, found := ld_modules[b.target].exports[b.attr]
+	if found {
+		ld_bind_from(mi, stmt, b.name, exp)
 		return
 	}
 	getattr_exp, has_getattr := ld_modules[b.target].exports[intern("__getattr__")]
