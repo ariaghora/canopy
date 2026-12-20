@@ -596,6 +596,14 @@ rt_bool rt_issubclass(rt_val c, rt_val spec)
             return false;
         }
     }
+    if (rt_val_is_obj(spec)) {
+        rt_val miss = rt_val_dummy();
+        rt_val chk = rt_val_getattr_default(rt_val_class(rt_val_obj_ptr(spec)->cls), rt_wk(RT_WK_SUBCLASSCHECK), miss);
+        if (!rt_val_is_dummy(chk)) {
+            rt_val args[2] = { spec, c };
+            return rt_val_truthy(rt_val_call(chk, args, 2));
+        }
+    }
     rt_fail("TypeError", "issubclass() arg 2 must be a class, a tuple of classes, or a union");
 }
 
