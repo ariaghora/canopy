@@ -24,16 +24,20 @@ def deld(obj, name):
     delattr(obj, name)
 
 
+def same(a, b):
+    return id(a) == id(b)
+
+
 print("=== 1. module exports & identity ===")
 for name in ("Placeholder", "_PlaceholderType", "partial", "reduce", "cmp_to_key", "_lru_cache_wrapper"):
-    print(name, hasattr(_functools, name), getattr(functools, name) is getattr(_functools, name))
+    print(name, hasattr(_functools, name), same(getattr(functools, name), getattr(_functools, name)))
 print("doc:", _functools.__doc__)
 
 
 print("=== 2. Placeholder & _PlaceholderType ===")
 P = _functools.Placeholder
 PT = _functools._PlaceholderType
-print("singleton:", PT() is P, type(P) is PT, PT.__module__, PT.__name__)
+print("singleton:", same(PT(), P), same(type(P), PT), PT.__module__, PT.__name__)
 print("repr/reduce:", repr(P), getd(P, "__reduce__")())
 print("PT(1):", expect_exc(lambda: PT(1)))
 print("PT(a=1):", expect_exc(lambda: PT(a=1)))
@@ -120,7 +124,7 @@ print("p call:", p(2, 4, y=20, x=11))
 p2 = _functools.partial(p, 20, P, 40, x=99, z=30)
 print("p2 args/kw:", p2.args, p2.keywords)
 print("p2 call:", p2(30))
-print("p2 func is collect:", p2.func is collect)
+print("p2 func is collect:", same(p2.func, collect))
 
 # Many args (>16 pos and >16 kw)
 many_kw = {f"k{i}": i for i in range(20)}
@@ -146,7 +150,7 @@ print("p3 dict:", p3.__dict__, p3.tag)
 print("del dict:", expect_exc(lambda: deld(p3, "__dict__")))
 print("bad dict:", expect_exc(lambda: setd(p3, "__dict__", 123)))
 red_cls, red_args, red_state = getd(p3, "__reduce__")()
-print("reduce:", red_cls is _functools.partial, red_args == (collect,), red_state[1], red_state[2], red_state[3])
+print("reduce:", same(red_cls, _functools.partial), red_args == (collect,), red_state[1], red_state[2], red_state[3])
 p4 = _functools.partial(collect)
 getd(p4, "__setstate__")((collect, (10, P, 30), {"k": 1}, {"bar": 9}))
 print("setstate:", p4.args, p4.keywords, p4.__dict__, p4(20))
@@ -161,7 +165,7 @@ print("cyclic repr has ...:", "..." in repr(p_cyc))
 
 # Subclass partial flattening & descriptor binding
 sp_flat = _functools.partial(SubPartial(collect, 1, a=2), 3, b=4)
-print("flat subpartial:", type(sp_flat) is _functools.partial, sp_flat.func is collect, sp_flat.args, sp_flat.keywords)
+print("flat subpartial:", same(type(sp_flat), _functools.partial), same(sp_flat.func, collect), sp_flat.args, sp_flat.keywords)
 
 
 class Host:
@@ -171,7 +175,7 @@ class Host:
     bound_p = _functools.partial(lambda self, x: (self.v, x), x=42)
 
 
-print("partial __get__:", Host(7).bound_p(), getd(Host.bound_p, "__get__")(None, Host) is Host.bound_p)
+print("partial __get__:", Host(7).bound_p(), same(getd(Host.bound_p, "__get__")(None, Host), Host.bound_p))
 
 
 print("=== 7. lru_cache & _lru_cache_wrapper ===")
@@ -276,7 +280,7 @@ def docfn(x):
     return x + 1
 
 
-print("meta:", docfn.__name__, getd(docfn, "__wrapped__")(5), copy.copy(docfn) is docfn, copy.deepcopy(docfn) is docfn, getd(docfn, "__reduce__")())
+print("meta:", docfn.__name__, getd(docfn, "__wrapped__")(5), same(copy.copy(docfn), docfn), same(copy.deepcopy(docfn), docfn), getd(docfn, "__reduce__")())
 
 
 class Calc:
@@ -291,7 +295,7 @@ class Calc:
 c1 = Calc(10)
 c2 = Calc(20)
 print("method cache:", c1.add(5), c2.add(5), c1.add(5), Calc.add.cache_info())
-print("method __get__ None:", getd(Calc.add, "__get__")(None, Calc) is Calc.add)
+print("method __get__ None:", same(getd(Calc.add, "__get__")(None, Calc), Calc.add))
 
 # Recursion & re-entrancy
 @functools.lru_cache(maxsize=None)
