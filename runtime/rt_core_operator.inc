@@ -8,12 +8,10 @@
 static rt_val opx_index(rt_val *a, int64_t n)
 {
     if (n != 1) rt_fail_fmt("TypeError", "index() takes exactly one argument (%lld given)", (long long)n);
-    rt_val v = a[0];
+    rt_val v = a[0], out;
     if (rt_val_is_bool(v)) return rt_val_int(rt_val_i48(v));   /* PyNumber_Index gives an exact int */
     if (rt_val_is_int(v) || rt_val_is_big(v)) return v;
-    rt_val out;
-    if (rt_val_is_obj(v) && rt_obj_special(v, "__index__", NULL, 0, &out)) {
-        if (!rt_val_is_int(out) && !rt_val_is_bool(out) && !rt_val_is_big(out)) rt_fail_fmt("TypeError", "__index__ returned non-int (type %s)", tag_name(out));
+    if (rt_obj_try_index(v, &out)) {
         return rt_val_is_bool(out) ? rt_val_int(rt_val_i48(out)) : out;
     }
     rt_fail_fmt("TypeError", "'%s' object cannot be interpreted as an integer", tag_name(v));
