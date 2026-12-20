@@ -45,6 +45,7 @@ typedef struct pyb_exc_cls_entry {
     PyTypeObject *py_type;
     rt_class cls;
     rt_class *bases[1];
+    rt_slot slots[1];
     char *name_copy;
     struct pyb_exc_cls_entry *next;
 } pyb_exc_cls_entry;
@@ -757,6 +758,21 @@ static PyObject *pyb_make_inst_proxy(rt_val v, int depth)
     return (PyObject *)inst;
 }
 
+static rt_val pyb_exc_getattr_fn(rt_val *a, int64_t n)
+{
+    if (n != 2 || !rt_val_is_str(a[1])) rt_fail("TypeError", "__getattr__() expects (self, name)");
+    rt_val orig = rt_val_none();
+    if (rt_val_is_obj(a[0]) && rt_obj_extra_get(rt_val_obj_ptr(a[0]), rt_name_c("__canopy_pyexc__"), &orig) && rt_val_is_pyobj(orig)) {
+        const rt_str *ns = rt_val_str_ptr(a[1]);
+        const rt_name *nm = rt_name_intern(*ns);
+        return rt_val_getattr(orig, nm);
+    }
+    const rt_str *ns = rt_val_str_ptr(a[1]);
+    const char *cname = rt_val_is_obj(a[0]) && rt_val_obj_ptr(a[0])->cls ? rt_val_obj_ptr(a[0])->cls->name : "Exception";
+    rt_fail_fmt("AttributeError", "'%s' object has no attribute '%.*s'", cname, (int)ns->len, ns->p ? ns->p : "");
+}
+static rt_func pyb_fn_exc_getattr = { .fn = pyb_exc_getattr_fn, .name = "__getattr__", .nparams = 2 };
+
 /* ---------- exception bridging (CPython PyErr -> Canopy rt_raise_val) ---------- */
 
 static rt_class *pyb_custom_exc_class(PyTypeObject *tp, const char *short_nm, rt_class *base_cls)
@@ -783,9 +799,12 @@ static rt_class *pyb_custom_exc_class(PyTypeObject *tp, const char *short_nm, rt
     memcpy(e->name_copy, short_nm, nlen + 1u);
     e->py_type = tp;
     e->bases[0] = base_cls;
+    e->slots[0] = (rt_slot)RT_SLOT_FN("__getattr__", pyb_fn_exc_getattr);
     e->cls.name = e->name_copy;
     e->cls.size = sizeof(struct rt_exc);
-    e->cls.ready = RT_CLS_BUILTIN;
+    e->cls.slots = e->slots;
+    e->cls.nslots = 1;
+    e->cls.ready = RT_CLS_BUILTIN | RT_CLS_HAS_GETATTR;
     e->cls.bases = e->bases;
     e->cls.nbases = 1;
     e->cls.is_exc = 1;

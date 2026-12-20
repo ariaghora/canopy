@@ -1176,7 +1176,7 @@ static bool attr_lookup_impl(rt_val recv, const rt_name *n, rt_val *out, bool ra
                 if (!rt_val_is_obj(pv) && builtin_attr(pv, n, probe ? NULL : out)) return true;
             }
             rt_val ga;
-            if (!raw && cls_live && mro_method(rt_val_obj_ptr(recv)->cls, rt_wk(RT_WK_GETATTR), &ga)) {
+            if (!raw && (cls_live || (rt_val_obj_ptr(recv)->cls->ready & RT_CLS_HAS_GETATTR)) && mro_method(rt_val_obj_ptr(recv)->cls, rt_wk(RT_WK_GETATTR), &ga)) {
                 rt_val arg = rt_val_str(n->s);
                 rt_try t;
                 rt_try_push(&t);
