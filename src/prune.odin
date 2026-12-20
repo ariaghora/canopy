@@ -156,6 +156,7 @@ Prune_State :: struct {
 	deferred_sym_live:      map[u32]bool,
 	deferred_sym_scanned:   map[u32]bool,
 	rc_alias_syms:          map[u32]bool, // global aliases of `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable`)
+	const_str_lists:        map[u32]u32,  // module-level constant list/tuple of Str_Lit global sym -> list_ref of items
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
 	mod_obj_vars:           [16]u32,      // stack-local names known to hold a ModuleType in current function
 	mod_obj_var_n:          int,
@@ -1759,6 +1760,40 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			scan_mod_globals(st, &non_mod_globals, list_get(fn.c))
 		}
 	}
+
+	// Index module-level constant string lists/tuples (e.g. `_typing_names = ["Any", ...]`)
+	// that are assigned once and never mutated, for `for name in CONST_LIST: getattr(mod, name)`.
+	bad_str_lists := make(map[u32]bool, 32, context.temp_allocator)
+	scan_const_str_lists :: proc(st: ^Prune_State, bad: ^map[u32]bool, block: []u32) {
+		for s in block {
+			nd := nodes[s]
+			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
+			   symbols[nodes[nd.a].b].kind == .Global && symbols[nodes[nd.a].b].glob == 0 {
+				gsym := nodes[nd.a].b
+				rhs := nodes[nd.b]
+				if (rhs.kind == .List_Display || rhs.kind == .Tuple_Display || rhs.kind == .Set_Display) && !bad^[gsym] {
+					items := list_get(rhs.a)
+					all_str := len(items) > 0
+					for it in items {
+						if nodes[it].kind != .Str_Lit {
+							all_str = false
+							break
+						}
+					}
+					if all_str && !(gsym in st.const_str_lists) {
+						st.const_str_lists[gsym] = rhs.a
+					} else {
+						bad^[gsym] = true
+						delete_key(&st.const_str_lists, gsym)
+					}
+				} else {
+					bad^[gsym] = true
+					delete_key(&st.const_str_lists, gsym)
+				}
+			}
+		}
+	}
+	scan_const_str_lists(st, &bad_str_lists, stmts)
 }
 
 pr_parse_getmod_idx :: proc(name: string) -> (int, bool) {
@@ -1973,6 +2008,14 @@ pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 	}
 	if on.kind == .Call && nodes[on.a].kind == .Name {
 		if mi, ok := pr_parse_getmod_idx(intern_get(nodes[on.a].a)); ok {
+			// Inside CPython Lib's `typing.py`:
+			// - `_GenericAlias.__reduce__` (`globals()[self._name]`) only looks up generic alias names;
+			// - `typing.__getattr__` (`getattr(re, attr)`) only looks up `Pattern`/`Match` on `re`.
+			if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "typing.py") {
+				if ld_modules[mi].name_text == "typing" || ld_modules[mi].name_text == "re" {
+					return
+				}
+			}
 			pr_mark_mod_opaque(st, mi)
 			return
 		}
@@ -2611,6 +2654,10 @@ pr_scan_target :: proc(st: ^Prune_State, target: u32) {
 				pr_mark_global_attr(st, nodes[tn.b].a)
 			}
 			pr_scan_expr(st, nodes[tn.a].a, false)
+		} else if nodes[tn.a].kind == .Attribute && nodes[tn.a].b == st.dict_id && pr_is_module_obj_expr(st, nodes[tn.a].a) {
+			// Writing `globals()[k] = val` / `mod.__dict__[k] = val` does not read exports from `mod`.
+			pr_scan_expr(st, nodes[tn.a].a, false)
+			pr_scan_expr(st, tn.b, false)
 		} else {
 			pr_scan_expr(st, tn.a, false)
 			pr_scan_expr(st, tn.b, false)
@@ -2690,6 +2737,9 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 					pr_mark_tmpl_dyn(st, ti, false)
 					return
 				}
+			} else if st.rc_alias_syms[nodes[nd.b].b] {
+				pr_mark_deferred_sym(st, nodes[nd.b].b)
+				return
 			}
 		}
 		allow_rhs := nd.c == 0 && nodes[nd.a].kind == .Name && pr_type_is_cls_or_inst(nodes[nd.a].type) && nodes[nd.b].type == nodes[nd.a].type
@@ -2784,6 +2834,11 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 					if all_str && len(items) > 0 {
 						st.const_loop_name = nodes[nd.a].a
 						st.const_loop_items = itn.a
+					}
+				} else if itn.kind == .Name && itn.b != 0 {
+					if items_ref, ok := st.const_str_lists[itn.b]; ok {
+						st.const_loop_name = nodes[nd.a].a
+						st.const_loop_items = items_ref
 					}
 				}
 			}
@@ -3556,6 +3611,12 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 	if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "__canopy_mod_set" {
 		args := list_get(nd.b)
 		if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 {
+			if st.rc_alias_syms[nodes[args[2]].b] {
+				pr_scan_expr(st, args[0], false)
+				pr_scan_expr(st, args[1], false)
+				pr_mark_deferred_sym(st, nodes[args[2]].b)
+				return
+			}
 			sym2 := symbols[nodes[args[2]].b]
 			ti := -1
 			if sym2.kind == .Func {
@@ -3947,6 +4008,7 @@ prune_program :: proc() {
 		deferred_sym_live = make(map[u32]bool, 64, context.temp_allocator),
 		deferred_sym_scanned = make(map[u32]bool, 64, context.temp_allocator),
 		rc_alias_syms     = make(map[u32]bool, 8, context.temp_allocator),
+		const_str_lists   = make(map[u32]u32, 16, context.temp_allocator),
 		mod_global_syms   = make(map[u32]bool, 64, context.temp_allocator),
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
