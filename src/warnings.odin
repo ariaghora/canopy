@@ -92,8 +92,6 @@ W_Func_State :: struct {
 
 W_Var :: struct {
 	name:         u32,
-	label:        string, // "variable 'x'" for the mixed hint
-	decl_label:   string, // "x" or "parameter 'x'" in an annotation-conflict message
 	wtype:        ^WType,
 	declared:     bool,
 	is_param:     bool,
@@ -156,6 +154,9 @@ w_methods:        map[u64]^W_Func
 w_method_of_node: map[u32]^W_Func
 w_fields:         map[u64]^W_Field
 w_scopes:         [dynamic]^W_Scope
+w_scope_pool:     [dynamic]^W_Scope // reusable scopes indexed by nesting depth (avoids ~150k map allocs)
+w_var_slabs:      [dynamic]^[1024]W_Var // flat slab pool for W_Var (reset each w_run_pass)
+w_var_pool_count: int
 w_module_scope:   ^W_Scope
 w_cache:          []^WType
 w_diags:          [dynamic]W_Diag
@@ -1278,6 +1279,9 @@ w_annotation_build :: proc(n: u32) -> ^WType {
 // ---------------------------------------------------------------------------
 
 w_add_diag :: proc(pos: u32, kind: W_Diag_Kind, format: string, args: ..any) {
+	if w_warn_options.off {
+		return
+	}
 	key := (u64(pos) << 4) | u64(kind)
 	if w_diag_keys[key] {
 		return
@@ -1358,36 +1362,61 @@ w_print_diag :: proc(d: W_Diag, as_error: bool) {
 // Scopes and declarations
 // ---------------------------------------------------------------------------
 
-w_new_scope :: proc(owner: u32 = 0) -> ^W_Scope {
-	s := new(W_Scope)
-	s.vars = make(map[u32]^W_Var, 16)
+w_var_label :: proc(v: ^W_Var) -> string {
+	return fmt.aprintf("%s '%s'", "parameter" if v.is_param else "variable", intern_get(v.name))
+}
+
+w_var_decl_label :: proc(v: ^W_Var) -> string {
+	if v.is_param {
+		return fmt.aprintf("parameter '%s'", intern_get(v.name))
+	}
+	return intern_get(v.name)
+}
+
+w_push_scope :: proc(owner: u32 = 0) -> ^W_Scope {
+	depth := len(w_scopes)
+	if depth >= len(w_scope_pool) {
+		s := new(W_Scope)
+		s.vars = make(map[u32]^W_Var, 16)
+		append(&w_scope_pool, s)
+	}
+	s := w_scope_pool[depth]
+	clear(&s.vars)
 	s.owner = owner
+	append(&w_scopes, s)
 	return s
 }
 
-w_new_var :: proc(name: u32, label, decl_label: string, is_param: bool) -> ^W_Var {
-	v := new(W_Var)
-	v.name = name
-	v.label = label
-	v.decl_label = decl_label
-	v.wtype = wn_unknown
-	v.is_param = is_param
-	v.seen = make([dynamic]^WType, 0, 2, context.allocator)
+w_alloc_var :: proc(name: u32, is_param: bool) -> ^W_Var {
+	slab_idx := w_var_pool_count >> 10
+	slot_idx := w_var_pool_count & 1023
+	w_var_pool_count += 1
+	if slab_idx >= len(w_var_slabs) {
+		append(&w_var_slabs, new([1024]W_Var))
+	}
+	v := &w_var_slabs[slab_idx][slot_idx]
+	v^ = W_Var {
+		name     = name,
+		wtype    = wn_unknown,
+		is_param = is_param,
+	}
 	return v
 }
 
-w_scope_get_create :: proc(scope: ^W_Scope, name: u32, label, decl_label: string, is_param: bool) -> ^W_Var {
+w_scope_get_create :: proc(scope: ^W_Scope, name: u32, is_param: bool) -> ^W_Var {
 	if v, ok := scope.vars[name]; ok {
 		return v
 	}
-	v := w_new_var(name, label, decl_label, is_param)
+	v := w_alloc_var(name, is_param)
 	v.owner = scope.owner
-	k := w_scope_key(scope.owner, name)
-	if w_var_widened[k] {
-		v.widened = true
-	}
-	if w_var_tainted[k] {
-		v.tainted = true
+	if len(w_var_widened) > 0 || len(w_var_tainted) > 0 {
+		k := w_scope_key(scope.owner, name)
+		if len(w_var_widened) > 0 && w_var_widened[k] {
+			v.widened = true
+		}
+		if len(w_var_tainted) > 0 && w_var_tainted[k] {
+			v.tainted = true
+		}
 	}
 	scope.vars[name] = v
 	return v
@@ -1478,7 +1507,7 @@ w_note_untyped_var :: proc(v: ^W_Var, vt: ^WType, pos: u32) {
 	v.wtype = wn_unknown
 	if w_warn_options.mixed && !v.mixed_warned {
 		v.mixed_warned = true
-		w_add_diag(pos, .Mixed, "%s holds %s and %s, so it is stored as a tagged value and access is slower [-Wmixed]", v.label, w_type_name(prev), w_type_name(vt))
+		w_add_diag(pos, .Mixed, "%s holds %s and %s, so it is stored as a tagged value and access is slower [-Wmixed]", w_var_label(v), w_type_name(prev), w_type_name(vt))
 	}
 }
 
@@ -1679,14 +1708,17 @@ w_build_classes_and_funcs :: proc() {
 }
 
 w_is_math_alias :: proc(n: u32) -> bool {
-	if n == 0 || nodes[n].kind != .Name {
+	if len(w_math_aliases) == 0 || n == 0 || nodes[n].kind != .Name {
 		return false
 	}
 	name := nodes[n].a
+	if !w_math_aliases[name] {
+		return false
+	}
 	if _, is_var := w_lookup_var_opt(name); is_var {
 		return false
 	}
-	return w_math_aliases[name]
+	return true
 }
 
 w_math_fn_wtype :: proc(fn: Math_Fn) -> ^WType {
@@ -2646,13 +2678,13 @@ w_expr_uncached :: proc(n: u32) -> ^WType {
 w_expr_comp :: proc(n: u32) -> ^WType {
 	nd := nodes[n]
 	clauses := list_get(nd.b)
-	scope := w_new_scope(0xffff_ffff)
+	scope: ^W_Scope
 	pushed := false
 	for cf in clauses {
 		cfn := nodes[cf]
 		elem := w_iter_elem_node(cfn.b)
 		if !pushed {
-			append(&w_scopes, scope)
+			scope = w_push_scope(0xffff_ffff)
 			pushed = true
 		}
 		w_bind_comp_target(cfn.a, elem, scope)
@@ -2689,7 +2721,7 @@ w_bind_comp_target :: proc(target: u32, elem: ^WType, scope: ^W_Scope) {
 		if w_hidden(name) {
 			return
 		}
-		v := w_scope_get_create(scope, name, fmt.aprintf("variable '%s'", intern_get(name)), intern_get(name), false)
+		v := w_scope_get_create(scope, name, false)
 		v.declared = true
 		v.wtype = elem
 		v.origin = W_Origin{}
@@ -2706,16 +2738,14 @@ w_expr_lambda :: proc(n: u32) -> ^WType {
 	nd := nodes[n]
 	saved := w_cur_state
 	w_cur_state = nil
-	scope := w_new_scope(0xffff_ffff)
+	scope := w_push_scope(0xffff_ffff)
 	params := list_get(nd.a)
 	for i := 0; i + 2 < len(params); i += 3 {
 		pname := params[i]
-		label := fmt.aprintf("parameter '%s'", intern_get(pname))
-		v := w_scope_get_create(scope, pname, label, label, true)
+		v := w_scope_get_create(scope, pname, true)
 		v.is_param = true
 		v.declared = false
 	}
-	append(&w_scopes, scope)
 	_ = w_expr(nd.b)
 	pop(&w_scopes)
 	w_cur_state = saved
@@ -2739,7 +2769,7 @@ w_check_call :: proc(n: u32) -> ^WType {
 		if recv != nil && recv.kind == .Instance {
 			if mf, ok := w_methods[w_field_key(int(recv.cls), name)]; ok {
 				tainted := w_check_call_args(mf, nd, 1)
-				if w_func_return_value[nodes[mf.node].pos] || w_func_ret_loose[nodes[mf.node].pos] || tainted {
+				if tainted || (len(w_func_return_value) > 0 && w_func_return_value[nodes[mf.node].pos]) || (len(w_func_ret_loose) > 0 && w_func_ret_loose[nodes[mf.node].pos]) {
 					return wn_loose
 				}
 				if mf.ret_ann {
@@ -2801,12 +2831,12 @@ w_check_call :: proc(n: u32) -> ^WType {
 		}
 		if f, ok := w_funcs[cn.a]; ok {
 			tainted := false
-			if w_func_dup[cn.a] {
+			if len(w_func_dup) > 0 && w_func_dup[cn.a] {
 				w_eval_all_args(nd)
 			} else {
 				tainted = w_check_call_args(f, nd, 0)
 			}
-			if w_func_ret_loose[nodes[f.node].pos] || tainted {
+			if tainted || (len(w_func_ret_loose) > 0 && w_func_ret_loose[nodes[f.node].pos]) {
 				return wn_loose
 			}
 			if f.ret_ann {
@@ -2837,7 +2867,7 @@ w_collect_annotations :: proc(ref: u32, scope: ^W_Scope) {
 		case .Ann_Assign:
 			tn := nodes[nd.a]
 			if tn.kind == .Name && !w_hidden(tn.a) {
-				v := w_scope_get_create(scope, tn.a, fmt.aprintf("variable '%s'", intern_get(tn.a)), intern_get(tn.a), false)
+				v := w_scope_get_create(scope, tn.a, false)
 				if !v.declared && !v.is_param {
 					v.declared = true
 					v.wtype = w_annotation(nd.b)
@@ -2849,7 +2879,7 @@ w_collect_annotations :: proc(ref: u32, scope: ^W_Scope) {
 			if ann, annotated := ld_dyn_annotation[stmt]; annotated && w_module_scope != nil {
 				tn := nodes[nd.a]
 				if tn.kind == .Name && !w_hidden(tn.a) {
-					v := w_scope_get_create(w_module_scope, tn.a, fmt.aprintf("variable '%s'", intern_get(tn.a)), intern_get(tn.a), false)
+					v := w_scope_get_create(w_module_scope, tn.a, false)
 					if !v.declared && !v.is_param {
 						v.declared = true
 						v.wtype = w_annotation(ann)
@@ -2881,7 +2911,7 @@ w_collect_target :: proc(target: u32, scope: ^W_Scope) {
 	#partial switch tn.kind {
 	case .Name:
 		if !w_hidden(tn.a) && .Global_Target not_in tn.flags {
-			_ = w_scope_get_create(scope, tn.a, fmt.aprintf("variable '%s'", intern_get(tn.a)), intern_get(tn.a), false)
+			_ = w_scope_get_create(scope, tn.a, false)
 		}
 	case .Tuple_Display, .List_Display:
 		for e in list_get(tn.a) {
@@ -2950,8 +2980,10 @@ w_warn_var_conflict :: proc(v: ^W_Var, vt: ^WType, pos: u32) {
 		}
 	}
 	v.container_alias = w_value_alias_shape(vt)
-	desc := w_origin_desc(v.origin, v.decl_label, v.wtype)
-	w_add_diag(pos, .Annotation, "%s, but %s is assigned here [-Wannotation]", desc, w_type_name(vt))
+	if !w_warn_options.off {
+		desc := w_origin_desc(v.origin, w_var_decl_label(v), v.wtype)
+		w_add_diag(pos, .Annotation, "%s, but %s is assigned here [-Wannotation]", desc, w_type_name(vt))
+	}
 }
 
 w_warn_field_conflict :: proc(fld: ^W_Field, vt: ^WType, pos: u32) {
@@ -2998,7 +3030,7 @@ w_store_target :: proc(target: u32, vt: ^WType, value_pos: u32) {
 		if .Global_Target in tn.flags && w_module_scope != nil {
 			scope = w_module_scope // `global x`, and the module body that runs in its init function: the module variable, not a local of the function
 		}
-		v := w_scope_get_create(scope, name, fmt.aprintf("variable '%s'", intern_get(name)), intern_get(name), false)
+		v := w_scope_get_create(scope, name, false)
 		if v.declared {
 			w_warn_var_conflict(v, vt, tn.pos)
 		} else if !v.is_param {
@@ -3125,7 +3157,7 @@ w_walk_stmt :: proc(s: u32) {
 				vt = w_expr(nd.c)
 			}
 			scope := w_scopes[len(w_scopes) - 1]
-			v := w_scope_get_create(scope, tn.a, fmt.aprintf("variable '%s'", intern_get(tn.a)), intern_get(tn.a), false)
+			v := w_scope_get_create(scope, tn.a, false)
 			if !v.declared && !v.is_param {
 				v.declared = true
 				v.wtype = w_annotation(nd.b)
@@ -3270,18 +3302,17 @@ w_walk_stmts :: proc(ref: u32) {
 
 w_check_function :: proc(node: u32, cid: int, sig: ^W_Func) {
 	saved_state := w_cur_state
-	state := new(W_Func_State)
-	state.sig = sig
-	state.label = sig.label
-	state.returns = make([dynamic]^WType, 0, 4, context.allocator)
-	w_cur_state = state
+	state := W_Func_State {
+		sig     = sig,
+		label   = sig.label,
+		returns = make([dynamic]^WType, 0, 4, context.temp_allocator),
+	}
+	w_cur_state = &state
 
-	scope := w_new_scope(node)
-	append(&w_scopes, scope)
+	scope := w_push_scope(node)
 	for i in 0 ..< len(sig.params) {
 		p := sig.params[i]
-		label := fmt.aprintf("parameter '%s'", intern_get(p.name))
-		v := w_scope_get_create(scope, p.name, label, label, true)
+		v := w_scope_get_create(scope, p.name, true)
 		if cid >= 0 && i == 0 {
 			v.declared = true
 			v.wtype = w_instance_type(cid)
@@ -3336,8 +3367,8 @@ w_run_pass :: proc() {
 	w_build_classes_and_funcs()
 	w_build_fields()
 
-	w_module_scope = w_new_scope()
-	append(&w_scopes, w_module_scope)
+	w_var_pool_count = 0
+	w_module_scope = w_push_scope()
 	w_collect_annotations(nodes[module_root].a, w_module_scope)
 	for stmt in list_get(nodes[module_root].a) {
 		nd := nodes[stmt]
