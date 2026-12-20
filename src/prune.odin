@@ -108,6 +108,7 @@ Prune_Log :: struct {
 	all_reflection:         bool,
 	all_mods_opaque:        bool,
 	dataclass_mods_opaque:  bool,
+	enum_mods_opaque:       bool,
 	computed_read_refl:     bool, // unconstrained getattr/hasattr/dir/__dict__ on unknown Value: only affects already-used/escaping classes
 	computed_set_refl:      bool, // unconstrained setattr/delattr on unknown Value: only affects @property / data descriptors of used classes
 	has_custom_metaclass:   bool,
@@ -133,6 +134,7 @@ Prune_State :: struct {
 	all_reflection:         bool,
 	all_mods_opaque:        bool,
 	dataclass_mods_opaque:  bool,
+	enum_mods_opaque:       bool,
 	computed_read_refl:     bool,
 	computed_set_refl:      bool,
 	has_custom_metaclass:   bool,
@@ -1255,12 +1257,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 									if bn.kind == .Name && bn.b != 0 {
 										bsym := symbols[bn.b]
 										if bsym.kind == .Builtin && bsym.builtin == .Type {
-											// Metaclass definition `class MyMeta(type):`
-											cls_nm := intern_get(nodes[pargs[1]].a) if (len(pargs) >= 2 && nodes[pargs[1]].kind == .Str_Lit) else ""
-											if !pr_is_lib_meta_def(nd.pos, cls_nm) {
-												rc.is_custom_meta = true
-												rc.opaque = true
-											}
+											// Metaclass definition `class MyMeta(type):`: MyMeta itself uses `type`
+											// as its metaclass; classes using `metaclass=MyMeta` get `is_custom_meta`/`opaque`.
 										} else if bsym.kind == .Global {
 											append(&rc.base_syms, bn.b)
 										} else if bsym.kind == .Class {
@@ -1790,6 +1788,33 @@ pr_mark_dataclass_mods_opaque :: proc(st: ^Prune_State) {
 	}
 }
 
+pr_mark_enum_mods_opaque :: proc(st: ^Prune_State) {
+	if st.enum_mods_opaque {
+		return
+	}
+	if st.log != nil {
+		st.log.enum_mods_opaque = true
+		return
+	}
+	st.enum_mods_opaque = true
+	e_id := intern("enum")
+	en_id := intern("Enum")
+	ie_id := intern("IntEnum")
+	if_id := intern("IntFlag")
+	for &mo in st.mod_objs {
+		if mo.opaque || mo.mod_idx < 0 || mo.mod_idx >= len(ld_modules) {
+			continue
+		}
+		rec := ld_modules[mo.mod_idx]
+		is_user := !ld_in_lib(rec.path) && !strings.contains(rec.path, "site-packages")
+		uses_en := is_user || (e_id in rec.user_aliases) || (en_id in rec.rename) || (ie_id in rec.rename) || (if_id in rec.rename)
+		if uses_en {
+			mo.opaque = true
+			st.changed = true
+		}
+	}
+}
+
 // Records dynamic reflection (`getattr`/`dir`/`vars`/`__dict__`) on a module object expression.
 pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 	if obj == 0 {
@@ -1822,6 +1847,10 @@ pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 		if ld_in_lib(p) {
 			if strings.has_suffix(p, "dataclasses.py") {
 				pr_mark_dataclass_mods_opaque(st)
+				return
+			}
+			if strings.has_suffix(p, "enum.py") {
+				pr_mark_enum_mods_opaque(st)
 				return
 			}
 			if strings.has_suffix(p, "encodings/__init__.py") || strings.has_suffix(p, "encodings\\__init__.py") {
@@ -2191,6 +2220,12 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "os.py") &&
 	   nodes[obj].kind == .Attribute && intern_get(nodes[obj].b) == "_stream" {
 		pr_mark_io_stream_attrs(st)
+		return true
+	}
+	// Inside CPython Lib's `enum.py`, reflection in `EnumType`/`property` only inspects Enum classes
+	// (which already have `is_custom_meta = true` and `opaque = true` via `metaclass=EnumType`).
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "enum.py") {
+		pr_mark_enum_mods_opaque(st)
 		return true
 	}
 	if cid, ok := pr_node_static_cls_cid(obj); ok {
@@ -3472,6 +3507,9 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		}
 		if lg.dataclass_mods_opaque {
 			pr_mark_dataclass_mods_opaque(st)
+		}
+		if lg.enum_mods_opaque {
+			pr_mark_enum_mods_opaque(st)
 		}
 		if lg.computed_read_refl {
 			pr_mark_computed_read_refl(st)
