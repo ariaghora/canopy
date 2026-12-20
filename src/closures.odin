@@ -1000,6 +1000,16 @@ cv_rw_stmt :: proc(s: u32, out: ^[dynamic]u32) {
 				append(&post, node_add(Node{kind = .Assign, pos = nd.pos, a = target, b = value}))
 				continue
 			}
+			if nd.d != 1 {
+				if is_cell, _ := cv_cell_info(bound); is_cell {
+					cv_counter += 1
+					tmp := intern(fmt.tprintf("__canopy_ic%d_%s", cv_counter, intern_get(bound)))
+					append(&fresh, words[i], tmp)
+					call := cv_call(nd.pos, "__canopy_cell_set", cv_cell_ref(cv_si, bound, nd.pos), node_add(Node{kind = .Name, pos = nd.pos, a = tmp}))
+					append(&post, p_mk(.Expr_Stmt, nd.pos, call))
+					continue
+				}
+			}
 			append(&fresh, words[i], words[i + 1])
 			cv_check_import_name(nd.pos, bound)
 		}
