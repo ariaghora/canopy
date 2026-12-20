@@ -6917,7 +6917,7 @@ ck_dunder_class_store_ok :: proc(target: u32) -> bool {
 		return true
 	}
 	name := intern_get(tn.b)
-	return name == "__module__" || name == "__isabstractmethod__" || name == "__abstractmethods__" || name == "__doc__" || name == "__objclass__"
+	return name == "__module__" || name == "__isabstractmethod__" || name == "__abstractmethods__" || name == "__doc__" || name == "__objclass__" || name == "__traceback__"
 }
 
 // A statement of the program may reach a dunder store target before the value is evaluated.
@@ -7928,7 +7928,7 @@ ck_is_loadable_dunder :: proc(name: u32) -> bool {
 		text == "__get__" || text == "__set__" || text == "__delete__" || text == "__notes__" ||
 		text == "__doc__" ||
 		text == "__all__" ||
-		text == "__cause__" || text == "__context__" || text == "__suppress_context__" || text == "__dict__" || text == "__slots__" || text == "__match_args__" ||
+		text == "__cause__" || text == "__context__" || text == "__suppress_context__" || text == "__traceback__" || text == "__dict__" || text == "__slots__" || text == "__match_args__" ||
 		text == "__bound__" || text == "__constraints__" || text == "__covariant__" || text == "__contravariant__" ||
 		text == "__infer_variance__" || text == "__default__" || text == "__type_params__" || text == "__value__" ||
 		text == "__orig_bases__" || text == "__orig_class__" || text == "__annotations__" || text == "__annotate__" ||
