@@ -43,6 +43,7 @@ Cv_Scope :: struct {
 	parent:      int,
 	node:        u32, // the Func_Def or Lambda node
 	is_lambda:   bool,
+	is_comp:     bool, // hoisted comprehension/genexp scope (Node_Flag.Comp_Scope)
 	qual:        string, // __qualname__
 	top_idx:     int, // index, in the parent's body, of the top-level statement that holds this scope
 	locals:      map[u32]bool,
@@ -51,6 +52,7 @@ Cv_Scope :: struct {
 	simple_bind: map[u32]int, // top-level statement index of a plain `x = e` binding
 	glob:        map[u32]bool,
 	nonl:        map[u32]bool,
+	comp_walrus: map[u32]bool, // walrus targets inside a hoisted comprehension/genexp that bind in the enclosing non-comp scope
 	refs:        map[u32]bool,
 	unres:       map[u32]bool, // names used by the scope or by a nested one and not local to the scope
 	free:        [dynamic]u32, // captured names, sorted by interned id; the position is the index in the environment
@@ -86,6 +88,7 @@ cv_new_scope :: proc(parent: int, node: u32, is_lambda: bool, qual: string) -> i
 	sc.parent = parent
 	sc.node = node
 	sc.is_lambda = is_lambda
+	sc.is_comp = !is_lambda && (.Comp_Scope in nodes[node].flags)
 	sc.qual = qual
 	sc.locals = make(map[u32]bool)
 	sc.is_param = make(map[u32]bool)
@@ -93,6 +96,7 @@ cv_new_scope :: proc(parent: int, node: u32, is_lambda: bool, qual: string) -> i
 	sc.simple_bind = make(map[u32]int)
 	sc.glob = make(map[u32]bool)
 	sc.nonl = make(map[u32]bool)
+	sc.comp_walrus = make(map[u32]bool)
 	sc.refs = make(map[u32]bool)
 	sc.unres = make(map[u32]bool)
 	sc.free_set = make(map[u32]bool)
@@ -447,7 +451,19 @@ cv_expr :: proc(n: u32) {
 		// `(name := value)` binds the name in the scope being walked (also inside a comprehension: CPython binds it in the enclosing scope)
 		cv_expr(nd.b)
 		if !cv_rewriting {
-			cv_bind(nodes[nd.a].a, -1)
+			nm := nodes[nd.a].a
+			if cv_scopes[cv_si].is_comp {
+				k := cv_si
+				for k >= 0 && cv_scopes[k].is_comp {
+					cv_scopes[k].comp_walrus[nm] = true
+					k = cv_scopes[k].parent
+				}
+				if k >= 0 {
+					cv_scopes[k].comp_walrus[nm] = true
+				}
+			} else {
+				cv_bind(nm, -1)
+			}
 		} else {
 			cv_rw_walrus(n)
 		}
@@ -614,6 +630,30 @@ cv_finish :: proc(si: int) {
 	for nm in sc.nonl {
 		_, _ = delete_key(&sc.locals, nm)
 		sc.refs[nm] = true
+	}
+	if !sc.is_comp {
+		for nm in sc.comp_walrus {
+			if !sc.glob[nm] && !sc.nonl[nm] {
+				sc.locals[nm] = true
+				_, _ = delete_key(&sc.simple_bind, nm)
+				sc.bind_count[nm] += 2
+			}
+		}
+	} else {
+		for nm in sc.comp_walrus {
+			owner := sc.parent
+			for owner >= 0 && cv_scopes[owner].is_comp {
+				owner = cv_scopes[owner].parent
+			}
+			if owner < 0 || cv_scopes[owner].glob[nm] {
+				sc.glob[nm] = true
+				_, _ = delete_key(&sc.locals, nm)
+			} else {
+				sc.nonl[nm] = true
+				_, _ = delete_key(&sc.locals, nm)
+				sc.refs[nm] = true
+			}
+		}
 	}
 	// A name that an enclosing function binds only by an import is not captured: this scope repeats the import. A module is the same object
 	// however often it is imported, and it is not a value that a cell or the environment could hold.
@@ -1049,6 +1089,9 @@ cv_lift :: proc(d: u32) -> u32 {
 	lifted := intern(fmt.tprintf("__canopy_fn%d_%s", cv_counter, intern_get(nd.a)))
 	cv_counter += 1
 	call := cv_closure_call(nd.pos, p_mk(.Name, nd.pos, lifted), c, dflts[:], csc.qual)
+	if gen_nested[nd.a] {
+		gen_nested[lifted] = true
+	}
 	body := cv_rw_body(c, nd.c, nd.pos)
 	nodes[d].a = lifted
 	nodes[d].b = list_add(newparams[:])

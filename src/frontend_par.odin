@@ -277,6 +277,10 @@ fe_reset_worker_parser_state :: proc(worker_id: int) {
 
 	p_in_async = false
 	p_async_def = false
+	p_comp_await_depth = 0
+	p_bad_await_pos = 0
+	p_bad_await_is_comp = false
+	p_await_count = 0
 	p_with_async = false
 	p_class_decorated = false
 	p_rt_cls = 0

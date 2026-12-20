@@ -580,6 +580,9 @@ Node_Flag :: enum u8 {
 	Async_Gen, // F12: an `async def` whose body holds a `yield`: the call returns an async generator object
 	Lazy, // F12: set on an Import / Import_From written `lazy import ...` (PEP 810): the module is resolved on first use
 	Cls_Ns_Lookup, // set by the checker on a Name / Cell_Get inside a runtime class body: check ns first, fall back to enclosing value
+	Async_For, // PEP 530: set on a Comp_For node written `async for ...`
+	Comp_Scope, // PEP 530/572: set on a hoisted comprehension/genexp Func_Def so `:=` binds in the enclosing non-comprehension scope
+	Gen_Nested, // set on a Func_Def whose temporaries must live in the generator/coroutine frame
 }
 Node_Flags :: bit_set[Node_Flag;u16]
 

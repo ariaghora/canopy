@@ -3028,6 +3028,10 @@ ck_check_module :: proc() {
 ck_collect_lib_global_targets :: proc() {
 	for i := ck_lib_gt_scanned; i < len(nodes); i += 1 {
 		nd := nodes[i]
+		if nd.kind == .Walrus && .Global_Target in nodes[nd.a].flags {
+			append(&ck_lib_gt_nodes, nd.a)
+			continue
+		}
 		if nd.kind == .Name && .Global_Target in nd.flags && ld_pos_is_lib_or_tp(nd.pos) {
 			append(&ck_lib_gt_nodes, u32(i))
 		}

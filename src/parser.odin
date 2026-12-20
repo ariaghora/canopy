@@ -826,14 +826,28 @@ p_parse_lambda :: proc() -> u32 {
 	}
 	saved_gen := p_gen
 	saved_nested := p_gen_nested
+	saved_async := p_in_async
+	saved_comp_depth := p_comp_await_depth
+	saved_bad_pos := p_bad_await_pos
+	saved_bad_comp := p_bad_await_is_comp
+	saved_aw_cnt := p_await_count
 	p_gen = false
 	p_gen_nested = false
+	p_in_async = false
+	p_comp_await_depth = 0
+	p_bad_await_pos = 0
+	p_bad_await_is_comp = false
 	hoist_before := p_lambda_hoists
 	body := p_parse_expr()
 	is_gen := p_gen
 	is_nested := p_gen_nested
 	p_gen = saved_gen
 	p_gen_nested = saved_nested
+	p_in_async = saved_async
+	p_comp_await_depth = saved_comp_depth
+	p_bad_await_pos = saved_bad_pos
+	p_bad_await_is_comp = saved_bad_comp
+	p_await_count = saved_aw_cnt
 	p_cur_self = saved_self
 	p_cls_fn_depth = saved_cls_fn
 	p_in_lambda -= 1
@@ -852,6 +866,9 @@ p_parse_lambda :: proc() -> u32 {
 		append(&stmts, ..inner_defs[:])
 		append(&stmts, p_mk(.Return, pos, body))
 		flags: Node_Flags = {.Generator} if is_gen else {}
+		if is_nested {
+			flags += {.Gen_Nested}
+		}
 		fn := node_add(Node{kind = .Func_Def, pos = pos, a = name, b = params, c = list_add(stmts[:]), flags = flags})
 		if is_nested {
 			gen_nested[name] = true
@@ -1280,12 +1297,9 @@ p_parse_power :: proc() -> u32 {
 	start := p_pos()
 	base: u32
 	if p_is_kw(.Await) {
-		if !p_in_async {
-			p_fail(start, "'await' outside async function")
-		}
+		p_note_await(start, false)
 		p_advance()
 		base = cv_call(start, "__canopy_await", p_parse_primary())
-		p_gen_nested = true
 	} else {
 		base = p_parse_primary()
 	}
@@ -1450,14 +1464,25 @@ p_parse_call :: proc(callee: u32, start: u32) -> u32 {
 			}
 			apos := p_pos()
 			lam0 := p_lambda_hoists
+			use_head := len(args) == 0
+			head: Comp_Head_Save
+			if use_head {
+				head = p_comp_head_enter()
+			}
 			arg := p_parse_named(false)
 			if p_is_kw(.For) || p_is_kw(.Async) {
 				// a generator expression is only allowed as the sole argument: `f(x for x in y)`
 				if len(args) > 0 {
 					p_fail(apos, "Generator expression must be parenthesized")
 				}
-				clauses, inner_defs := p_parse_comp_clauses(lam0)
-				if p_is_fused_consumer(callee) && len(inner_defs) == 0 {
+				clauses, inner_defs, is_async, iter0_awaits := p_parse_comp_clauses(lam0, &head)
+				p_comp_await_depth = head.depth
+				p_bad_await_pos = head.bad_pos
+				p_bad_await_is_comp = head.bad_is_comp
+				p_await_count = head.await_cnt + iter0_awaits
+				if is_async {
+					arg = p_genexp_value(apos, arg, clauses, inner_defs[:], true)
+				} else if p_is_fused_consumer(callee) && len(inner_defs) == 0 && iter0_awaits == 0 {
 					arg = node_add(Node{kind = .Gen_Exp, pos = apos, a = arg, b = clauses})
 				} else {
 					arg = p_genexp_value(apos, arg, clauses, inner_defs[:])
@@ -1465,6 +1490,8 @@ p_parse_call :: proc(callee: u32, start: u32) -> u32 {
 				if !p_is_op(")") {
 					p_fail(apos, "Generator expression must be parenthesized")
 				}
+			} else if use_head {
+				p_comp_head_leave_not_comp(head)
 			}
 			append(&args, arg)
 		}
@@ -1532,16 +1559,24 @@ p_comp_pattern :: proc(target: u32, src: u32, clauses: ^[dynamic]u32) {
 	}
 }
 
-// One or more `for target in iterable [if cond]*` clauses (the current token is `for`): a list ref of Comp_For nodes.
-p_parse_comp_clauses :: proc(lam0: int) -> (u32, [dynamic]u32) {
+// One or more `[async] for target in iterable [if cond]*` clauses (the current token is `for` or `async`): a list ref of Comp_For nodes.
+p_parse_comp_clauses :: proc(lam0: int, head: ^Comp_Head_Save) -> (u32, [dynamic]u32, bool, int) {
 	clauses := make([dynamic]u32, 0, 4, context.temp_allocator)
 	iter0_start := -1
 	iter0_end := -1
+	has_async_for := false
+	iter0_awaits := 0
 	for p_is_kw(.For) || p_is_kw(.Async) {
-		if p_is_kw(.Async) {
-			p_fail(p_pos(), "async and await are not supported")
-		}
+		is_async_clause := false
 		fpos := p_pos()
+		if p_is_kw(.Async) {
+			is_async_clause = true
+			has_async_for = true
+			p_advance()
+			if !p_is_kw(.For) {
+				p_fail(p_pos(), "expected 'for' after 'async'")
+			}
+		}
 		p_advance()
 		tpos := p_pos()
 		target := p_parse_for_target()
@@ -1556,12 +1591,32 @@ p_parse_comp_clauses :: proc(lam0: int) -> (u32, [dynamic]u32) {
 			p_fail(p_pos(), "expected 'in'")
 		}
 		p_advance()
-		if len(clauses) == 0 {
+		is_first := len(clauses) == 0
+		if is_first {
 			iter0_start = p_lambda_hoists
 		}
-		iter := p_parse_or()
-		if len(clauses) == 0 {
+		iter: u32
+		if is_first {
+			// The outermost iterable runs in the enclosing scope, not inside this comprehension's body.
+			my_bad_pos := p_bad_await_pos
+			my_bad_comp := p_bad_await_is_comp
+			p_comp_await_depth = head.depth
+			p_bad_await_pos = head.bad_pos
+			p_bad_await_is_comp = head.bad_is_comp
+			aw_before := p_await_count
+			iter = p_parse_or()
+			iter0_awaits = p_await_count - aw_before
+			head.bad_pos = p_bad_await_pos
+			head.bad_is_comp = p_bad_await_is_comp
+			p_comp_await_depth = head.depth + 1
+			p_bad_await_pos = my_bad_pos
+			p_bad_await_is_comp = my_bad_comp
 			iter0_end = p_lambda_hoists
+		} else {
+			iter = p_parse_or()
+		}
+		if have_walrus && cv_lc_has(iter, .Walrus) {
+			p_fail(nodes[iter].pos, "assignment expression cannot be used in a comprehension iterable expression")
 		}
 		conds := make([dynamic]u32, 0, 2, context.temp_allocator)
 		for p_is_kw(.If) {
@@ -1570,20 +1625,29 @@ p_parse_comp_clauses :: proc(lam0: int) -> (u32, [dynamic]u32) {
 		}
 		if seq {
 			h := p_hidden_id()
-			append(&clauses, p_mk(.Comp_For, fpos, p_mk(.Name, tpos, h), iter, 0))
+			outer_cf := p_mk(.Comp_For, fpos, p_mk(.Name, tpos, h), iter, 0)
+			if is_async_clause {
+				nodes[outer_cf].flags += {.Async_For}
+			}
+			append(&clauses, outer_cf)
 			p_comp_pattern(target, h, &clauses)
 			if len(conds) > 0 {
 				nodes[clauses[len(clauses) - 1]].c = list_add(conds[:])
 			}
 			continue
 		}
-		append(&clauses, p_mk(.Comp_For, fpos, target, iter, list_add(conds[:])))
+		cf := p_mk(.Comp_For, fpos, target, iter, list_add(conds[:]))
+		if is_async_clause {
+			nodes[cf].flags += {.Async_For}
+		}
+		append(&clauses, cf)
 	}
 	inner_defs: [dynamic]u32
 	if p_lambda_hoists != lam0 {
 		inner_defs = p_unhoist_lambdas(lam0, iter0_start, iter0_end)
 	}
-	return list_add(clauses[:]), inner_defs
+	body_has_await := (p_await_count - head.await_cnt - iter0_awaits) > 0
+	return list_add(clauses[:]), inner_defs, has_async_for || body_has_await, iter0_awaits
 }
 
 p_parse_atom :: proc() -> u32 {
@@ -1605,7 +1669,7 @@ p_parse_atom :: proc() -> u32 {
 			case .Yield:
 				p_fail(pos, "'yield' needs parentheses here: write (yield ...)")
 			case .Await, .Async:
-				p_fail(pos, "async and await are not supported")
+				p_fail(pos, "invalid syntax")
 			}
 			p_unexpected()
 		}
@@ -1656,18 +1720,27 @@ p_parse_paren :: proc(pos: u32) -> u32 {
 		return y
 	}
 	lam0 := p_lambda_hoists
+	head := p_comp_head_enter()
 	first := p_parse_named(true)
 	if p_is_kw(.For) || p_is_kw(.Async) {
-		clauses, inner_defs := p_parse_comp_clauses(lam0)
+		clauses, inner_defs, is_async, iter0_awaits := p_parse_comp_clauses(lam0, &head)
+		p_comp_await_depth = head.depth
+		p_bad_await_pos = head.bad_pos
+		p_bad_await_is_comp = head.bad_is_comp
+		p_await_count = head.await_cnt + iter0_awaits
 		if !p_is_op(")") {
 			p_unexpected()
 		}
 		p_advance()
-		if at == p_fused_at && p_is_op(")") && len(inner_defs) == 0 {
+		if is_async {
+			return p_genexp_value(pos, first, clauses, inner_defs[:], true)
+		}
+		if at == p_fused_at && p_is_op(")") && len(inner_defs) == 0 && iter0_awaits == 0 {
 			return p_mk(.Gen_Exp, pos, first, clauses)
 		}
 		return p_genexp_value(pos, first, clauses, inner_defs[:])
 	}
+	p_comp_head_leave_not_comp(head)
 	if p_is_op(",") {
 		items := make([dynamic]u32, 0, 4, context.temp_allocator)
 		append(&items, first)
@@ -1699,18 +1772,28 @@ p_parse_list_display :: proc(pos: u32) -> u32 {
 		return p_mk(.List_Display, pos)
 	}
 	lam0 := p_lambda_hoists
+	head := p_comp_head_enter()
 	first := p_parse_named(true)
 	if p_is_kw(.For) || p_is_kw(.Async) {
-		clauses, inner_defs := p_parse_comp_clauses(lam0)
+		clauses, inner_defs, is_async, iter0_awaits := p_parse_comp_clauses(lam0, &head)
+		p_comp_await_depth = head.depth
+		p_bad_await_pos = head.bad_pos
+		p_bad_await_is_comp = head.bad_is_comp
+		p_await_count = head.await_cnt + iter0_awaits
 		if !p_is_op("]") {
 			p_unexpected()
 		}
 		p_advance()
+		if is_async {
+			p_note_await(pos, true)
+			return p_comp_value(pos, first, clauses, 0, inner_defs[:], true)
+		}
 		if len(inner_defs) > 0 {
 			return p_comp_value(pos, first, clauses, 0, inner_defs[:])
 		}
 		return p_mk(.List_Comp, pos, first, clauses)
 	}
+	p_comp_head_leave_not_comp(head)
 	items := make([dynamic]u32, 0, 8, context.temp_allocator)
 	append(&items, first)
 	for p_is_op(",") {
@@ -1759,19 +1842,29 @@ p_parse_brace :: proc(pos: u32) -> u32 {
 		return p_mk(.Set_Display, pos, list_add(items[:]))
 	}
 	lam0 := p_lambda_hoists
+	head := p_comp_head_enter()
 	first := p_parse_expr()
 	if !p_is_op(":") {
 		if p_is_kw(.For) || p_is_kw(.Async) {
-			clauses, inner_defs := p_parse_comp_clauses(lam0)
+			clauses, inner_defs, is_async, iter0_awaits := p_parse_comp_clauses(lam0, &head)
+			p_comp_await_depth = head.depth
+			p_bad_await_pos = head.bad_pos
+			p_bad_await_is_comp = head.bad_is_comp
+			p_await_count = head.await_cnt + iter0_awaits
 			if !p_is_op("}") {
 				p_unexpected()
 			}
 			p_advance()
+			if is_async {
+				p_note_await(pos, true)
+				return p_comp_value(pos, first, clauses, 1, inner_defs[:], true)
+			}
 			if len(inner_defs) > 0 {
 				return p_comp_value(pos, first, clauses, 1, inner_defs[:])
 			}
 			return p_mk(.List_Comp, pos, first, clauses, 1)
 		}
+		p_comp_head_leave_not_comp(head)
 		if p_is_op(",") || p_is_op("}") {
 			items := make([dynamic]u32, 0, 8, context.temp_allocator)
 			append(&items, first)
@@ -1793,17 +1886,26 @@ p_parse_brace :: proc(pos: u32) -> u32 {
 	p_advance()
 	value := p_parse_expr()
 	if p_is_kw(.For) || p_is_kw(.Async) {
-		clauses, inner_defs := p_parse_comp_clauses(lam0)
+		clauses, inner_defs, is_async, iter0_awaits := p_parse_comp_clauses(lam0, &head)
+		p_comp_await_depth = head.depth
+		p_bad_await_pos = head.bad_pos
+		p_bad_await_is_comp = head.bad_is_comp
+		p_await_count = head.await_cnt + iter0_awaits
 		if !p_is_op("}") {
 			p_unexpected()
 		}
 		p_advance()
 		pair := p_mk(.Tuple_Display, nodes[first].pos, list_add([]u32{first, value}))
+		if is_async {
+			p_note_await(pos, true)
+			return p_comp_value(pos, pair, clauses, 2, inner_defs[:], true)
+		}
 		if len(inner_defs) > 0 {
 			return p_comp_value(pos, pair, clauses, 2, inner_defs[:])
 		}
 		return p_mk(.List_Comp, pos, pair, clauses, 2)
 	}
+	p_comp_head_leave_not_comp(head)
 	append(&pairs, first, value)
 	return p_parse_dict_rest(pos, &pairs)
 }
@@ -2775,12 +2877,23 @@ p_parse_def :: proc() -> u32 {
 	p_gen_nested = false
 	saved_async := p_in_async
 	p_in_async = is_async
+	saved_comp_depth := p_comp_await_depth
+	saved_bad_pos := p_bad_await_pos
+	saved_bad_comp := p_bad_await_is_comp
+	saved_aw_cnt := p_await_count
+	p_comp_await_depth = 0
+	p_bad_await_pos = 0
+	p_bad_await_is_comp = false
 	body := p_parse_suite("function definition", pos)
 	is_gen := p_gen
 	is_nested := p_gen_nested
 	p_gen = saved_gen
 	p_gen_nested = saved_nested
 	p_in_async = saved_async
+	p_comp_await_depth = saved_comp_depth
+	p_bad_await_pos = saved_bad_pos
+	p_bad_await_is_comp = saved_bad_comp
+	p_await_count = saved_aw_cnt
 	p_cur_self = saved_self
 	p_cls_fn_depth = saved_cls_fn
 	p_in_func = was_func
@@ -2796,6 +2909,9 @@ p_parse_def :: proc() -> u32 {
 	}
 	if is_async && is_gen {
 		flags += {.Async_Gen}
+	}
+	if (is_gen || is_async) && is_nested {
+		flags += {.Gen_Nested}
 	}
 	fn := node_add(Node{kind = .Func_Def, pos = pos, a = name, b = params, c = body, d = 0 if (is_gen || is_async) else ret, flags = flags})
 	if (is_gen || is_async) && is_nested {
@@ -3089,6 +3205,12 @@ parse :: proc() {
 	p_in_func = false
 	p_loops = 0
 	p_nest = 0
+	p_in_async = false
+	p_async_def = false
+	p_comp_await_depth = 0
+	p_bad_await_pos = 0
+	p_bad_await_is_comp = false
+	p_await_count = 0
 	p_in_class = false
 	p_mangle_prefix = ""
 	p_future_annotations = false

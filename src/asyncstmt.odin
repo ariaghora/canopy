@@ -20,6 +20,101 @@ package main
 
 @(thread_local) p_in_async: bool // inside the body of an `async def`
 @(thread_local) p_async_def: bool // the next def parsed is an `async def`
+@(thread_local) p_comp_await_depth: int // > 0 while parsing inside a potential comprehension/genexp head or body
+@(thread_local) p_bad_await_pos: u32 // deferred invalid `await` / async-comp pos while p_comp_await_depth > 0
+@(thread_local) p_bad_await_is_comp: bool // true -> "asynchronous comprehension outside of an asynchronous function"
+@(thread_local) p_await_count: int // monotonic count of awaits and async comprehensions in the current expression
+
+Comp_Head_Save :: struct {
+	depth:       int,
+	bad_pos:     u32,
+	bad_is_comp: bool,
+	await_cnt:   int,
+}
+
+// Record an `await` (is_comp=false) or an async list/set/dict comprehension (is_comp=true).
+p_note_await :: proc(pos: u32, is_comp: bool) {
+	p_await_count += 1
+	if p_in_async {
+		p_gen_nested = true
+		return
+	}
+	if p_comp_await_depth > 0 {
+		if p_bad_await_pos == 0 {
+			p_bad_await_pos = pos
+			p_bad_await_is_comp = is_comp
+		}
+		return
+	}
+	if is_comp {
+		p_fail(pos, "asynchronous comprehension outside of an asynchronous function")
+	}
+	p_fail(pos, "'await' outside async function")
+}
+
+p_comp_head_enter :: proc() -> Comp_Head_Save {
+	s := Comp_Head_Save{
+		depth       = p_comp_await_depth,
+		bad_pos     = p_bad_await_pos,
+		bad_is_comp = p_bad_await_is_comp,
+		await_cnt   = p_await_count,
+	}
+	p_comp_await_depth += 1
+	p_bad_await_pos = 0
+	p_bad_await_is_comp = false
+	return s
+}
+
+p_comp_head_leave_not_comp :: proc(s: Comp_Head_Save) {
+	my_pos := p_bad_await_pos
+	my_comp := p_bad_await_is_comp
+	p_comp_await_depth = s.depth
+	p_bad_await_pos = s.bad_pos
+	p_bad_await_is_comp = s.bad_is_comp
+	if my_pos != 0 {
+		if p_comp_await_depth > 0 {
+			if p_bad_await_pos == 0 {
+				p_bad_await_pos = my_pos
+				p_bad_await_is_comp = my_comp
+			}
+		} else if my_comp {
+			p_fail(my_pos, "asynchronous comprehension outside of an asynchronous function")
+		} else {
+			p_fail(my_pos, "'await' outside async function")
+		}
+	}
+}
+
+// Desugar `async for target in iter: body` into statements. When `already_aiter` is true, `iter` is already
+// the result of `__canopy_aiter(...)` (used for the outermost async clause of a hoisted comprehension/genexp).
+p_make_async_for_stmts :: proc(pos: u32, target: u32, iter: u32, body: u32, already_aiter: bool) -> u32 {
+	stmts := make([dynamic]u32, 0, 3, context.temp_allocator)
+	it_expr: u32
+	if already_aiter {
+		it_expr = iter
+	} else {
+		it := p_hidden_id()
+		append(&stmts, p_assign_node(pos, p_mk(.Name, pos, it), cv_call(pos, "__canopy_aiter", iter)))
+		it_expr = p_mk(.Name, pos, it)
+	}
+	go := p_hidden_id()
+	v := p_hidden_id()
+	append(&stmts, p_assign_node(pos, p_mk(.Name, pos, go), p_mk(.Bool_Lit, pos, 1)))
+	next := cv_call(pos, "__canopy_await", cv_call(pos, "__canopy_anext", it_expr))
+	fetch := make([dynamic]u32, 0, 1, context.temp_allocator)
+	append(&fetch, p_assign_node(pos, p_mk(.Name, pos, v), next))
+	stop := make([dynamic]u32, 0, 1, context.temp_allocator)
+	append(&stop, p_assign_node(pos, p_mk(.Name, pos, go), p_mk(.Bool_Lit, pos, 0)))
+	handler := p_mk(.Except_Handler, pos, p_mk(.Name, pos, intern("StopAsyncIteration")), 0, list_add(stop[:]))
+	try_node := node_add(Node{kind = .Try, pos = pos, a = list_add(fetch[:]), b = list_add([]u32{handler}), c = 0, d = 0})
+	run := make([dynamic]u32, 0, 4, context.temp_allocator)
+	append(&run, p_assign_node(pos, target, p_mk(.Name, pos, v)))
+	append(&run, ..list_get(body))
+	guard := p_mk(.If, pos, p_mk(.Name, pos, go), list_add(run[:]), 0)
+	loop := p_mk(.While, pos, p_mk(.Name, pos, go), list_add([]u32{try_node, guard}))
+	append(&stmts, loop)
+	return list_add(stmts[:])
+}
 
 // `async def`, `async for`, `async with` (the current token is `async`).
 p_parse_async :: proc(out: ^[dynamic]u32) {

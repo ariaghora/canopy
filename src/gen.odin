@@ -314,7 +314,7 @@ emg_function :: proc(fn: u32, cname: string) {
 	em_cur_func = fn
 	em_vol_temps = em_has_try(n.c)
 	em_gen = Em_Gen{active = true}
-	em_gen.frame_temps = gen_nested[n.a]
+	em_gen.frame_temps = gen_nested[n.a] || .Gen_Nested in n.flags
 	em_gen.async_gen = .Async_Gen in n.flags
 	mark := len(em_out.buf)
 	em_ind = 1
@@ -366,7 +366,7 @@ emg_function :: proc(fn: u32, cname: string) {
 		cls = "&rt_coro_class"
 	}
 	gname := demangle_text(intern_get(n.a))
-	if strings.has_prefix(gname, "__genexpr_") {
+	if strings.has_prefix(gname, "__genexpr_") || strings.contains(gname, "__genexpr_") {
 		gname = "<genexpr>"
 	}
 	em_ln("    struct ", sname, " *fr = (struct ", sname, " *)rt_obj_new(", cls, ", sizeof *fr);")
