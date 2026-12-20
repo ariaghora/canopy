@@ -6900,7 +6900,7 @@ rw_expr :: proc(n: u32) {
 				nodes[n] = nodes[read]
 				return
 			}
-			if len(ld_modules[rw_mi].dyn_star_from) > 0 && !(nd.a in ld_modules[rw_mi].defined) && !rw_is_builtin_name(nd.a) {
+			if len(ld_modules[rw_mi].dyn_star_from) > 0 && !(nd.a in ld_modules[rw_mi].defined) && !rw_is_builtin_name(nd.a) && !strings.has_prefix(intern_get(nd.a), "__canopy_") {
 				dmods := ld_modules[rw_mi].dyn_star_from
 				sargs := make([dynamic]u32, 0, len(dmods) + 1, context.temp_allocator)
 				for dm in dmods {
