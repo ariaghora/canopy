@@ -1110,18 +1110,22 @@ em_internal :: proc(pos: u32, what: string) -> ! {
 
 EM_INDENT_SPACES :: "                                                                "
 
+em_write_indent :: proc() {
+	indent := EM_INDENT_SPACES
+	spaces := em_ind * 4
+	for spaces >= len(indent) {
+		strings.write_string(&em_out, indent)
+		spaces -= len(indent)
+	}
+	if spaces > 0 {
+		strings.write_string(&em_out, indent[:spaces])
+	}
+}
+
 // One indented line made of the parts. No parts: an empty line.
 em_ln :: proc(parts: ..string) {
 	if len(parts) > 0 {
-		indent := EM_INDENT_SPACES
-		spaces := em_ind * 4
-		for spaces >= len(indent) {
-			strings.write_string(&em_out, indent)
-			spaces -= len(indent)
-		}
-		if spaces > 0 {
-			strings.write_string(&em_out, indent[:spaces])
-		}
+		em_write_indent()
 	}
 	for part in parts {
 		strings.write_string(&em_out, part)
@@ -2131,35 +2135,44 @@ em_star_list :: proc(items: []u32) -> string {
 // Containers: displays, subscripts, slices, comprehensions
 // ---------------------------------------------------------------------------
 
-// `rt_val tN[] = { a, b, ... };` and the array's name. Long initialisers are wrapped.
+// `rt_val tN[] = { a, b, ... };` and the array's name. Long initialisers are wrapped deterministically by item count.
 em_array :: proc(atoms: []string) -> string {
 	if len(atoms) == 0 {
 		return "NULL" // C11 has no zero-length array and no empty initialiser: callers pass a count of 0 with it
 	}
 	em_tmp += 1
-	name := fmt.tprintf("t%d", em_tmp)
-	joined := strings.join(atoms, ", ", context.temp_allocator)
-	if len(joined) <= 88 {
-		em_ln("rt_val ", name, fmt.tprintf("[%d]", len(atoms)), " = { ", joined, " };")
+	name := em_fmt_int("t", em_tmp)
+	dim := em_fmt_int("[", len(atoms), "]")
+	if len(atoms) <= 4 {
+		em_write_indent()
+		strings.write_string(&em_out, "rt_val ")
+		strings.write_string(&em_out, name)
+		strings.write_string(&em_out, dim)
+		strings.write_string(&em_out, " = { ")
+		for atom, k in atoms {
+			if k > 0 {
+				strings.write_string(&em_out, ", ")
+			}
+			strings.write_string(&em_out, atom)
+		}
+		strings.write_string(&em_out, " };\n")
 		return name
 	}
-	em_ln("rt_val ", name, fmt.tprintf("[%d]", len(atoms)), " = {")
+	em_ln("rt_val ", name, dim, " = {")
 	em_ind += 1
-	line: strings.Builder
-	strings.builder_init(&line, context.temp_allocator)
-	for atom, k in atoms {
-		piece := atom if k == len(atoms) - 1 else fmt.tprintf("%s,", atom)
-		if strings.builder_len(line) > 0 && strings.builder_len(line) + len(piece) + 1 > 88 {
-			em_ln(strings.to_string(line))
-			strings.builder_reset(&line)
+	for i := 0; i < len(atoms); i += 4 {
+		em_write_indent()
+		end := min(i + 4, len(atoms))
+		for k in i ..< end {
+			if k > i {
+				strings.write_byte(&em_out, ' ')
+			}
+			strings.write_string(&em_out, atoms[k])
+			if k < len(atoms) - 1 {
+				strings.write_byte(&em_out, ',')
+			}
 		}
-		if strings.builder_len(line) > 0 {
-			strings.write_byte(&line, ' ')
-		}
-		strings.write_string(&line, piece)
-	}
-	if strings.builder_len(line) > 0 {
-		em_ln(strings.to_string(line))
+		strings.write_byte(&em_out, '\n')
 	}
 	em_ind -= 1
 	em_ln("};")
