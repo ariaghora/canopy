@@ -37,7 +37,10 @@ p = Pt(3, 4)
 print("struct:", p.x, p.y, ctypes.sizeof(Pt))
 
 buf = ctypes.create_string_buffer(64)
-libc.snprintf.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_int]
-libc.snprintf.restype = ctypes.c_int
-n = libc.snprintf(buf, 64, b"n=%d", 123)
-print("snprintf:", n, buf.value)
+libc.strcpy.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+libc.strcpy.restype = ctypes.c_void_p
+libc.strcpy(buf, b"copied")
+print("strcpy:", buf.value)
+libc.atoi.argtypes = [ctypes.c_char_p]
+libc.atoi.restype = ctypes.c_int
+print("atoi:", libc.atoi(b"12345"))
