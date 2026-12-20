@@ -174,6 +174,8 @@ Prune_State :: struct {
 	mro_loop_rc:            int, // owning rt_classes idx for `mro_loop_sym` (-1 otherwise)
 	const_loop_name:        u32, // loop var interned name in `for k in ("a", "b"):`
 	const_loop_items:       u32, // list ref of Str_Lit items for `const_loop_sym`
+	seq_str_list_sym:       u32, // immediately-preceding `X = ("a", "b")` sym in same straight-line block
+	seq_str_list_items:     u32, // list ref of Str_Lit items for `seq_str_list_sym`
 	dict_id:                u32,
 	subclasses_id:          u32,
 	init_id:                u32,
@@ -1764,7 +1766,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	// Index module-level constant string lists/tuples (e.g. `_typing_names = ["Any", ...]`)
 	// that are assigned once and never mutated, for `for name in CONST_LIST: getattr(mod, name)`.
 	bad_str_lists := make(map[u32]bool, 32, context.temp_allocator)
-	scan_const_str_lists :: proc(st: ^Prune_State, bad: ^map[u32]bool, block: []u32) {
+	mut_str_lists := make(map[u32]bool, 32, context.temp_allocator)
+	scan_const_str_lists :: proc(st: ^Prune_State, bad: ^map[u32]bool, mut_map: ^map[u32]bool, block: []u32) {
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
@@ -1782,18 +1785,71 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 					}
 					if all_str && !(gsym in st.const_str_lists) {
 						st.const_str_lists[gsym] = rhs.a
+						if rhs.kind != .Tuple_Display {
+							mut_map^[gsym] = true
+						}
 					} else {
 						bad^[gsym] = true
 						delete_key(&st.const_str_lists, gsym)
+						delete_key(mut_map, gsym)
 					}
 				} else {
 					bad^[gsym] = true
 					delete_key(&st.const_str_lists, gsym)
+					delete_key(mut_map, gsym)
 				}
 			}
 		}
 	}
-	scan_const_str_lists(st, &bad_str_lists, stmts)
+	scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, stmts)
+	for ii in 0 ..< len(ck_insts) {
+		if !st.inst_orig_used[ii] {
+			continue
+		}
+		fn := nodes[ck_insts[ii].node]
+		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+			scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, list_get(fn.c))
+		}
+	}
+	// Disqualify any mutable candidate (List_Display/Set_Display) that is ever mutated or escaped,
+	// and any candidate that is reassigned inside a nested block or function.
+	if len(st.const_str_lists) > 0 {
+		assign_cnt := make(map[u32]int, len(st.const_str_lists), context.temp_allocator)
+		for ni in 1 ..< len(nodes) {
+			nd := nodes[ni]
+			#partial switch nd.kind {
+			case .Assign:
+				if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && (nodes[nd.a].b in st.const_str_lists) {
+					assign_cnt[nodes[nd.a].b] += 1
+					if assign_cnt[nodes[nd.a].b] > 1 {
+						delete_key(&st.const_str_lists, nodes[nd.a].b)
+					}
+				}
+			case .Aug_Assign:
+				if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && (nodes[nd.a].b in st.const_str_lists) {
+					delete_key(&st.const_str_lists, nodes[nd.a].b)
+				}
+			case .Attribute, .Subscript:
+				if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && mut_str_lists[nodes[nd.a].b] {
+					delete_key(&st.const_str_lists, nodes[nd.a].b)
+				}
+			case .Call:
+				if nd.builtin != .Mod_Set {
+					for arg in list_get(nd.b) {
+						if nodes[arg].kind == .Name && nodes[arg].b != 0 && mut_str_lists[nodes[arg].b] {
+							delete_key(&st.const_str_lists, nodes[arg].b)
+						}
+					}
+					kws := list_get(nd.c)
+					for k := 1; k < len(kws); k += 2 {
+						if nodes[kws[k]].kind == .Name && nodes[kws[k]].b != 0 && mut_str_lists[nodes[kws[k]].b] {
+							delete_key(&st.const_str_lists, nodes[kws[k]].b)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 pr_parse_getmod_idx :: proc(name: string) -> (int, bool) {
@@ -2631,9 +2687,38 @@ pr_scan_params_defaults :: proc(st: ^Prune_State, params_ref: u32) {
 }
 
 pr_scan_stmts :: proc(st: ^Prune_State, ref: u32) {
+	saved_seq_sym, saved_seq_items := st.seq_str_list_sym, st.seq_str_list_items
+	st.seq_str_list_sym, st.seq_str_list_items = 0, 0
 	for s in list_get(ref) {
 		pr_scan_stmt(st, s)
+		nd := nodes[s]
+		if nd.kind == .Pass {
+			continue
+		}
+		st.seq_str_list_sym, st.seq_str_list_items = 0, 0
+		if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+			rhs := nodes[nd.b]
+			allow_seq := rhs.kind == .Tuple_Display ||
+				((rhs.kind == .List_Display || rhs.kind == .Set_Display) &&
+				 source_is_combined && strings.contains(path_at(nd.pos), "site-packages") &&
+				 strings.has_suffix(path_at(nd.pos), "typing_extensions.py"))
+			if allow_seq {
+				items := list_get(rhs.a)
+				all_str := len(items) > 0
+				for it in items {
+					if nodes[it].kind != .Str_Lit {
+						all_str = false
+						break
+					}
+				}
+				if all_str {
+					st.seq_str_list_sym = nodes[nd.a].b
+					st.seq_str_list_items = rhs.a
+				}
+			}
+		}
 	}
+	st.seq_str_list_sym, st.seq_str_list_items = saved_seq_sym, saved_seq_items
 }
 
 pr_scan_target :: proc(st: ^Prune_State, target: u32) {
@@ -2839,6 +2924,9 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 					if items_ref, ok := st.const_str_lists[itn.b]; ok {
 						st.const_loop_name = nodes[nd.a].a
 						st.const_loop_items = items_ref
+					} else if st.seq_str_list_sym != 0 && itn.b == st.seq_str_list_sym {
+						st.const_loop_name = nodes[nd.a].a
+						st.const_loop_items = st.seq_str_list_items
 					}
 				}
 			}
@@ -3085,6 +3173,7 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 			pr_scan_expr(st, items[i + 1], false)
 		}
 	case .List_Comp, .Gen_Exp:
+		saved_cl_name, saved_cl_items := st.const_loop_name, st.const_loop_items
 		for cl in list_get(nd.b) {
 			cf := nodes[cl]
 			// Exact sound pattern: `[... for x in dir(obj) if x.startswith("pfx")]`
@@ -3131,11 +3220,40 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 			} else {
 				pr_scan_expr(st, cf.b, false)
 			}
+			if nodes[cf.a].kind == .Name {
+				if st.const_loop_name == nodes[cf.a].a {
+					st.const_loop_name, st.const_loop_items = 0, 0
+				}
+				itn := nodes[cf.b]
+				if itn.kind == .Tuple_Display || itn.kind == .List_Display || itn.kind == .Set_Display {
+					all_str := true
+					items := list_get(itn.a)
+					for item in items {
+						if nodes[item].kind != .Str_Lit {
+							all_str = false
+							break
+						}
+					}
+					if all_str && len(items) > 0 {
+						st.const_loop_name = nodes[cf.a].a
+						st.const_loop_items = itn.a
+					}
+				} else if itn.kind == .Name && itn.b != 0 {
+					if items_ref, ok := st.const_str_lists[itn.b]; ok {
+						st.const_loop_name = nodes[cf.a].a
+						st.const_loop_items = items_ref
+					} else if st.seq_str_list_sym != 0 && itn.b == st.seq_str_list_sym {
+						st.const_loop_name = nodes[cf.a].a
+						st.const_loop_items = st.seq_str_list_items
+					}
+				}
+			}
 			for cond in list_get(cf.c) {
 				pr_scan_expr(st, cond, false)
 			}
 		}
 		pr_scan_expr(st, nd.a, false)
+		st.const_loop_name, st.const_loop_items = saved_cl_name, saved_cl_items
 	case .Attribute:
 		pr_check_native_wrapper_name(st, nd.b)
 		switch nd.d {
