@@ -267,7 +267,7 @@ static void ntab_insert_raw(ntab *t, const rt_name *n, rt_val v, int64_t seq)
     t->ent[i].v = v;
     t->ent[i].seq = seq;
     t->used++;
-    rt_gc_wb(&t->ent[i]);
+    rt_gc_wb_buf(t->ent, (size_t)t->cap * sizeof(ntab_ent), &t->ent[i]);
 }
 
 static void ntab_rehash(ntab *t)
@@ -279,8 +279,16 @@ static void ntab_rehash(ntab *t)
     t->ent = rt_alloc_kind((size_t)ncap * sizeof(ntab_ent), RT_GCK_NTAB_ENT);
     t->cap = ncap;
     t->used = 0;
-    rt_gc_wb(t);
-    for (int64_t i = 0; i < ocap; i++) if (old[i].name && old[i].name != &ntab_tomb) ntab_insert_raw(t, old[i].name, old[i].v, old[i].seq);
+    rt_gc_wb_small(t);
+    uint64_t mask = (uint64_t)ncap - 1;
+    for (int64_t i = 0; i < ocap; i++) {
+        if (old[i].name && old[i].name != &ntab_tomb) {
+            uint64_t j = ntab_hash(old[i].name) & mask;
+            while (t->ent[j].name) j = (j + 1) & mask;
+            t->ent[j] = old[i];
+            t->used++;
+        }
+    }
 }
 
 void ntab_put(ntab **tp, const rt_name *n, rt_val v)
@@ -302,7 +310,7 @@ void ntab_put(ntab **tp, const rt_name *n, rt_val v)
         return;
     }
     ntab_ent *e = ntab_find_unlocked(t, n);
-    if (e) { e->v = v; rt_gc_wb_val(e, v); if (mt) rt_obj_unlock(t); return; }
+    if (e) { e->v = v; rt_gc_wb_buf_val(t->ent, (size_t)t->cap * sizeof(ntab_ent), e, v); if (mt) rt_obj_unlock(t); return; }
     if ((t->used + 1) * 3 > t->cap * 2) ntab_rehash(t);
     ntab_insert_raw(t, n, v, t->next++);
     t->live++;

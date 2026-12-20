@@ -79,7 +79,7 @@ static rt_set *set_new(int frozen)
     s->fill = 0; s->used = 0; s->mask = SET_MINSIZE - 1;
     s->table = set_alloc_table(SET_MINSIZE);
     s->hash = -1; s->finger = 0; s->frozen = frozen;
-    rt_gc_wb(s);
+    rt_gc_wb_small(s);
     return s;
 }
 
@@ -88,7 +88,7 @@ static void set_empty_to_minsize(rt_set *so)
     so->fill = 0; so->used = 0; so->mask = SET_MINSIZE - 1;
     so->table = set_alloc_table(SET_MINSIZE);
     so->hash = -1;
-    rt_gc_wb(so);
+    rt_gc_wb_small(so);
 }
 
 static void set_insert_clean(rt_set_entry *table, uint64_t mask, rt_val key, int64_t hash)
@@ -111,7 +111,29 @@ static void set_insert_clean(rt_set_entry *table, uint64_t mask, rt_val key, int
     }
     entry->key = key;
     entry->hash = hash;
-    rt_gc_wb_val(entry, key);
+    rt_gc_wb_buf_val(table, (size_t)(mask + 1) * sizeof(rt_set_entry), entry, key);
+}
+
+static inline void set_insert_clean_young(rt_set_entry *table, uint64_t mask, rt_val key, int64_t hash)
+{
+    uint64_t i = (uint64_t)hash & mask, perturb = (uint64_t)hash;
+    rt_set_entry *entry;
+    for (;;) {
+        entry = &table[i];
+        if (rt_val_is_set_null(entry->key)) break;
+        if (i + SET_LINEAR_PROBES <= mask) {
+            int j, found = 0;
+            for (j = 0; j < SET_LINEAR_PROBES; j++) {
+                entry++;
+                if (rt_val_is_set_null(entry->key)) { found = 1; break; }
+            }
+            if (found) break;
+        }
+        perturb >>= SET_PERTURB_SHIFT;
+        i = (i * 5 + 1 + perturb) & mask;
+    }
+    entry->key = key;
+    entry->hash = hash;
 }
 
 static void set_table_resize(rt_set *so, int64_t minused)
@@ -125,27 +147,35 @@ static void set_table_resize(rt_set *so, int64_t minused)
         if (newsize > SET_MAX_TABLE) rt_fail("MemoryError", "");
     }
     rt_set_entry *newtable;
+    bool in_place = false;
     if (newsize == SET_MINSIZE && oldmask == SET_MINSIZE - 1) {
         if (so->fill == so->used) return;                  /* a small table without dummies: nothing to do */
         memcpy(small_copy, oldtable, sizeof small_copy);    /* rebuild the small table in place to purge the dummies */
         oldtable = small_copy;
         newtable = so->table;
+        in_place = true;
         for (int64_t i = 0; i < SET_MINSIZE; i++) { newtable[i].key = rt_val_set_null(); newtable[i].hash = 0; }
     } else {
         newtable = set_alloc_table(newsize);
     }
     so->mask = newsize - 1;
     so->table = newtable;
-    rt_gc_wb(so);
+    rt_gc_wb_small(so);
     uint64_t newmask = (uint64_t)so->mask;
     if (so->fill == so->used) {
         for (int64_t i = 0; i <= oldmask; i++)
-            if (!rt_val_is_set_null(oldtable[i].key)) set_insert_clean(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+            if (!rt_val_is_set_null(oldtable[i].key)) {
+                if (in_place) set_insert_clean(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+                else set_insert_clean_young(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+            }
     } else {
         so->fill = so->used;
         for (int64_t i = 0; i <= oldmask; i++)
             if (!rt_val_is_set_null(oldtable[i].key) && !rt_val_is_dummy(oldtable[i].key))
-                set_insert_clean(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+                {
+                    if (in_place) set_insert_clean(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+                    else set_insert_clean_young(newtable, newmask, oldtable[i].key, oldtable[i].hash);
+                }
     }
 }
 
@@ -175,7 +205,7 @@ found_unused_or_dummy:
         so->used++;
         freeslot->key = key;
         freeslot->hash = hash;
-        rt_gc_wb_val(freeslot, key);
+        rt_gc_wb_buf_val(so->table, (size_t)(mask + 1) * sizeof(rt_set_entry), freeslot, key);
         if (mt) rt_obj_unlock(so);
         return;
     }
@@ -183,7 +213,7 @@ found_unused_or_dummy:
     so->used++;
     entry->key = key;
     entry->hash = hash;
-    rt_gc_wb_val(entry, key);
+    rt_gc_wb_buf_val(so->table, (size_t)(mask + 1) * sizeof(rt_set_entry), entry, key);
     if ((uint64_t)so->fill * 5 < mask * 3) { if (mt) rt_obj_unlock(so); return; }
     set_table_resize(so, so->used > 50000 ? so->used * 2 : so->used * 4);
     if (mt) rt_obj_unlock(so);
@@ -266,7 +296,7 @@ static void set_merge(rt_set *so, const rt_set *other)
             if (!rt_val_is_set_null(other->table[i].key)) {
                 so->table[i].key = other->table[i].key;
                 so->table[i].hash = other->table[i].hash;
-                rt_gc_wb_val(&so->table[i], other->table[i].key);
+                rt_gc_wb_buf_val(so->table, (size_t)(so->mask + 1) * sizeof(rt_set_entry), &so->table[i], other->table[i].key);
             }
         }
         so->fill = other->fill;
@@ -342,8 +372,8 @@ static void set_swap_bodies(rt_set *a, rt_set *b)
     t = a->used; a->used = b->used; b->used = t;
     t = a->mask; a->mask = b->mask; b->mask = t;
     u = a->table; a->table = b->table; b->table = u;
-    rt_gc_wb(a);
-    rt_gc_wb(b);
+    rt_gc_wb_small(a);
+    rt_gc_wb_small(b);
     a->hash = -1;
     b->hash = -1;
     if (mt) rt_obj_unlock(a);

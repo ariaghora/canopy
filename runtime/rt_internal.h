@@ -416,6 +416,8 @@ rt_bool dict_lookup_name(rt_dict *d, const rt_name *n, rt_val *out);
 void dict_set_name(rt_dict *d, const rt_name *n, rt_val v);
 rt_bool dict_delete_name(rt_dict *d, const rt_name *n);
 void dict_set_raw(rt_dict *d, rt_val key, rt_val v);
+void dict_copy_from_exact(rt_dict *d, const rt_dict *o);
+rt_tuple *rt_tuple_new_exact(int64_t n);
 rt_iter iter_blank(int kind);
 uint64_t siphash13(const unsigned char *src, size_t n);
 size_t set_u8_decode(const unsigned char *p, size_t avail, uint32_t *out);

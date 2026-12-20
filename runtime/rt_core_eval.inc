@@ -6688,8 +6688,13 @@ static rt_val ev_code_repr(rt_val *a, int64_t n)
 
 static rt_val ev_str_tuple(const char *const *arr, int n)
 {
-    rt_tuple *t = rt_tuple_new(n);
-    for (int i = 0; i < n; i++) t->items[i] = cstr_val(arr[i]);
+    rt_tuple *t = rt_tuple_new_exact(n);
+    size_t bsz = sizeof(rt_tuple) + (size_t)n * sizeof(rt_val);
+    for (int i = 0; i < n; i++) {
+        rt_val v = cstr_val(arr[i]);
+        t->items[i] = v;
+        rt_gc_wb_buf_val(t, bsz, &t->items[i], v);
+    }
     return rt_val_tuple(t);
 }
 
@@ -6720,17 +6725,29 @@ static rt_val ev_code_getattr(rt_val *a, int64_t n)
     }
     if (strcmp(s, "co_freevars") == 0) {
         if (!c->scope || c->scope->nfrees == 0) return rt_val_tuple(rt_tuple_empty());
-        rt_tuple *t = rt_tuple_new(c->scope->nfrees);
-        for (int i = 0; i < c->scope->nfrees; i++) t->items[i] = cstr_val(c->scope->frees[i].name);
+        int n = c->scope->nfrees;
+        rt_tuple *t = rt_tuple_new_exact(n);
+        size_t bsz = sizeof(rt_tuple) + (size_t)n * sizeof(rt_val);
+        for (int i = 0; i < n; i++) {
+            rt_val v = cstr_val(c->scope->frees[i].name);
+            t->items[i] = v;
+            rt_gc_wb_buf_val(t, bsz, &t->items[i], v);
+        }
         return rt_val_tuple(t);
     }
     if (strcmp(s, "co_cellvars") == 0) {
         if (!c->scope) return rt_val_tuple(rt_tuple_empty());
         int cnt = 0;
         for (int i = 0; i < c->scope->nlocals; i++) if (c->scope->is_cell[i]) cnt++;
-        rt_tuple *t = rt_tuple_new(cnt);
+        rt_tuple *t = rt_tuple_new_exact(cnt);
+        size_t bsz = sizeof(rt_tuple) + (size_t)cnt * sizeof(rt_val);
         int k = 0;
-        for (int i = 0; i < c->scope->nlocals; i++) if (c->scope->is_cell[i]) t->items[k++] = cstr_val(c->scope->locals[i]);
+        for (int i = 0; i < c->scope->nlocals; i++) if (c->scope->is_cell[i]) {
+            rt_val v = cstr_val(c->scope->locals[i]);
+            t->items[k] = v;
+            rt_gc_wb_buf_val(t, bsz, &t->items[k], v);
+            k++;
+        }
         return rt_val_tuple(t);
     }
     rt_attr_fail_obj(&rt_type_code, s);
@@ -7155,9 +7172,13 @@ static rt_val ev_eval_index(EvFrame *F, EvNode *idx)
 {
     if (idx->kind == EV_N_SLICE) return ev_eval_slice_obj(F, idx);
     if (idx->kind == EV_N_TUPLE) {
-        rt_tuple *t = rt_tuple_new(idx->u.seq.len);
-        for (int i = 0; i < idx->u.seq.len; i++) {
-            t->items[i] = ev_eval_index(F, idx->u.seq.items[i]);
+        int len = idx->u.seq.len;
+        rt_tuple *t = rt_tuple_new_exact(len);
+        size_t bsz = sizeof(rt_tuple) + (size_t)len * sizeof(rt_val);
+        for (int i = 0; i < len; i++) {
+            rt_val v = ev_eval_index(F, idx->u.seq.items[i]);
+            t->items[i] = v;
+            rt_gc_wb_buf_val(t, bsz, &t->items[i], v);
         }
         return rt_val_tuple(t);
     }
@@ -8008,9 +8029,15 @@ static rt_val ev_eval_expr(EvFrame *F, EvNode *n)
     }
     case EV_N_TUPLE: {
         if (n->u.seq.star_pos == 0) {
-            if (n->u.seq.len == 0) return rt_val_tuple(rt_tuple_empty());
-            rt_tuple *t = rt_tuple_new(n->u.seq.len);
-            for (int i = 0; i < n->u.seq.len; i++) t->items[i] = ev_eval_fast(F, n->u.seq.items[i]);
+            int len = n->u.seq.len;
+            if (len == 0) return rt_val_tuple(rt_tuple_empty());
+            rt_tuple *t = rt_tuple_new_exact(len);
+            size_t bsz = sizeof(rt_tuple) + (size_t)len * sizeof(rt_val);
+            for (int i = 0; i < len; i++) {
+                rt_val v = ev_eval_fast(F, n->u.seq.items[i]);
+                t->items[i] = v;
+                rt_gc_wb_buf_val(t, bsz, &t->items[i], v);
+            }
             return rt_val_tuple(t);
         }
         rt_list *l = rt_list_new();
@@ -10360,9 +10387,8 @@ static int ev_bc_run(EvGenObj *G, int *mode_io, rt_val *sent_io, rt_val *out)
                 ev_gen_push(G, rt_val_tuple(rt_tuple_from_list(rt_val_list_ptr(lv))));
             } else {
                 int n = ins.arg;
-                rt_tuple *t = n == 0 ? rt_tuple_empty() : rt_tuple_new(n);
                 int base = G->sp - n;
-                for (int i = 0; i < n; i++) t->items[i] = G->stack[base + i];
+                rt_tuple *t = n == 0 ? rt_tuple_empty() : rt_tuple_from(n, &G->stack[base]);
                 G->sp = base;
                 ev_gen_push(G, rt_val_tuple(t));
             }

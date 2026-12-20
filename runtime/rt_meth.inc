@@ -423,7 +423,7 @@ static void list_reverse_items(rt_list *l)
         for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { rt_int t = l->u.i[i]; l->u.i[i] = l->u.i[j]; l->u.i[j] = t; }
     } else if (l->kind == RT_LIST_VAL) {
         for (int64_t i = 0, j = l->len - 1; i < j; i++, j--) { rt_val t = l->u.v[i]; l->u.v[i] = l->u.v[j]; l->u.v[j] = t; }
-        if (l->len > 1) rt_gc_wb_range(l->u.v, (size_t)l->len * sizeof(rt_val));
+        if (l->len > 1) rt_gc_wb_buf_range(l->u.v, (size_t)l->cap * sizeof(rt_val), l->u.v, (size_t)l->len * sizeof(rt_val));
     }
 }
 
@@ -1293,7 +1293,7 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
         } else {
             if (l->len - 1 > i) memmove(l->u.v + i + 1, l->u.v + i, (size_t)(l->len - 1 - i) * sizeof(rt_val));
             l->u.v[i] = args[1];
-            rt_gc_wb_range(l->u.v + i, (size_t)(l->len - i) * sizeof(rt_val));
+            rt_gc_wb_buf_range(l->u.v, (size_t)l->cap * sizeof(rt_val), l->u.v + i, (size_t)(l->len - i) * sizeof(rt_val));
         }
         if (mt) rt_obj_unlock(l);
         return none_val();
@@ -1314,7 +1314,7 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
             if (i + 1 < l->len) {
                 size_t nb = (size_t)(l->len - i - 1) * sizeof(rt_val);
                 memmove(l->u.v + i, l->u.v + i + 1, nb);
-                rt_gc_wb_range(l->u.v + i, nb);
+                rt_gc_wb_buf_range(l->u.v, (size_t)l->cap * sizeof(rt_val), l->u.v + i, nb);
             }
         }
         l->len--;
@@ -1342,7 +1342,7 @@ static rt_val list_method_bm(rt_list *l, uint16_t bid, const char *name, rt_val 
                 else {
                     size_t nb = (size_t)(l->len - i - 1) * sizeof(rt_val);
                     memmove(l->u.v + i, l->u.v + i + 1, nb);
-                    rt_gc_wb_range(l->u.v + i, nb);
+                    rt_gc_wb_buf_range(l->u.v, (size_t)l->cap * sizeof(rt_val), l->u.v + i, nb);
                 }
             }
             l->len--;
@@ -1404,7 +1404,7 @@ void rt_list_sort_kw(rt_list *l, rt_val key, rt_val reverse)
         if (mt) rt_obj_lock(l);
         if (l->kind != RT_LIST_EMPTY || l->u.v != NULL || l->len != 0 || l->cap != 0) rt_fail("ValueError", "list modified during sort");
         l->u.i = items; l->len = n; l->cap = cap; l->kind = RT_LIST_INT;
-        rt_gc_wb(l);
+        rt_gc_wb_small(l);
         if (mt) rt_obj_unlock(l);
         return;
     }
@@ -1435,8 +1435,8 @@ void rt_list_sort_kw(rt_list *l, rt_val key, rt_val reverse)
     if (mt) rt_obj_lock(l);
     if (l->kind != RT_LIST_EMPTY || l->u.v != NULL || l->len != 0 || l->cap != 0) rt_fail("ValueError", "list modified during sort");
     l->u.v = items; l->len = n; l->cap = cap; l->kind = RT_LIST_VAL;
-    rt_gc_wb(l);
-    if (n > 0) rt_gc_wb_range(items, (size_t)n * sizeof(rt_val));
+    rt_gc_wb_small(l);
+    if (n > 0) rt_gc_wb_buf_range(items, (size_t)cap * sizeof(rt_val), items, (size_t)n * sizeof(rt_val));
     if (mt) rt_obj_unlock(l);
 }
 
@@ -1593,6 +1593,11 @@ void dict_update_from(rt_dict *d, rt_val src)
 {
     if (rt_val_is_dict(src)) {
         rt_dict *o = rt_val_dict_ptr(src);
+        if (!rt_mt_is_active() && d->len == 0 && o->len > 0 && d != o) {
+            if (d->proxy) rt_fail("TypeError", "'mappingproxy' object does not support item assignment");
+            dict_copy_from_exact(d, o);
+            return;
+        }
         int64_t used = o->len;
         for (int64_t i = 0; i < o->nent; i++) {
             if (rt_val_is_dummy(o->ent[i].key)) continue;
@@ -1710,8 +1715,8 @@ static rt_val dict_method_bm(rt_dict *d, uint16_t bid, const char *name, rt_val 
             for (int64_t i = 0; i < m; i++) rt_dict_set(c, ks[i], vs[i]);
             return rt_val_dict(c);
         }
-        rt_dict *c = rt_dict_new_cap(d->len);
-        for (int64_t i = 0; i < d->nent; i++) if (!rt_val_is_dummy(d->ent[i].key)) rt_dict_set(c, d->ent[i].key, d->ent[i].value);
+        rt_dict *c = rt_dict_new();
+        dict_copy_from_exact(c, d);
         return rt_val_dict(c);
     }
     case RT_BM_fromkeys: {
