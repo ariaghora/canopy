@@ -1816,6 +1816,14 @@ typedef struct {
 extern rt_class rt_nc__random_Random;                                    /* _random.Random */
 extern rt_class rt_nc__socket_socket;                                    /* _socket.socket */
 extern rt_class rt_nc__ssl__SSLContext;                                  /* _ssl._SSLContext */
+typedef struct rt_partial_obj {
+    rt_obj hdr;
+    rt_val fn;
+    rt_val args;
+    rt_val kw;
+    int64_t phcount;
+} rt_partial_obj;
+extern rt_class rt_nc__functools_partial;                                /* _functools.partial */
 extern rt_class rt_native_module_class;
 rt_val rt_mod_new(rt_str name);
 rt_val rt_mod_register(rt_str name);
@@ -1884,6 +1892,7 @@ void rt_reg_mod__lzma(void);
 void rt_reg_mod__ssl(void);
 void rt_reg_mod__hashlib(void);
 void rt_reg_mod__scproxy(void);
+void rt_reg_mod__functools(void);
 
 /* ======================= generators (runtime/rt_gen.inc; docs/DESIGN.md "Generators") =======================
  * A generator function compiles to a factory and a resume function. The frame is `struct gf_N { rt_gen g; <the locals>; }` allocated with
