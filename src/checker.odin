@@ -3862,7 +3862,25 @@ ck_has_prefix :: proc(s, p: string) -> bool {
 	return len(s) >= len(p) && s[:len(p)] == p
 }
 
-ck_lookup_opt :: proc(name: u32, allow_import: bool = false) -> (u32, bool) {
+// Non-main modules have their own globals mangled (__canopy_m<tag>_...). Never let an unmangled
+// __main__ (unit 0) global, function, or class leak into a non-main module's namespace.
+ck_is_leaked_main_global :: proc(pos: u32, gsym: u32) -> bool {
+	if pos == 0 || !source_is_combined || unit_of_pos(pos) == 0 {
+		return false
+	}
+	gs := symbols[gsym]
+	if gs.kind != .Global && gs.kind != .Func && gs.kind != .Class {
+		return false
+	}
+	if gs.node == 0 || int(gs.node) >= len(nodes) || unit_of_pos(nodes[gs.node].pos) != 0 {
+		return false
+	}
+	nm := intern_get(gs.name)
+	return !ck_has_prefix(nm, "__canopy_") && !ck_has_prefix(nm, "__comp_") &&
+		!ck_has_prefix(nm, "__genexpr_") && !ck_has_prefix(nm, "__ge_")
+}
+
+ck_lookup_opt :: proc(name: u32, allow_import: bool = false, pos: u32 = 0) -> (u32, bool) {
 	for i := len(ck_comp_vars) - 1; i >= 0; i -= 1 {
 		if ck_comp_vars[i][0] == name {
 			return ck_comp_vars[i][1], true
@@ -3873,7 +3891,7 @@ ck_lookup_opt :: proc(name: u32, allow_import: bool = false) -> (u32, bool) {
 			return sym, true
 		}
 	}
-	if sym, found := ck_glob_get(name); found {
+	if sym, found := ck_glob_get(name); found && !ck_is_leaked_main_global(pos, sym) {
 		return sym, true
 	}
 	if intern_get(name) == "object" {
@@ -3907,7 +3925,7 @@ ck_lookup :: proc(name: u32, pos: u32) -> u32 {
 			fatal(pos, "'%s' is used before its import", intern_get(name))
 		}
 	}
-	if sym, found := ck_glob_get(name); found {
+	if sym, found := ck_glob_get(name); found && !ck_is_leaked_main_global(pos, sym) {
 		return sym
 	}
 	text := intern_get(name)
@@ -4008,7 +4026,7 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 	if in_cbody {
 		text := intern_get(nd.a)
 		if !ck_has_prefix(text, "__canopy_") && nd.a != u32(Name_Id.Dunder_Name) && !(nd.a in ld_display_names) {
-			if _, found := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos)); !found {
+			if _, found := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos), nd.pos); !found {
 				ns_name := symbols[ck_cbody_ns_sym].name
 				ns_ref := node_add(Node{kind = .Name, pos = nd.pos, a = ns_name, b = ck_cbody_ns_sym, type = symbols[ck_cbody_ns_sym].type})
 				key_lit := node_add(Node{kind = .Str_Lit, pos = nd.pos, a = nd.a, type = TY_STR})
@@ -4038,7 +4056,7 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 	if !resolved {
 		is_mod_alias := len(ck_mod_aliases) > 0 && nd.a in ck_mod_aliases
 		if !(ck_sys_imported && nd.a == ck_nm.sys) && !is_mod_alias {
-			if gsym, found := ck_glob_get(nd.a); found {
+			if gsym, found := ck_glob_get(nd.a); found && !ck_is_leaked_main_global(nd.pos, gsym) {
 				if ck_cur_func == 0 && len(ck_from_pos) > 0 {
 					if imp_pos, has_imp := ck_from_pos[nd.a]; has_imp && nd.pos < imp_pos {
 						fatal(nd.pos, "'%s' is used before its import", intern_get(nd.a))
@@ -4052,7 +4070,7 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 	if !resolved {
 		if ld_pos_is_lib_or_tp(nd.pos) && !(ck_sys_imported && nd.a == ck_nm.sys) {
 			if !(len(ck_mod_aliases) > 0 && nd.a in ck_mod_aliases) {
-				if lsym, found := ck_lookup_opt(nd.a, true); found {
+				if lsym, found := ck_lookup_opt(nd.a, true, nd.pos); found {
 					sym = lsym
 					resolved = true
 				} else {
@@ -5613,7 +5631,7 @@ ck_identity_object_name :: proc(n: u32) -> bool {
 		if rtc_targets[nd.a] {
 			return true
 		}
-		found, ok := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos))
+		found, ok := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos), nd.pos)
 		if !ok {
 			if ld_pos_is_lib_or_tp(nd.pos) {
 				return false
@@ -5797,12 +5815,12 @@ ck_call :: proc(n: u32) -> Type_Id {
 		print_star := false
 		if callee.kind == .Name {
 			if ck_cbody_ns_sym != 0 && len(ck_comp_vars) == 0 {
-				if _, found := ck_lookup_opt(callee.a, ld_pos_is_lib_or_tp(callee.pos)); !found {
+				if _, found := ck_lookup_opt(callee.a, ld_pos_is_lib_or_tp(callee.pos), callee.pos); !found {
 					return ck_dynamic_call(n)
 				}
 			}
 			if ld_pos_is_lib_or_tp(callee.pos) {
-				if _, found := ck_lookup_opt(callee.a, true); !found {
+				if _, found := ck_lookup_opt(callee.a, true, callee.pos); !found {
 					return ck_dynamic_call(n)
 				}
 			}
@@ -5843,7 +5861,7 @@ ck_call :: proc(n: u32) -> Type_Id {
 		if ck_cbody_ns_sym != 0 && len(ck_comp_vars) == 0 {
 			text := intern_get(callee.a)
 			if !ck_has_prefix(text, "__canopy_") && !(callee.a in ld_display_names) {
-				if sym, found := ck_lookup_opt(callee.a, ld_pos_is_lib_or_tp(callee.pos)); !found {
+				if sym, found := ck_lookup_opt(callee.a, ld_pos_is_lib_or_tp(callee.pos), callee.pos); !found {
 					return ck_dynamic_call(n)
 				} else if symbols[sym].kind == .Func || symbols[sym].kind == .Class {
 					return ck_dynamic_call(n)
@@ -5851,7 +5869,7 @@ ck_call :: proc(n: u32) -> Type_Id {
 			}
 		}
 		if ld_pos_is_lib_or_tp(callee.pos) {
-			if _, found := ck_lookup_opt(callee.a, true); !found {
+			if _, found := ck_lookup_opt(callee.a, true, callee.pos); !found {
 				return ck_dynamic_call(n)
 			}
 		}
@@ -7156,7 +7174,7 @@ ck_name_class :: proc(n: u32) -> (cid: int, sym: u32) {
 	if nd.kind != .Name {
 		return -1, 0
 	}
-	found, ok := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos))
+	found, ok := ck_lookup_opt(nd.a, ld_pos_is_lib_or_tp(nd.pos), nd.pos)
 	if !ok {
 		if ld_pos_is_lib_or_tp(nd.pos) {
 			return -1, 0
@@ -7454,7 +7472,7 @@ ck_attr_access :: proc(n: u32, mode: Ck_Attr_Mode) -> Type_Id {
 		return ck_class_attr(n, cid, csym, mode)
 	}
 	if nodes[nd.a].kind == .Name {
-		fn_sym, fn_ok := ck_lookup_opt(nodes[nd.a].a, ld_pos_is_lib_or_tp(nodes[nd.a].pos))
+		fn_sym, fn_ok := ck_lookup_opt(nodes[nd.a].a, ld_pos_is_lib_or_tp(nodes[nd.a].pos), nodes[nd.a].pos)
 		if !fn_ok && !ld_pos_is_lib_or_tp(nodes[nd.a].pos) {
 			fn_sym = ck_lookup(nodes[nd.a].a, nodes[nd.a].pos)
 			fn_ok = true
@@ -8468,7 +8486,7 @@ ck_isa_static_name :: proc(m: u32) -> bool {
 	if class_id, _ := ck_name_class(m); class_id >= 0 {
 		return true
 	}
-	sym, found := ck_lookup_opt(mn.a, ld_pos_is_lib_or_tp(mn.pos))
+	sym, found := ck_lookup_opt(mn.a, ld_pos_is_lib_or_tp(mn.pos), mn.pos)
 	if !found {
 		if ld_pos_is_lib_or_tp(mn.pos) {
 			return false
