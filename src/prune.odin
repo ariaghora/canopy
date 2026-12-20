@@ -1281,7 +1281,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			is_flag_assign :: proc(sn_id: u32) -> bool {
 				sn := nodes[sn_id]
 				return sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
-				       nodes[sn.b].kind == .Bool_Lit && strings.contains(intern_get(nodes[sn.a].a), "__canopy_b_")
+				       nodes[sn.b].kind == .Bool_Lit && strings.contains(intern_get(nodes[sn.a].a), "__canopy_bound_")
 			}
 			if nd.kind == .Expr_Stmt {
 				rc_idx := cbody_call_idx(st, cbody_var_to_rc^, nd.a)
