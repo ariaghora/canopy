@@ -8046,24 +8046,31 @@ ck_class_hierarchy :: proc() {
 			is_callee[nd.a] = true
 		}
 	}
+	non_callee_attrs := make(map[u32]struct{}, 256, context.temp_allocator)
 	for nd, i in nodes {
 		if nd.kind != .Attribute || ck_is_dunder(nd.b) {
 			continue
 		}
-		recv := nodes[nd.a]
-		if recv.kind == .Name {
-			if rcid, is_cls := ck_class_ids[recv.a]; is_cls && is_callee[i] {
-				classes[rcid].dyn = true
-				continue
-			}
-		}
 		if is_callee[i] {
+			recv := nodes[nd.a]
+			if recv.kind == .Name {
+				if rcid, is_cls := ck_class_ids[recv.a]; is_cls {
+					classes[rcid].dyn = true
+				}
+			}
 			continue
 		}
+		non_callee_attrs[nd.b] = {}
+	}
+	if len(non_callee_attrs) > 0 {
 		for cid in 0 ..< len(classes) {
+			if classes[cid].dyn {
+				continue
+			}
 			for stmt in list_get(nodes[classes[cid].node].b) {
-				if nodes[stmt].kind == .Func_Def && nodes[stmt].a == nd.b {
+				if nodes[stmt].kind == .Func_Def && nodes[stmt].a in non_callee_attrs {
 					classes[cid].dyn = true
+					break
 				}
 			}
 		}

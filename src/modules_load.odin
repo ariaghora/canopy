@@ -2950,6 +2950,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
+		ld_importers_full_rebuild = true
 		ld_sites_gen += 1
 		ld_all_reachable = saved_all_reachable
 		resize(&ext_missing_notes, saved_ext_notes)
@@ -2993,11 +2994,44 @@ Ld_Imp_Edge :: struct {
 
 ld_sites_gen:           int
 ld_importers_gen:       int
+ld_importers_full_rebuild: bool
 ld_importers_by_target: map[int][dynamic]Ld_Imp_Edge
+ld_own_aliases:         map[int][dynamic]Ld_Alias_Entry
+ld_pending_sites:       [dynamic]u32
+ld_chain_watchers:      map[u64][dynamic]int
+ld_dirty_chains:        [dynamic]int
+ld_last_mod_count:      int
 
 Ld_Alias_Entry :: struct {
 	name:   u32,
 	target: int,
+}
+
+Ld_Alias_Work :: struct {
+	site_mi: int,
+	name:    u32,
+	target:  int,
+	depth:   int,
+}
+
+ld_watch_chain :: proc(key: u64, ci: int) {
+	if list, ok := &ld_chain_watchers[key]; ok {
+		if len(list^) == 0 || list[len(list^) - 1] != ci {
+			append(list, ci)
+		}
+		return
+	}
+	wl := make([dynamic]int, 0, 2)
+	append(&wl, ci)
+	ld_chain_watchers[key] = wl
+}
+
+ld_notify_chain_watchers :: proc(key: u64) {
+	if list, ok := ld_chain_watchers[key]; ok {
+		for ci in list {
+			append(&ld_dirty_chains, ci)
+		}
+	}
 }
 
 ld_add_site_alias :: proc(site_mi: int, name: u32, target: int, own_aliases: ^map[int][dynamic]Ld_Alias_Entry) -> bool {
@@ -3013,31 +3047,89 @@ ld_add_site_alias :: proc(site_mi: int, name: u32, target: int, own_aliases: ^ma
 	}
 	append(&ld_mod_aliases_by_site[key], target)
 	if site_mi not_in own_aliases^ {
-		own_aliases[site_mi] = make([dynamic]Ld_Alias_Entry, 0, 4, context.temp_allocator)
+		own_aliases[site_mi] = make([dynamic]Ld_Alias_Entry, 0, 4)
 	}
 	append(&own_aliases[site_mi], Ld_Alias_Entry{name = name, target = target})
 	if target not_in ld_importers_by_target {
 		ld_importers_by_target[target] = make([dynamic]Ld_Imp_Edge, 0, 4)
 	}
 	append(&ld_importers_by_target[target], Ld_Imp_Edge{site_mi = site_mi, kind = .Alias, name = name})
+	ld_notify_chain_watchers(key)
 	return true
+}
+
+ld_propagate_aliases :: proc(queue: ^[dynamic]Ld_Alias_Work) {
+	for head := 0; head < len(queue^); head += 1 {
+		w := queue[head]
+		if w.depth >= 6 {
+			continue
+		}
+		if edges, ok := ld_importers_by_target[w.site_mi]; ok {
+			for e in edges {
+				if e.kind == .Attr && e.attr == w.name {
+					if ld_add_site_alias(e.site_mi, e.name, w.target, &ld_own_aliases) {
+						append(queue, Ld_Alias_Work{site_mi = e.site_mi, name = e.name, target = w.target, depth = w.depth + 1})
+					}
+				} else if e.kind == .Star {
+					if ld_add_site_alias(e.site_mi, w.name, w.target, &ld_own_aliases) {
+						append(queue, Ld_Alias_Work{site_mi = e.site_mi, name = w.name, target = w.target, depth = w.depth + 1})
+					}
+				}
+			}
+		}
+	}
 }
 
 ld_ensure_importers :: proc() {
 	if ld_importers_gen == ld_sites_gen {
 		return
 	}
-	clear(&ld_importers_by_target)
-	clear(&ld_mod_aliases_by_site)
-	clear(&ld_resolved_mod_attrs)
-	clear(&ld_chain_escaped_mods)
-	ld_chains_resolved = 0
-	ld_esc_names_resolved = 0
-	own_aliases := make(map[int][dynamic]Ld_Alias_Entry, 32, context.temp_allocator)
-	for _, site in ld_sites {
+	queue := make([dynamic]Ld_Alias_Work, 0, 32, context.temp_allocator)
+	if ld_importers_full_rebuild {
+		clear(&ld_importers_by_target)
+		clear(&ld_mod_aliases_by_site)
+		clear(&ld_own_aliases)
+		clear(&ld_resolved_mod_attrs)
+		clear(&ld_chain_escaped_mods)
+		clear(&ld_chain_watchers)
+		clear(&ld_dirty_chains)
+		clear(&ld_pending_sites)
+		ld_chains_resolved = 0
+		ld_esc_names_resolved = 0
+		ld_last_mod_count = len(ld_modules)
+		ld_importers_full_rebuild = false
+		for _, site in ld_sites {
+			for b in site.binds {
+				if b.kind == .Alias {
+					if ld_add_site_alias(site.mi, b.name, b.target, &ld_own_aliases) {
+						append(&queue, Ld_Alias_Work{site_mi = site.mi, name = b.name, target = b.target, depth = 0})
+					}
+					continue
+				}
+				if b.kind != .Attr && b.kind != .Star {
+					continue
+				}
+				if b.target not_in ld_importers_by_target {
+					ld_importers_by_target[b.target] = make([dynamic]Ld_Imp_Edge, 0, 4)
+				}
+				edges := &ld_importers_by_target[b.target]
+				append(edges, Ld_Imp_Edge{site_mi = site.mi, kind = b.kind, attr = b.attr, name = b.name})
+			}
+		}
+		ld_propagate_aliases(&queue)
+		ld_importers_gen = ld_sites_gen
+		return
+	}
+	for stmt in ld_pending_sites {
+		site, exists := ld_sites[stmt]
+		if !exists {
+			continue
+		}
 		for b in site.binds {
 			if b.kind == .Alias {
-				ld_add_site_alias(site.mi, b.name, b.target, &own_aliases)
+				if ld_add_site_alias(site.mi, b.name, b.target, &ld_own_aliases) {
+					append(&queue, Ld_Alias_Work{site_mi = site.mi, name = b.name, target = b.target, depth = 0})
+				}
 				continue
 			}
 			if b.kind != .Attr && b.kind != .Star {
@@ -3048,75 +3140,97 @@ ld_ensure_importers :: proc() {
 			}
 			edges := &ld_importers_by_target[b.target]
 			append(edges, Ld_Imp_Edge{site_mi = site.mi, kind = b.kind, attr = b.attr, name = b.name})
-		}
-	}
-	// Propagate module aliases re-exported through `from a import b` or `from a import *`.
-	for _ in 0 ..< 6 {
-		changed := false
-		for _, site in ld_sites {
-			for b in site.binds {
-				if b.kind == .Attr {
-					if targets, ok := ld_mod_aliases_by_site[ld_ref_key(b.target, b.attr)]; ok {
-						for t in targets {
-							if ld_add_site_alias(site.mi, b.name, t, &own_aliases) {
-								changed = true
-							}
+			if b.kind == .Attr {
+				if targets, ok := ld_mod_aliases_by_site[ld_ref_key(b.target, b.attr)]; ok {
+					for t in targets {
+						if ld_add_site_alias(site.mi, b.name, t, &ld_own_aliases) {
+							append(&queue, Ld_Alias_Work{site_mi = site.mi, name = b.name, target = t, depth = 1})
 						}
 					}
-				} else if b.kind == .Star {
-					if entries, ok := own_aliases[b.target]; ok {
-						for ae in entries {
-							if ld_add_site_alias(site.mi, ae.name, ae.target, &own_aliases) {
-								changed = true
-							}
+				}
+			} else if b.kind == .Star {
+				if entries, ok := ld_own_aliases[b.target]; ok {
+					for ae in entries {
+						if ld_add_site_alias(site.mi, ae.name, ae.target, &ld_own_aliases) {
+							append(&queue, Ld_Alias_Work{site_mi = site.mi, name = ae.name, target = ae.target, depth = 1})
 						}
 					}
 				}
 			}
 		}
-		if !changed {
+	}
+	clear(&ld_pending_sites)
+	ld_propagate_aliases(&queue)
+	ld_importers_gen = ld_sites_gen
+}
+
+ld_resolve_one_chain :: proc(ci: int) {
+	if ci < 0 || ci >= len(ld_attr_chains) {
+		return
+	}
+	ch := ld_attr_chains[ci]
+	base_key := ld_ref_key(ch.mi, ch.base)
+	ld_watch_chain(base_key, ci)
+	starts, ok := ld_mod_aliases_by_site[base_key]
+	if !ok || len(starts) == 0 {
+		return
+	}
+	cur_mods := make([dynamic]int, 0, len(starts), context.temp_allocator)
+	for m in starts {
+		append(&cur_mods, m)
+	}
+	for seg in ch.segs {
+		next_mods := make([dynamic]int, 0, 2, context.temp_allocator)
+		for m in cur_mods {
+			sk := ld_ref_key(m, seg)
+			ld_watch_chain(sk, ci)
+			ld_resolved_mod_attrs[sk] = true
+			if sub, is_sub := ld_child_module(m, seg); is_sub {
+				append(&next_mods, sub)
+			}
+			if aliased, has_a := ld_mod_aliases_by_site[sk]; has_a {
+				for t in aliased {
+					append(&next_mods, t)
+				}
+			}
+		}
+		cur_mods = next_mods
+		if len(cur_mods) == 0 {
 			break
 		}
 	}
-	ld_importers_gen = ld_sites_gen
+	if ch.as_val && len(cur_mods) > 0 {
+		for m in cur_mods {
+			ld_chain_escaped_mods[m] = true
+		}
+	}
 }
 
 ld_sync_attr_reach :: proc() {
 	ld_ensure_importers()
+	if len(ld_modules) > ld_last_mod_count {
+		for mi in ld_last_mod_count ..< len(ld_modules) {
+			p := ld_modules[mi].parent
+			if p >= 0 {
+				leaf := ld_modules[mi].name_text
+				if dot := strings.last_index_byte(leaf, '.'); dot >= 0 {
+					leaf = leaf[dot + 1:]
+				}
+				ld_notify_chain_watchers(ld_ref_key(p, intern(leaf)))
+			}
+		}
+		ld_last_mod_count = len(ld_modules)
+	}
+	if len(ld_dirty_chains) > 0 {
+		for i := 0; i < len(ld_dirty_chains); i += 1 {
+			ld_resolve_one_chain(ld_dirty_chains[i])
+		}
+		clear(&ld_dirty_chains)
+	}
 	for ld_chains_resolved < len(ld_attr_chains) {
-		ch := ld_attr_chains[ld_chains_resolved]
+		ci := ld_chains_resolved
 		ld_chains_resolved += 1
-		starts, ok := ld_mod_aliases_by_site[ld_ref_key(ch.mi, ch.base)]
-		if !ok || len(starts) == 0 {
-			continue
-		}
-		cur_mods := make([dynamic]int, 0, len(starts), context.temp_allocator)
-		for m in starts {
-			append(&cur_mods, m)
-		}
-		for seg in ch.segs {
-			next_mods := make([dynamic]int, 0, 2, context.temp_allocator)
-			for m in cur_mods {
-				ld_resolved_mod_attrs[ld_ref_key(m, seg)] = true
-				if sub, is_sub := ld_child_module(m, seg); is_sub {
-					append(&next_mods, sub)
-				}
-				if aliased, has_a := ld_mod_aliases_by_site[ld_ref_key(m, seg)]; has_a {
-					for t in aliased {
-						append(&next_mods, t)
-					}
-				}
-			}
-			cur_mods = next_mods
-			if len(cur_mods) == 0 {
-				break
-			}
-		}
-		if ch.as_val && len(cur_mods) > 0 {
-			for m in cur_mods {
-				ld_chain_escaped_mods[m] = true
-			}
-		}
+		ld_resolve_one_chain(ci)
 	}
 	for ld_esc_names_resolved < len(ld_escaped_mod_names) {
 		en := ld_escaped_mod_names[ld_esc_names_resolved]
@@ -4200,6 +4314,7 @@ ld_resolve_site :: proc(ctx: Ld_Ctx, stmt: u32) {
 		return
 	}
 	ld_sites[stmt] = site
+	append(&ld_pending_sites, stmt)
 	ld_sites_gen += 1
 	if ctx.func == 0 {
 		append(&ld_modules[ctx.mi].sites, stmt)
