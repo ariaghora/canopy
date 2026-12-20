@@ -39,6 +39,8 @@ EXT_UNITS = {
     "rt_core_ssl": ("rt_reg_mod__ssl(", "CANOPY_WITH_SSL", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
     "rt_core_hashlib": ("rt_reg_mod__hashlib(", "CANOPY_WITH_HASHLIB", "libcrypto", ["-lcrypto"], "openssl@3"),
     "rt_core_ctypes": ("rt_reg_mod__ctypes(", "CANOPY_WITH_CTYPES", "libffi", ["-lffi"], "libffi"),
+    "rt_core_cffi_backend": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
+    "rt_core_cffi_shim": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
 }
 
 
