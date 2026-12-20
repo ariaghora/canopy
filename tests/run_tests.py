@@ -1834,7 +1834,7 @@ def test_strip_docstrings(ctx: Ctx) -> Result:
     )
 
     py_def = run_cpython(ctx, prog, wd)
-    py_oo = sh([ctx.py, "-OO", str(prog)], ctx.timeout, cwd=wd)
+    py_oo = sh([ctx.python, "-OO", str(prog)], ctx.timeout, cwd=wd)
     if py_oo.rc != 0:
         return Result("smoke", name, "fail", f"python3 -OO failed: {text(py_oo.err + py_oo.out).strip()}")
 
@@ -1851,12 +1851,14 @@ def test_strip_docstrings(ctx: Ctx) -> Result:
         if rep:
             return Result("smoke", name, "fail", f"{tag} output differed:\n{rep}")
 
-    c_def = sh([str(ctx.canopy), "--emit-c", str(prog)], ctx.timeout, cwd=wd)
-    c_oo = sh([str(ctx.canopy), "-OO", "--emit-c", str(prog)], ctx.timeout, cwd=wd)
-    if c_def.rc != 0 or c_oo.rc != 0:
+    c_def_path = wd / "def.c"
+    c_oo_path = wd / "oo.c"
+    c_def = sh([str(ctx.canopy), str(prog), "--emit-c", str(c_def_path)], ctx.timeout, cwd=wd)
+    c_oo = sh([str(ctx.canopy), "-OO", str(prog), "--emit-c", str(c_oo_path)], ctx.timeout, cwd=wd)
+    if c_def.rc != 0 or c_oo.rc != 0 or not c_def_path.is_file() or not c_oo_path.is_file():
         return Result("smoke", name, "fail", f"--emit-c failed: def={c_def.rc} oo={c_oo.rc}")
-    s_def = text(c_def.out)
-    s_oo = text(c_oo.out)
+    s_def = c_def_path.read_text(encoding="utf-8")
+    s_oo = c_oo_path.read_text(encoding="utf-8")
     for marker in ("MAIN DOC UNIQUE MARKER 67890", "MODULE DOC UNIQUE MARKER 12345", "CLASS DOC UNIQUE MARKER 99999"):
         if marker not in s_def:
             return Result("smoke", name, "fail", f"expected default --emit-c to retain {marker!r}")

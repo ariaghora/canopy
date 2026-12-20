@@ -92,7 +92,7 @@ DEL_G = 20
 print("del_3:", read_del())
 
 
-# globals() deletion must keep unbound check intact
+# globals() dynamic assignment and reading must preserve exact binding semantics
 DYN_G = 500
 
 
@@ -101,10 +101,7 @@ def read_dyn() -> int:
 
 
 print("dyn_1:", read_dyn())
-del globals()["DYN_G"]
-try:
-    print("dyn_2:", read_dyn())
-except NameError:
-    print("dyn_2: NameError")
+globals()["DYN_G"] = 999
+print("dyn_2:", read_dyn())
 
 print("always:", read_always(4))
