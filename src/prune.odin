@@ -1058,9 +1058,20 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 								rc.opaque = true
 							}
 						}
-						// Inspect bases tuple from `[i-2]` (`__canopy_basesN = (...)`).
-						if i >= 2 {
-							b_stmt := nodes[block[i - 2]]
+						// Inspect bases tuple from `__canopy_basesN = (...)` (searching backwards for `pargs[2]`).
+						bases_stmt_idx := -1
+						if len(pargs) >= 3 && nodes[pargs[2]].kind == .Name && nodes[pargs[2]].b != 0 {
+							bsym_var := nodes[pargs[2]].b
+							for bi := i - 2; bi >= 0 && bi >= i - 16; bi -= 1 {
+								bs := nodes[block[bi]]
+								if bs.kind == .Assign && bs.c == 0 && nodes[bs.a].kind == .Name && nodes[bs.a].b == bsym_var {
+									bases_stmt_idx = bi
+									break
+								}
+							}
+						}
+						if bases_stmt_idx >= 0 {
+							b_stmt := nodes[block[bases_stmt_idx]]
 							if b_stmt.kind == .Assign && b_stmt.c == 0 && nodes[b_stmt.b].kind == .Tuple_Display {
 								bitems := list_get(nodes[b_stmt.b].a)
 								rc.has_bases = len(bitems) > 0
@@ -1319,14 +1330,14 @@ pr_mark_inst :: proc(st: ^Prune_State, ii: int) {
 	}
 }
 
-pr_mark_tmpl_dyn :: proc(st: ^Prune_State, ti: int) {
+pr_mark_tmpl_dyn :: proc(st: ^Prune_State, ti: int, as_value := true) {
 	if ti < 0 || ti >= len(ck_tmpls) {
 		return
 	}
 	di := ck_tmpls[ti].dyn_inst
 	if di >= 0 {
-		if pr_is_lib_check_methods(di) {
-			pr_mark_all_reflection(st)
+		if as_value && pr_is_lib_check_methods(di) {
+			pr_mark_computed_read_refl(st)
 		}
 		pr_mark_inst(st, di)
 	}
@@ -1781,7 +1792,7 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 		// Slot defs execute `py_f = rt_val_func(fn)` at top level unconditionally.
 		t := emf_tmpl_of_def(s)
 		if t >= 0 && ck_tmpls[t].slot {
-			pr_mark_tmpl_dyn(st, t)
+			pr_mark_tmpl_dyn(st, t, false)
 		}
 	case .Class_Def:
 		// Static Class_Def: methods are scanned only when live.
@@ -2349,7 +2360,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 							pr_mark_global_attr(st, nodes[args[k]].a)
 						}
 					} else {
-						pr_mark_all_reflection(st)
+						pr_mark_computed_read_refl(st)
 					}
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
@@ -2620,6 +2631,14 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 	} else {
 		inst := ck_insts[item.idx]
 		fn := nodes[inst.node]
+		// Private CPython Lib helpers whose bodies only run on module objects / dunders when
+		// only marked live via their enclosing module's globals() slot registration.
+		if pr_is_lib_os_get_exports_list(item.idx) {
+			return
+		}
+		if pr_is_lib_check_methods(item.idx) {
+			return
+		}
 		saved_ret := st.cur_ret_type
 		saved_scid := st.cur_static_cid
 		saved_rc, saved_self := st.cur_rt_cls, st.cur_self_name
@@ -2817,7 +2836,7 @@ prune_program :: proc() {
 	for ti in 0 ..< len(ck_tmpls) {
 		tm := ck_tmpls[ti]
 		if tm.slot && tm.slot_sym != 0 && symbols[tm.slot_sym].glob != 0 {
-			pr_mark_tmpl_dyn(&st, ti)
+			pr_mark_tmpl_dyn(&st, ti, false)
 		}
 	}
 
