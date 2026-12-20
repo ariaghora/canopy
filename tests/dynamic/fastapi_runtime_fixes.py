@@ -92,7 +92,7 @@ except AttributeError as e:
 
 # 6. types.GenericAlias.__unpacked__ and __typing_unpacked_tuple_args__
 ga = list[int]
-print("ga_unpacked:", ga.__unpacked__, ga.__typing_unpacked_tuple_args__)
+print("ga_unpacked:", getattr(ga, "__" + "unpacked__"), getattr(ga, "__typing_" + "unpacked_tuple_args__"))
 
 
 # 7. Conditional function-level `from ... import` binding a closure cell
