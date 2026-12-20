@@ -1058,8 +1058,21 @@ static rt_val str_method_bm(rt_str s, uint16_t bid, const char *name, rt_val *ar
 
 static void seq_range(int64_t len, rt_val *args, int64_t nargs, int64_t *st, int64_t *en)   /* index(x, start, stop) */
 {
-    if ((nargs > 1 && !IS_INTLIKE(args[1])) || (nargs > 2 && !IS_INTLIKE(args[2]))) rt_fail("TypeError", "slice indices must be integers or have an __index__ method");
-    int64_t a = nargs > 1 ? rt_val_i48(args[1]) : 0, b = nargs > 2 ? rt_val_i48(args[2]) : INT64_MAX;
+    int64_t a = 0, b = INT64_MAX;
+    if (nargs > 1) {
+        rt_val v = args[1], idx;
+        if (rt_obj_try_index(v, &idx)) v = idx;
+        if (rt_val_is_int(v) || rt_val_is_bool(v)) a = rt_val_i48(v);
+        else if (rt_val_is_big(v)) a = rt_val_big_ptr(v)->neg ? -INT64_MAX : INT64_MAX;
+        else rt_fail("TypeError", "slice indices must be integers or have an __index__ method");
+    }
+    if (nargs > 2) {
+        rt_val v = args[2], idx;
+        if (rt_obj_try_index(v, &idx)) v = idx;
+        if (rt_val_is_int(v) || rt_val_is_bool(v)) b = rt_val_i48(v);
+        else if (rt_val_is_big(v)) b = rt_val_big_ptr(v)->neg ? -INT64_MAX : INT64_MAX;
+        else rt_fail("TypeError", "slice indices must be integers or have an __index__ method");
+    }
     if (a < 0) { a += len; if (a < 0) a = 0; }
     if (b < 0) { b += len; if (b < 0) b = 0; }
     if (b > len) b = len;

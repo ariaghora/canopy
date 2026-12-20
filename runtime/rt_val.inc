@@ -74,6 +74,8 @@ static rt_val range_item_pint(const rt_range *r, rt_val i)
 
 static rt_pint slice_pint(rt_val v)                                     /* a bound of a slice of a range, as an int of any size */
 {
+    rt_val idx;
+    if (rt_obj_try_index(v, &idx)) v = idx;
     if (!IS_INTLIKE(v)) rt_fail("TypeError", "slice indices must be integers or None or have an __index__ method");
     return rt_val_to_pint(v);
 }
@@ -166,7 +168,7 @@ bool rt_obj_try_index(rt_val v, rt_val *out)
     if (obj_dunder_nm(v, rt_wk(RT_WK_INDEX), NULL, 0, &idx)) {
         if (rt_val_is_obj(idx) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&idx, RT_T_INT);
         if (rt_val_is_int(idx) || rt_val_is_bool(idx) || rt_val_is_big(idx)) { *out = idx; return true; }
-        rt_fail_fmt("TypeError", "__index__ returned non-int (type %s)", tag_name(idx));
+        rt_fail_fmt("TypeError", "%s.__index__() must return an int, not %s", tag_name(v), tag_name(idx));
     }
     return false;
 }

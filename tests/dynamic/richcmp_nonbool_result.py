@@ -97,7 +97,7 @@ class MetaCmp(type):
     def __eq__(cls, other):
         if isinstance(other, int):
             return ("meta_eq", cls.__name__, other)
-        return cls is other
+        return NotImplemented
 
 
 class MetaCls(metaclass=MetaCmp):
