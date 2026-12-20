@@ -155,7 +155,7 @@ em_codec_array :: proc(n: Node) -> (string, int) {
 		idx := 1 if intern_get(kws[i]) == "encoding" else 2
 		for len(boxed) <= idx {
 			if n.builtin == .Str && len(boxed) == 1 {
-				append(&boxed, "rt_val_str(rt_str_from_cstr(\"utf-8\"))")
+				append(&boxed, em_sbox_lit("\"utf-8\""))
 			} else {
 				append(&boxed, "rt_val_none()")
 			}
