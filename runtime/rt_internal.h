@@ -317,6 +317,7 @@ typedef struct {
     rt_bool (*is_type)(rt_val v);
     rt_bool (*is_union)(rt_val v);
     rt_bool (*is_unionable)(rt_val v);
+    rt_bool (*try_import)(rt_str name, rt_val *out);
     rt_bool (*exc_match)(rt_val exc, rt_val spec);
     rt_val (*dir_list)(rt_val v);
     rt_val (*to_int)(rt_val v);

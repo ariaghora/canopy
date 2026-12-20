@@ -371,6 +371,9 @@ static rt_val bi_import_fn(rt_val *a, int64_t n)
     if (!found && rt_mod_run_lazy(full, &mod)) {
         found = true;
     }
+    if (!found && rt_pybridge_ops && rt_pybridge_ops->try_import && rt_pybridge_ops->try_import(full, &mod)) {
+        found = true;
+    }
     if (!found && rt_dyn_import_hook && rt_dyn_import_hook(full, &mod)) {
         found = true;
     }

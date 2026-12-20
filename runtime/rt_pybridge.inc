@@ -1404,8 +1404,64 @@ rt_val rt_pybridge_import(rt_str mod_name)
     if (cname != sbuf) free(cname);
     if (!mod) pyb_raise_from_pyerr(gstate);
     rt_val res = pyb_wrap_steal(mod);
+    /* Also mirror top-level parent package into Canopy sys.modules if bridged */
+    rt_val parent_res = rt_val_dummy();
+    rt_str parent_name = { NULL, 0 };
+    for (int64_t i = 0; i < mod_name.len; i++) {
+        if (mod_name.p[i] == '.') {
+            parent_name = (rt_str){ mod_name.p, i };
+            PyObject *pmod = PyDict_GetItemString(PyImport_GetModuleDict(), "");
+            (void)pmod;
+            PyObject *pstr = PyUnicode_FromStringAndSize(parent_name.p, (Py_ssize_t)parent_name.len);
+            if (pstr) {
+                PyObject *pm = PyDict_GetItemWithError(PyImport_GetModuleDict(), pstr);
+                Py_DECREF(pstr);
+                if (pm) parent_res = pyb_wrap_borrow(pm);
+                else if (PyErr_Occurred()) PyErr_Clear();
+            }
+            break;
+        }
+    }
     PyGILState_Release(gstate);
+    rt_dict *smods = rt_sys_modules();
+    rt_dict_set(smods, rt_val_str(mod_name), res);
+    if (!rt_val_is_dummy(parent_res) && parent_name.len > 0 && !rt_dict_has(smods, rt_val_str(parent_name))) {
+        rt_dict_set(smods, rt_val_str(parent_name), parent_res);
+    }
     return res;
+}
+
+static rt_bool pyb_try_import(rt_str mod_name, rt_val *out)
+{
+    if (!pyb_inited || mod_name.len <= 0) return false;
+    /* Only dynamically resolve modules already loaded in CPython or submodules of a bridged top-level package. */
+    rt_dict *smods = rt_sys_modules();
+    rt_str top = mod_name;
+    for (int64_t i = 0; i < mod_name.len; i++) {
+        if (mod_name.p[i] == '.') { top = (rt_str){ mod_name.p, i }; break; }
+    }
+    rt_val top_mod;
+    bool top_is_bridged = rt_dict_lookup(smods, rt_val_str(top), &top_mod) && rt_val_is_pyobj(top_mod);
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject *pstr = PyUnicode_FromStringAndSize(mod_name.p, (Py_ssize_t)mod_name.len);
+    if (!pstr) { PyErr_Clear(); PyGILState_Release(gstate); return false; }
+    PyObject *existing = PyDict_GetItemWithError(PyImport_GetModuleDict(), pstr);
+    if (PyErr_Occurred()) { PyErr_Clear(); existing = NULL; }
+    PyObject *mod = NULL;
+    if (existing) {
+        Py_INCREF(existing);
+        mod = existing;
+    } else if (top_is_bridged) {
+        mod = PyImport_Import(pstr);
+        if (!mod) PyErr_Clear();
+    }
+    Py_DECREF(pstr);
+    if (!mod) { PyGILState_Release(gstate); return false; }
+    rt_val res = pyb_wrap_steal(mod);
+    PyGILState_Release(gstate);
+    rt_dict_set(smods, rt_val_str(mod_name), res);
+    *out = res;
+    return true;
 }
 
 rt_val rt_pybridge_from(rt_val mod, rt_str mod_name, rt_str attr_name)
@@ -2390,6 +2446,7 @@ static const rt_pybridge_ops_t pyb_ops_table = {
     .is_type = pyb_is_type,
     .is_union = pyb_is_union,
     .is_unionable = pyb_is_unionable,
+    .try_import = pyb_try_import,
     .exc_match = pyb_exc_match,
     .dir_list = pyb_dir_list,
     .to_int = pyb_to_int,
