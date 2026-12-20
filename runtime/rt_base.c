@@ -710,6 +710,23 @@ void rt_assert_fail_msg(rt_str m)
     rt_fail("AssertionError", buf);
 }
 
+void rt_sbox_init(rt_str_box *dst, const rt_str_chunk *chunks, size_t nchunks, const uint16_t *lens)
+{
+    size_t idx = 0;
+    for (size_t c = 0; c < nchunks; c++) {
+        const char *p = chunks[c].data;
+        uint32_t n = chunks[c].count;
+        for (uint32_t j = 0; j < n; j++) {
+            uint16_t len = lens[idx];
+            dst[idx].s.p = p;
+            dst[idx].s.len = (int64_t)len;
+            dst[idx].py_hash = -1;
+            p += (size_t)len + 1;
+            idx++;
+        }
+    }
+}
+
 /* ---------- integer arithmetic ---------- */
 
 static rt_wide rt_wide_mul_u64(uint64_t a, uint64_t b)

@@ -81,6 +81,8 @@ typedef int8_t rt_none;
 #define RT_NONE ((rt_none)0)
 typedef struct { const char *p; int64_t len; } rt_str;                    /* len in bytes */
 typedef struct rt_str_box { rt_str s; int64_t py_hash; } rt_str_box;      /* boxed str with lazy cached CPython SipHash-1-3 (-1 = uncomputed) */
+typedef struct { const char *data; uint32_t count; } rt_str_chunk;        /* NUL-delimited static string pool chunk (decoded len <= 3900) */
+void rt_sbox_init(rt_str_box *dst, const rt_str_chunk *chunks, size_t nchunks, const uint16_t *lens);
 #define RT_STR(lit) ((rt_str){ "" lit, (int64_t)(sizeof("" lit) - 1) })   /* literal with escapes, embedded NULs ok */
 
 void rt_init(void);                    /* stdout buffer, string arena */
@@ -1468,6 +1470,7 @@ rt_val rt_val_isub(rt_val a, rt_val b);  rt_val rt_val_ixor(rt_val a, rt_val b);
 
 /* ---------- interned names ---------- */
 const rt_name *rt_name_intern(rt_str s);                                 /* the same bytes always give the same pointer */
+void rt_nm_init(const rt_name **dst, const rt_str_chunk *chunks, size_t nchunks, const uint16_t *lens);
 const rt_name *rt_name_c(const char *s);                                 /* interns a C string */
 const rt_name *rt_name_of_val(rt_val v);                                 /* a computed name: v must be a str, else TypeError: attribute name must be string, not 'int' */
 void rt_mro_cache_invalidate(void);                                      /* bump global MRO lookup cache epoch after any class mutation */

@@ -176,6 +176,9 @@ emit_c :: proc() -> string {
 	em_tmp = 0
 	em_ln("static void canopy_main(int argc, char **argv) {")
 	em_ind = 1
+	if len(em_sbox_order) > 0 {
+		em_ln("canopy_sbox_init();")
+	}
 	for cid in 0 ..< len(classes) {
 		for b in classes[cid].bases {
 			if b.native {
@@ -228,24 +231,44 @@ emit_c :: proc() -> string {
 		em_ln(fmt.tprintf("rt_gc_register_ic_tables(%s, %d, %s, %d, %s, %d, &rt_mro_epoch);", aic_arg, em_aic_count, cic_arg, em_cic_count, sic_arg, em_sic_count))
 	}
 	if len(em_cached_order) > 0 {
-		em_ln(fmt.tprintf("static const rt_str canopy_nm_strs[%d] = {{", len(em_cached_order)))
-		em_ind += 1
-		row := strings.builder_make(context.temp_allocator)
-		for id, idx in em_cached_order {
-			text := intern_get(id)
-			if idx % 8 == 0 {
-				strings.builder_reset(&row)
-			} else {
-				strings.write_string(&row, " ")
-			}
-			fmt.sbprintf(&row, "{{ %s, %d }},", emf_c_lit(text), len(text))
-			if idx % 8 == 7 || idx + 1 == len(em_cached_order) {
-				em_ln(strings.to_string(row))
+		max_nm_len := 0
+		for id in em_cached_order {
+			if l := len(intern_get(id)); l > max_nm_len {
+				max_nm_len = l
 			}
 		}
-		em_ind -= 1
-		em_ln("};")
-		em_ln(fmt.tprintf("for (size_t i = 0; i < %d; i++) canopy_nm[i] = rt_name_intern(canopy_nm_strs[i]);", len(em_cached_order)))
+		if max_nm_len <= 3900 {
+			nm_lits := make([]string, len(em_cached_order), context.temp_allocator)
+			nm_lens := make([]int, len(em_cached_order), context.temp_allocator)
+			for id, idx in em_cached_order {
+				text := intern_get(id)
+				nm_lits[idx] = emf_c_lit(text)
+				nm_lens[idx] = len(text)
+			}
+			nm_buf := strings.builder_make(context.temp_allocator)
+			nchunks := em_write_str_pool(&nm_buf, "canopy_nm", nm_lits, nm_lens, "    ")
+			strings.write_string(&em_out, strings.to_string(nm_buf))
+			em_ln(fmt.tprintf("rt_nm_init(canopy_nm, canopy_nm_chunks, %d, canopy_nm_lens);", nchunks))
+		} else {
+			em_ln(fmt.tprintf("static const rt_str canopy_nm_strs[%d] = {{", len(em_cached_order)))
+			em_ind += 1
+			row := strings.builder_make(context.temp_allocator)
+			for id, idx in em_cached_order {
+				text := intern_get(id)
+				if idx % 8 == 0 {
+					strings.builder_reset(&row)
+				} else {
+					strings.write_string(&row, " ")
+				}
+				fmt.sbprintf(&row, "{{ %s, %d }},", emf_c_lit(text), len(text))
+				if idx % 8 == 7 || idx + 1 == len(em_cached_order) {
+					em_ln(strings.to_string(row))
+				}
+			}
+			em_ind -= 1
+			em_ln("};")
+			em_ln(fmt.tprintf("for (size_t i = 0; i < %d; i++) canopy_nm[i] = rt_name_intern(canopy_nm_strs[i]);", len(em_cached_order)))
+		}
 	}
 	em_ln("rt_init_args(argc, argv);")
 	if pybridge_enabled {
@@ -301,11 +324,15 @@ emit_c :: proc() -> string {
 			fmt.sbprintf(&defs, "rt_call_ic canopy_cic[%d];\n", em_cic_count)
 		}
 		if len(em_sbox_order) > 0 {
-			fmt.sbprintf(&defs, "rt_str_box canopy_sbox[%d] = {{\n", len(em_sbox_order))
-			for lit in em_sbox_order {
-				fmt.sbprintf(&defs, "    {{ {{ %s, (int64_t)(sizeof(%s) - 1) }}, -1 }},\n", lit, lit)
+			fmt.sbprintf(&defs, "rt_str_box canopy_sbox[%d];\n", len(em_sbox_order))
+			sbox_lens := make([]int, len(em_sbox_order), context.temp_allocator)
+			for lit, idx in em_sbox_order {
+				sbox_lens[idx] = em_c_lit_byte_len(lit)
 			}
-			strings.write_string(&defs, "};\n")
+			strings.write_string(&defs, "void canopy_sbox_init(void) {\n")
+			nchunks := em_write_str_pool(&defs, "sbox", em_sbox_order[:], sbox_lens, "    ")
+			fmt.sbprintf(&defs, "    rt_sbox_init(canopy_sbox, sbox_chunks, %d, sbox_lens);\n", nchunks)
+			strings.write_string(&defs, "}\n")
 		}
 		for cid in em_cast_used {
 			strings.write_string(&defs, emc_cast_def(cid))
@@ -566,6 +593,95 @@ emf_c_lit :: proc(text: string) -> string {
 }
 
 // An unused temp must be mentioned, or the C compiler warns.
+
+// Decoded byte length of a quoted C string literal `lit` ("...").
+em_c_lit_byte_len :: proc(lit: string) -> int {
+	n := len(lit)
+	if n < 2 || lit[0] != '"' || lit[n - 1] != '"' {
+		return 0
+	}
+	total := 0
+	i := 1
+	end := n - 1
+	for i < end {
+		if lit[i] == '\\' && i + 1 < end {
+			i += 1
+			c := lit[i]
+			if c >= '0' && c <= '7' {
+				i += 1
+				if i < end && lit[i] >= '0' && lit[i] <= '7' {
+					i += 1
+					if i < end && lit[i] >= '0' && lit[i] <= '7' {
+						i += 1
+					}
+				}
+			} else if c == 'x' {
+				i += 1
+				for i < end && ((lit[i] >= '0' && lit[i] <= '9') || (lit[i] >= 'a' && lit[i] <= 'f') || (lit[i] >= 'A' && lit[i] <= 'F')) {
+					i += 1
+				}
+			} else {
+				i += 1
+			}
+			total += 1
+		} else {
+			i += 1
+			total += 1
+		}
+	}
+	return total
+}
+
+// Emit a compact NUL-delimited chunked string pool (`<prefix>_chunks[]`) and `uint16_t` length table (`<prefix>_lens[]`).
+// Each chunk stays <= 3900 decoded bytes to stay strictly under ISO C11's 4095-byte string literal limit.
+em_write_str_pool :: proc(sb: ^strings.Builder, prefix: string, lits: []string, lens: []int, indent: string) -> int {
+	Chunk :: struct {
+		body:  string,
+		count: int,
+	}
+	chunks := make([dynamic]Chunk, 0, len(lits) / 32 + 1, context.temp_allocator)
+	cb := strings.builder_make(context.temp_allocator)
+	cur_bytes := 0
+	cur_count := 0
+	for lit, idx in lits {
+		blen := lens[idx]
+		inner := lit[1:len(lit) - 1] if len(lit) >= 2 else ""
+		need := blen + (1 if cur_count > 0 else 0)
+		if cur_count > 0 && cur_bytes + need > 3900 {
+			append(&chunks, Chunk{body = strings.clone(strings.to_string(cb), context.temp_allocator), count = cur_count})
+			strings.builder_reset(&cb)
+			cur_bytes = 0
+			cur_count = 0
+			need = blen
+		}
+		if cur_count > 0 {
+			strings.write_string(&cb, "\\000")
+		}
+		strings.write_string(&cb, inner)
+		cur_bytes += need
+		cur_count += 1
+	}
+	if cur_count > 0 {
+		append(&chunks, Chunk{body = strings.clone(strings.to_string(cb), context.temp_allocator), count = cur_count})
+	}
+	fmt.sbprintf(sb, "%sstatic const rt_str_chunk %s_chunks[%d] = {{\n", indent, prefix, len(chunks))
+	for ch in chunks {
+		fmt.sbprintf(sb, "%s    {{ \"%s\", %du }},\n", indent, ch.body, ch.count)
+	}
+	fmt.sbprintf(sb, "%s}};\n", indent)
+	fmt.sbprintf(sb, "%sstatic const uint16_t %s_lens[%d] = {{\n", indent, prefix, len(lens))
+	for l, idx in lens {
+		if idx % 24 == 0 {
+			fmt.sbprintf(sb, "%s    ", indent)
+		}
+		fmt.sbprintf(sb, "%d,", l)
+		if idx % 24 == 23 || idx + 1 == len(lens) {
+			strings.write_byte(sb, '\n')
+		}
+	}
+	fmt.sbprintf(sb, "%s}};\n", indent)
+	return len(chunks)
+}
 emf_discard :: proc(v: string) {
 	if em_is_temp(v) {
 		em_ln("(void)", v, ";")

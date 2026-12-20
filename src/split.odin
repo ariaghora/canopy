@@ -710,7 +710,7 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 		}
 		clear(&front)
 		item.owner = split_tag_owner(item.name)
-		if source_is_combined && item.kind == .Var && item.name == "canopy_sbox" {
+		if source_is_combined && (item.name == "canopy_sbox" || item.name == "canopy_sbox_init") {
 			item.owner = -2
 		}
 		append(&items, item)

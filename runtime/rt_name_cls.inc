@@ -66,6 +66,21 @@ const rt_name *rt_name_intern(rt_str s)
     return n;
 }
 
+void rt_nm_init(const rt_name **dst, const rt_str_chunk *chunks, size_t nchunks, const uint16_t *lens)
+{
+    size_t idx = 0;
+    for (size_t c = 0; c < nchunks; c++) {
+        const char *p = chunks[c].data;
+        uint32_t n = chunks[c].count;
+        for (uint32_t j = 0; j < n; j++) {
+            uint16_t len = lens[idx];
+            dst[idx] = rt_name_intern((rt_str){ p, (int64_t)len });
+            p += (size_t)len + 1;
+            idx++;
+        }
+    }
+}
+
 const rt_name *rt_wk_names[RT_WK_COUNT];
 bool rt_wk_inited;
 
