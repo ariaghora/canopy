@@ -772,6 +772,13 @@ ck_open_params :: proc(fnode: u32, fsym: u32, pallowed: []u32, first: int) {
 
 // The method `mi` can be reached by a dynamic call (by name through a Value receiver, or through getattr).
 ck_open_method :: proc(mi: int) {
+	if mi < len(ck_method_opened) && ck_method_opened[mi] {
+		return
+	}
+	if mi >= len(ck_method_opened) {
+		resize(&ck_method_opened, len(cmethods) + 1)
+	}
+	ck_method_opened[mi] = true
 	m := cmethods[mi]
 	ck_open_params(m.node, m.sym, ck_funcs[ck_func_of[m.sym]].pallowed[:], 1)
 }
@@ -1152,7 +1159,7 @@ check :: proc() {
 			ck_check_func(i)
 			free_all(context.temp_allocator)
 		}
-		if !ck_changed || ck_strict {
+		if !ck_changed && (ck_strict || (!ck_eval_globals && len(ck_eval_func_indices) > 0)) {
 			ck_check_calls()
 		}
 		ck_class_finish()
@@ -1275,6 +1282,12 @@ ck_bound:       map[u32]bool // symbols bound by a statement seen earlier (in te
 ck_typing:      map[u32]u32 // typing name (Union, Optional) -> byte position of the import that brings it in
 ck_comp_vars:   [dynamic][2]u32 // (name, symbol) of the comprehension variables in scope, innermost last
 ck_new_builtins: map[u32]Builtin // list tuple dict repr type isinstance sum ord chr
+ck_method_opened:     [dynamic]bool // per-round: method mi already had ck_open_method called
+ck_all_methods_opened: bool // per-round: dynamic getattr already opened every method
+ck_all_cls_by_name:   bool // per-round: dynamic setattr/delattr already marked every class by_name
+ck_all_cls_all_flags: bool // per-round: dynamic delattr already marked every class all_flags
+ck_named_stamp:       [dynamic]int // per-func O(1) dedup stamp for ck_funcs[ck_cur_fi].named
+ck_named_gen:         int
 CK_NF_RESERVED  :: u8(1 << 0)
 CK_NF_MOD_ALIAS :: u8(1 << 1)
 CK_NF_FROM_IMP  :: u8(1 << 2)
@@ -1463,6 +1476,10 @@ ck_reset :: proc() {
 	clear(&ck_inst_of_sym_map)
 	clear(&ck_slot_names)
 	clear(&ck_eval_func_indices)
+	clear(&ck_method_opened)
+	ck_all_methods_opened = false
+	ck_all_cls_by_name = false
+	ck_all_cls_all_flags = false
 	for i in 0 ..< len(ck_tmpls) {
 		t := &ck_tmpls[i]
 		t.sym = 0
@@ -3075,6 +3092,7 @@ ck_check_func :: proc(fi: int) {
 	defer have_walrus = saved_have_walrus
 	ck_cur_func = fn.node
 	ck_cur_fi = fi
+	ck_named_gen += 1
 	ck_flow_base = u32(len(symbols))
 	defer ck_flow_base = 0
 	ck_cur_ret = ftype.a
@@ -3294,15 +3312,21 @@ ck_visit :: proc(fi: int, c: []u64, visited: []bool, cond: [][]u64, stack: ^[dyn
 
 ck_check_calls :: proc() {
 	// Index escaping functions by how they escape:
-	//   * mod_escapees: escaped by module-level code (e.by < 0), sorted by earliest active top_order
-	//   * fn_escapees_by[by_fi]: escaped by function `by_fi` (e.by >= 0)
+	//   * mod_uncond_esc: escaped by module-level code with len(end_must) == 0, sorted by earliest active top_order
+	//   * mod_cond_escapees: escaped by module-level code with len(end_must) > 0, sorted by earliest active top_order
+	//   * fn_escapees_by[by_fi]: escaped by function `by_fi` (e.by >= 0) with earliest active top_order
 	Mod_Escapee :: struct {
 		ei:      int,
 		min_top: int,
 	}
+	Fn_Esc_Entry :: struct {
+		ei:      int,
+		min_top: int,
+	}
 	n_funcs := len(ck_funcs)
-	mod_escapees := make([dynamic]Mod_Escapee, 0, 16, context.temp_allocator)
-	fn_escapees_by := make([][dynamic]int, n_funcs, context.temp_allocator)
+	mod_uncond_esc := make([dynamic]Mod_Escapee, 0, 16, context.temp_allocator)
+	mod_cond_escapees := make([dynamic]Mod_Escapee, 0, 16, context.temp_allocator)
+	fn_escapees_by := make([][dynamic]Fn_Esc_Entry, n_funcs, context.temp_allocator)
 	fn_is_lib := make([]bool, n_funcs, context.temp_allocator)
 	fn_is_init := make([]bool, n_funcs, context.temp_allocator)
 	fn_calls := make([][]int, n_funcs, context.temp_allocator)
@@ -3334,31 +3358,45 @@ ck_check_calls :: proc() {
 			continue
 		}
 		t := ck_tmpls[ck_insts[fn.inst].tmpl]
-		has_mod := false
-		min_mod_top := max(int)
+		min_uncond_top := max(int)
+		min_cond_top := max(int)
 		for e in t.esc {
 			if e.by < 0 {
-				has_mod = true
-				if e.top_order < min_mod_top {
-					min_mod_top = e.top_order
+				eff := max(t.top_order, e.top_order)
+				if len(e.end_must) == 0 {
+					if eff < min_uncond_top {
+						min_uncond_top = eff
+					}
+				} else {
+					if eff < min_cond_top {
+						min_cond_top = eff
+					}
 				}
 			} else if e.by < n_funcs {
+				eff := max(t.top_order, e.top_order)
 				list := &fn_escapees_by[e.by]
-				if len(list^) == 0 || list[len(list^) - 1] != ei {
-					append(list, ei)
+				if len(list^) == 0 || list[len(list^) - 1].ei != ei {
+					append(list, Fn_Esc_Entry{ei = ei, min_top = eff})
+				} else if eff < list[len(list^) - 1].min_top {
+					list[len(list^) - 1].min_top = eff
 				}
 			}
 		}
-		if has_mod {
-			append(&mod_escapees, Mod_Escapee{ei = ei, min_top = max(t.top_order, min_mod_top)})
+		if min_uncond_top < max(int) {
+			append(&mod_uncond_esc, Mod_Escapee{ei = ei, min_top = min_uncond_top})
+		}
+		if min_cond_top < max(int) {
+			append(&mod_cond_escapees, Mod_Escapee{ei = ei, min_top = min_cond_top})
 		}
 	}
-	slice.sort_by(mod_escapees[:], proc(a, b: Mod_Escapee) -> bool {
+	cmp_mod_esc :: proc(a, b: Mod_Escapee) -> bool {
 		if a.min_top != b.min_top {
 			return a.min_top < b.min_top
 		}
 		return a.ei < b.ei
-	})
+	}
+	slice.sort_by(mod_uncond_esc[:], cmp_mod_esc)
+	slice.sort_by(mod_cond_escapees[:], cmp_mod_esc)
 
 	// the sites in execution order: a function that an earlier site ran has run when a later site is reached
 	order := make([]int, len(ck_sites), context.temp_allocator)
@@ -3375,8 +3413,18 @@ ck_check_calls :: proc() {
 	})
 
 	ran := make([]bool, n_funcs, context.temp_allocator)
-	in_ran_escapees := make([]bool, n_funcs, context.temp_allocator)
-	ran_escapees := make([dynamic]int, 0, 16, context.temp_allocator)
+	in_dyn_closed := make([]bool, n_funcs, context.temp_allocator)
+	dyn_closed_readers := make([dynamic]int, 0, 16, context.temp_allocator)
+	dyn_stack := make([dynamic]int, 0, 64, context.temp_allocator)
+	dyn_pending_named := make([dynamic]int, 0, 32, context.temp_allocator)
+	in_dyn_pending_named := make([]bool, n_funcs, context.temp_allocator)
+	dyn_pending_esc := make([dynamic]Fn_Esc_Entry, 0, 32, context.temp_allocator)
+	dyn_pending_esc_top := make([]int, n_funcs, context.temp_allocator)
+	for i in 0 ..< n_funcs {
+		dyn_pending_esc_top[i] = max(int)
+	}
+	mod_uncond_cursor := 0
+
 	visited := make([]bool, n_funcs, context.temp_allocator)
 	cond := make([][]u64, n_funcs, context.temp_allocator)
 	ck_site_cond = cond
@@ -3393,36 +3441,20 @@ ck_check_calls :: proc() {
 		root_name := "a call through a function value"
 		dyn_seen := false
 		base_esc_checked := false
+		dyn_readers_checked := 0
 		if site.callee != 0 {
 			root = ck_func_of[site.callee]
 			ck_visit(root, nil, visited, cond, &stack, &touched)
 			root_name = intern_get(symbols[site.callee].name)
 		} else {
 			dyn_seen = true
-			base_esc_checked = true
-			for me in mod_escapees {
-				if me.min_top > site.top_order {
-					break
-				}
-				if visited[me.ei] && len(cond[me.ei]) == 0 {
-					continue
-				}
-				if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
-					ck_visit(me.ei, c, visited, cond, &stack, &touched)
-				}
-			}
-			for ei in ran_escapees {
-				if visited[ei] && len(cond[ei]) == 0 {
-					continue
-				}
-				if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
-					ck_visit(ei, c, visited, cond, &stack, &touched)
-				}
-			}
 		}
 		for {
 			for len(stack) > 0 {
 				fi := pop(&stack)
+				if dyn_seen && fi != root && in_dyn_closed[fi] {
+					continue
+				}
 				if len(fn_escapees_by[fi]) > 0 {
 					append(&popped_for_esc, fi)
 				}
@@ -3459,11 +3491,17 @@ ck_check_calls :: proc() {
 					}
 				}
 				for callee_fi in fn_calls[fi] {
+					if dyn_seen && in_dyn_closed[callee_fi] {
+						continue
+					}
 					ck_visit(callee_fi, cond[fi], visited, cond, &stack, &touched)
 				}
 				for callee_fi in fn_named[fi] {
 					// a method of a class whose statement has not run at this site cannot be reached by name
 					if ck_funcs[callee_fi].top_order > site.top_order {
+						continue
+					}
+					if dyn_seen && in_dyn_closed[callee_fi] {
 						continue
 					}
 					ck_visit(callee_fi, cond[fi], visited, cond, &stack, &touched)
@@ -3477,11 +3515,138 @@ ck_check_calls :: proc() {
 			if dyn_seen {
 				if !base_esc_checked {
 					base_esc_checked = true
-					for me in mod_escapees {
+					// Advance the monotone unconditional dynamic closure to site.top_order + current ran.
+					for mod_uncond_cursor < len(mod_uncond_esc) && mod_uncond_esc[mod_uncond_cursor].min_top <= site.top_order {
+						ei := mod_uncond_esc[mod_uncond_cursor].ei
+						mod_uncond_cursor += 1
+						if !in_dyn_closed[ei] {
+							append(&dyn_stack, ei)
+						}
+					}
+					if len(dyn_pending_esc) > 0 {
+						kept := 0
+						for entry in dyn_pending_esc {
+							if entry.min_top <= site.top_order {
+								if !in_dyn_closed[entry.ei] {
+									append(&dyn_stack, entry.ei)
+								}
+							} else if !in_dyn_closed[entry.ei] {
+								dyn_pending_esc[kept] = entry
+								kept += 1
+							}
+						}
+						resize(&dyn_pending_esc, kept)
+					}
+					if len(dyn_pending_named) > 0 {
+						kept := 0
+						for cfi in dyn_pending_named {
+							if ck_funcs[cfi].top_order <= site.top_order {
+								in_dyn_pending_named[cfi] = false
+								if !in_dyn_closed[cfi] {
+									append(&dyn_stack, cfi)
+								}
+							} else if !in_dyn_closed[cfi] {
+								dyn_pending_named[kept] = cfi
+								kept += 1
+							}
+						}
+						resize(&dyn_pending_named, kept)
+					}
+					for len(dyn_stack) > 0 {
+						fi := pop(&dyn_stack)
+						if in_dyn_closed[fi] {
+							continue
+						}
+						fn := ck_funcs[fi]
+						if fn.top_order > site.top_order {
+							if !fn_is_init[fi] && !fn_is_lib[fi] {
+								if fi == root {
+									fatal(site.pos, "function '%s' is called before its definition has executed (a module-level call runs the body at that point)", root_name)
+								}
+								fn_name := intern_get(symbols[fn.sym].name)
+								fatal(site.pos, "call to '%s' runs '%s' (reachable through calls), which is defined later in the file than this call", root_name, fn_name)
+							}
+							// init/lib function defined later: ran[fi] still becomes true, and its body
+							// will enter in_dyn_closed once site.top_order reaches fn.top_order.
+							if !ran[fi] {
+								ran[fi] = true
+								for entry in fn_escapees_by[fi] {
+									if !in_dyn_closed[entry.ei] && entry.min_top < dyn_pending_esc_top[entry.ei] {
+										dyn_pending_esc_top[entry.ei] = entry.min_top
+										if entry.min_top <= site.top_order {
+											append(&dyn_stack, entry.ei)
+										} else {
+											append(&dyn_pending_esc, entry)
+										}
+									}
+								}
+							}
+							if !in_dyn_pending_named[fi] {
+								in_dyn_pending_named[fi] = true
+								append(&dyn_pending_named, fi)
+							}
+							continue
+						}
+						in_dyn_closed[fi] = true
+						ran[fi] = true
+						if !fn_is_init[fi] && !fn_is_lib[fi] && len(fn.reads) > 0 {
+							append(&dyn_closed_readers, fi)
+						}
+						for callee_fi in fn_calls[fi] {
+							if !in_dyn_closed[callee_fi] {
+								append(&dyn_stack, callee_fi)
+							}
+						}
+						for callee_fi in fn_named[fi] {
+							if in_dyn_closed[callee_fi] {
+								continue
+							}
+							if ck_funcs[callee_fi].top_order > site.top_order {
+								if !in_dyn_pending_named[callee_fi] {
+									in_dyn_pending_named[callee_fi] = true
+									append(&dyn_pending_named, callee_fi)
+								}
+							} else {
+								append(&dyn_stack, callee_fi)
+							}
+						}
+						for entry in fn_escapees_by[fi] {
+							if in_dyn_closed[entry.ei] {
+								continue
+							}
+							if entry.min_top <= site.top_order {
+								append(&dyn_stack, entry.ei)
+							} else if entry.min_top < dyn_pending_esc_top[entry.ei] {
+								dyn_pending_esc_top[entry.ei] = entry.min_top
+								append(&dyn_pending_esc, entry)
+							}
+						}
+					}
+					// Check module-variable reads for the non-lib functions in in_dyn_closed.
+					for ri in dyn_readers_checked ..< len(dyn_closed_readers) {
+						fi := dyn_closed_readers[ri]
+						if fi == root {
+							continue
+						}
+						fn := ck_funcs[fi]
+						for g in fn.reads {
+							if !ck_bits_has(site.assigned, g) && !cdef_own_binding(fn.sym, g) && !rtc_hidden_cls_var(g) {
+								var_name := intern_get(symbols[g].name)
+								fn_name := intern_get(symbols[fn.sym].name)
+								if root < 0 {
+									fatal(site.pos, "a call through a function value may run '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", fn_name, var_name, var_name)
+								}
+								fatal(site.pos, "call to '%s' runs '%s', which reads the module variable '%s', but '%s' is not definitely assigned at this point", root_name, fn_name, var_name, var_name)
+							}
+						}
+					}
+					dyn_readers_checked = len(dyn_closed_readers)
+
+					for me in mod_cond_escapees {
 						if me.min_top > site.top_order {
 							break
 						}
-						if visited[me.ei] && len(cond[me.ei]) == 0 {
+						if in_dyn_closed[me.ei] || (visited[me.ei] && len(cond[me.ei]) == 0) {
 							continue
 						}
 						if esc, c := ck_escaped_by(me.ei, site.top_order, ran, visited); esc {
@@ -3490,21 +3655,12 @@ ck_check_calls :: proc() {
 							}
 						}
 					}
-					for ei in ran_escapees {
-						if visited[ei] && len(cond[ei]) == 0 {
-							continue
-						}
-						if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
-							if ck_visit(ei, c, visited, cond, &stack, &touched) {
-								progressed = true
-							}
-						}
-					}
 				}
 				if len(popped_for_esc) > 0 {
 					for by_fi in popped_for_esc {
-						for ei in fn_escapees_by[by_fi] {
-							if visited[ei] && len(cond[ei]) == 0 {
+						for entry in fn_escapees_by[by_fi] {
+							ei := entry.ei
+							if in_dyn_closed[ei] || (visited[ei] && len(cond[ei]) == 0) {
 								continue
 							}
 							if esc, c := ck_escaped_by(ei, site.top_order, ran, visited); esc {
@@ -3524,10 +3680,10 @@ ck_check_calls :: proc() {
 		for fi in touched {
 			if !ran[fi] {
 				ran[fi] = true
-				for ei in fn_escapees_by[fi] {
-					if !in_ran_escapees[ei] {
-						in_ran_escapees[ei] = true
-						append(&ran_escapees, ei)
+				for entry in fn_escapees_by[fi] {
+					if !in_dyn_closed[entry.ei] && entry.min_top < dyn_pending_esc_top[entry.ei] {
+						dyn_pending_esc_top[entry.ei] = entry.min_top
+						append(&dyn_pending_esc, entry)
 					}
 				}
 			}
@@ -6922,15 +7078,13 @@ ck_note_dynamic :: proc(name: u32, pos: u32) {
 			mi := int(m_idx)
 			if ck_cur_func != 0 {
 				// no instance of a class exists before its class statement has run, so a call by name made earlier cannot run its methods
-				named := &ck_funcs[ck_cur_fi].named
-				seen := false
-				for c in named^ {
-					if c == cmethods[mi].sym {
-						seen = true
-					}
+				msym := cmethods[mi].sym
+				if int(msym) >= len(ck_named_stamp) {
+					resize(&ck_named_stamp, max(int(msym) + 1, len(symbols) + 64))
 				}
-				if !seen {
-					append(named, cmethods[mi].sym)
+				if ck_named_stamp[msym] != ck_named_gen {
+					ck_named_stamp[msym] = ck_named_gen
+					append(&ck_funcs[ck_cur_fi].named, msym)
 				}
 			} else if ck_order_pos(nodes[classes[cmethods[mi].cls].node].pos) <= ck_order_pos(ck_top_pos) {
 				ck_note_callee(cmethods[mi].sym, pos)
@@ -7377,12 +7531,26 @@ ck_attr_builtin :: proc(n: u32, b: Builtin, fname: string) -> Type_Id {
 			}
 		}
 	} else if (b == .Setattr || b == .Delattr) && !builtin_recv {
-		for cid in 0 ..< len(classes) {
-			if instance_class < 0 || instance_class == cid {
-				ck_mark_by_name(cid)
-				if b == .Delattr && !ck_cls_all_flags[cid] {
-					ck_cls_all_flags[cid] = true
-					ck_changed = true
+		if instance_class >= 0 {
+			ck_mark_by_name(instance_class)
+			if b == .Delattr && !ck_cls_all_flags[instance_class] {
+				ck_cls_all_flags[instance_class] = true
+				ck_changed = true
+			}
+		} else {
+			if !ck_all_cls_by_name {
+				ck_all_cls_by_name = true
+				for cid in 0 ..< len(classes) {
+					ck_mark_by_name(cid)
+				}
+			}
+			if b == .Delattr && !ck_all_cls_all_flags {
+				ck_all_cls_all_flags = true
+				for cid in 0 ..< len(classes) {
+					if !ck_cls_all_flags[cid] {
+						ck_cls_all_flags[cid] = true
+						ck_changed = true
+					}
 				}
 			}
 		}
@@ -7392,8 +7560,15 @@ ck_attr_builtin :: proc(n: u32, b: Builtin, fname: string) -> Type_Id {
 		return TY_BOOL
 	case .Getattr:
 		// the bound method that getattr returns is called through a Value: its parameters take every tag they allow
-		for mi in 1 ..< len(cmethods) {
-			if nodes[args[1]].kind != .Str_Lit || cmethods[mi].name == nodes[args[1]].a {
+		if nodes[args[1]].kind == .Str_Lit {
+			if mlist, ok := ck_methods_by_name[nodes[args[1]].a]; ok {
+				for m_idx in mlist {
+					ck_open_method(int(m_idx))
+				}
+			}
+		} else if !ck_all_methods_opened {
+			ck_all_methods_opened = true
+			for mi in 1 ..< len(cmethods) {
 				ck_open_method(mi)
 			}
 		}
