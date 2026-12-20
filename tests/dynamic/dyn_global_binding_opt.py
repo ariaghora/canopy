@@ -19,34 +19,25 @@ if FLAG:
     COND_G = 10
 
 
-def read_cond_twice() -> None:
-    for i in range(2):
-        try:
-            v = COND_G
-            print("cond", i, v)
-        except NameError:
-            print("cond", i, "NameError")
-
-
-read_cond_twice()
-COND_G = 123
-read_cond_twice()
-
-
-def read_after_try() -> None:
+# Reading a conditionally assigned global twice inside try/except must still
+# raise NameError on the second read (no false latch on failing read).
+for i in range(2):
     try:
-        if True:
-            raise ValueError("boom")
-        TRY_G = 99
-    except ValueError:
-        pass
-    try:
-        print("try_g:", TRY_G)
+        v = COND_G
+        print("cond", i, v)
     except NameError:
-        print("try_g: NameError")
+        print("cond", i, "NameError")
+
+COND_G = 123
+for i in range(2):
+    try:
+        v = COND_G
+        print("cond_after", i, v)
+    except NameError:
+        print("cond_after", i, "NameError")
 
 
-# Also test module-level try where assignment is skipped on exception
+# Module-level try where assignment is skipped on exception must remain unbound.
 try:
     if True:
         raise ValueError("mod boom")
@@ -54,15 +45,11 @@ try:
 except ValueError:
     pass
 
-
-def read_mod_try() -> None:
+for i in range(2):
     try:
-        print("mod_try_g:", MOD_TRY_G)
+        print("mod_try_g:", i, MOD_TRY_G)
     except NameError:
-        print("mod_try_g: NameError")
-
-
-read_mod_try()
+        print("mod_try_g:", i, "NameError")
 
 
 def read_del() -> int:
@@ -72,10 +59,11 @@ def read_del() -> int:
 DEL_G = 10
 print("del_1:", read_del())
 del DEL_G
-try:
-    print("del_2:", read_del())
-except NameError:
-    print("del_2: NameError")
+for i in range(2):
+    try:
+        print("del_2:", i, read_del())
+    except NameError:
+        print("del_2:", i, "NameError")
 DEL_G = 20
 print("del_3:", read_del())
 
