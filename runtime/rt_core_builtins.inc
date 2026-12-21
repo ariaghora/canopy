@@ -84,10 +84,7 @@ rt_val rt_f3_input(rt_val *a, int64_t n)
         rt_str line = *rt_val_str_ptr(line_v);
         if (line.len == 0) rt_fail("EOFError", "EOF when reading a line");
         int64_t end = line.len;
-        if (end > 0 && line.p[end - 1] == '\n') {
-            end--;
-            if (end > 0 && line.p[end - 1] == '\r') end--;
-        }
+        if (end > 0 && line.p[end - 1] == '\n') end--;
         return rt_val_str(make_str(line.p, (size_t)end));
     }
     if (n == 1 && !rt_val_is_none(a[0])) {
