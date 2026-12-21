@@ -1392,6 +1392,7 @@ CK_NEW_BUILTINS := [?]struct {
 	{"hasattr", .Hasattr}, {"getattr", .Getattr}, {"setattr", .Setattr}, {"delattr", .Delattr}, {"globals", .Globals},
 	{"format", .Format}, {"<format>", .Format},
 	{"Ellipsis", .Ellipsis},
+	{"__debug__", .Dunder_Debug},
 	{"any", .Any}, {"all", .All},
 	{"__canopy_closure", .Closure}, {"__canopy_cell", .Cell}, {"__canopy_cell_get", .Cell_Get}, {"__canopy_cell_del", .Cell_Del}, {"__canopy_cell_set", .Cell_Set},
 	{"__canopy_bytes", .Bytes_Lit}, {"bytes", .Bytes}, {"bytearray", .Bytearray}, {"memoryview", .Memoryview},
@@ -1501,6 +1502,9 @@ ck_init :: proc() {
 		// any and all take two symbol ids (and two interned names): register them only when the program mentions the names, so that every
 		// other program keeps the symbol numbers, and the C names built from them, that it had before they existed
 		if (entry.builtin == .Any || entry.builtin == .All || entry.builtin == .Bytes_Lit || entry.builtin == .Bytes || entry.builtin == .Bytearray || entry.builtin == .Memoryview || entry.builtin == .Misc_Fn || entry.builtin == .Yield || entry.builtin == .Yield_From || entry.builtin == .Next || entry.builtin == .Iter || entry.builtin == .With_Fn || entry.builtin == .Pybridge_Fn || entry.builtin == .Mod_Star || entry.builtin == .Mod_Star_Get || entry.builtin == .Await || entry.builtin == .Map || entry.builtin == .Filter || entry.builtin == .Open) && entry.text not_in intern_map {
+			continue
+		}
+		if entry.builtin == .Dunder_Debug && entry.text not_in intern_map {
 			continue
 		}
 		id := intern(entry.text)
@@ -4126,6 +4130,10 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 				nodes[n].flags += {.Cls_Ns_Lookup}
 			}
 			return TY_VALUE
+		}
+		if s.builtin == .Dunder_Debug {
+			nodes[n] = Node{kind = .Bool_Lit, pos = nd.pos, a = 1, type = TY_BOOL}
+			return TY_BOOL
 		}
 		if s.builtin == .Not_Implemented || s.builtin == .Ellipsis || s.builtin == .Open || s.builtin == .Cls_Prepare ||
 		   s.builtin == .Eval || s.builtin == .Exec || s.builtin == .Compile || s.builtin == .Dunder_Import || s.builtin == .Zip || s.builtin == .Min || s.builtin == .Max ||

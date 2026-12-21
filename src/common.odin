@@ -474,6 +474,7 @@ Builtin :: enum u8 {
 	Exc_Class, // the name of a built-in exception class (`ValueError`): a Value; called, it makes an instance
 	Cur_Exc, // the hidden `__canopy_exc()` the parser puts first in `except T as e:`: the exception being handled
 	Not_Implemented, // the name `NotImplemented`: a Value (the runtime singleton returned by special methods)
+	Dunder_Debug, // the constant `__debug__`: True
 	Ellipsis, // the name `Ellipsis`, and the expression `...` (the parser makes it a Name): a Value, the runtime singleton rt_ellipsis()
 	Issubclass, // issubclass(C, D): bool
 	// generator expressions, fused (src/genexp.odin)

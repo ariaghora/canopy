@@ -6941,6 +6941,7 @@ static rt_val ev_builtins_dict_val(void)
     rt_dict_set(d, cstr_val("True"), rt_val_bool(true));
     rt_dict_set(d, cstr_val("False"), rt_val_bool(false));
     rt_dict_set(d, cstr_val("None"), rt_val_none());
+    rt_dict_set(d, cstr_val("__debug__"), rt_val_bool(true));
 
     ev_builtins_cache = bv;
     RT_ATOMIC_STORE_REL(&ev_builtins_inited, 1u);

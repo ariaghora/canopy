@@ -173,6 +173,7 @@ static void nm_build_builtins(rt_obj *m)
     nm_set(m, "EnvironmentError", rt_val_class(&rt_exc_OSError));
     nm_set(m, "Ellipsis", rt_ellipsis());
     nm_set(m, "NotImplemented", rt_not_implemented());
+    nm_set(m, "__debug__", rt_val_bool(true));
     nm_set(m, "__import__", rt_builtin_import_val());
 }
 
