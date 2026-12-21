@@ -37,22 +37,22 @@ _MISSING = object()
 class CachedProp(property):
     def __init__(self, fget, name=None, doc=None):
         super().__init__(fget, doc=doc)
-        self.__name__ = name or fget.__name__
+        self._key = name or fget.__name__
 
     def __get__(self, obj, owner=None):
         if obj is None:
             return self
-        val = obj.__dict__.get(self.__name__, _MISSING)
+        val = obj.__dict__.get(self._key, _MISSING)
         if val is _MISSING:
             val = self.fget(obj)
-            obj.__dict__[self.__name__] = val
+            obj.__dict__[self._key] = val
         return val
 
     def __set__(self, obj, value):
-        obj.__dict__[self.__name__] = value
+        obj.__dict__[self._key] = value
 
     def __delete__(self, obj):
-        obj.__dict__.pop(self.__name__, None)
+        obj.__dict__.pop(self._key, None)
 
 
 class Counter:
