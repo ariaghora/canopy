@@ -4013,6 +4013,13 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 		nodes[n].d = ATTR_NATIVE
 		return TY_VALUE
 	}
+	if alias, is_alias := ck_module_alias_of(n); is_alias && alias.kind == .Math && ld_pos_is_lib_or_tp(nd.pos) {
+		ck_check_alias_use(n)
+		nodes[n].b = 0
+		nodes[n].c = intern("math")
+		nodes[n].d = ATTR_NATIVE
+		return TY_VALUE
+	}
 	if ck_is_sys_name(n) {
 		if ck_sys_used_early(nd.pos) {
 			fatal(nd.pos, "'sys' is used before 'import sys': put the import above this use")

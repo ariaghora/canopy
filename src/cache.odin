@@ -202,6 +202,7 @@ RT_UNITS := [?]Rt_Unit {
 	{"rt_core_binascii", "rt_core_binascii.c", {"rt_core_binascii.c", "rt_core_binascii.inc"}},
 	{"rt_core_scproxy", "rt_core_scproxy.c", {"rt_core_scproxy.c", "rt_core_scproxy.inc"}},
 	{"rt_core_functools", "rt_core_functools.c", {"rt_core_functools.c", "rt_core_functools.inc"}},
+	{"rt_core_math", "rt_core_math.c", {"rt_core_math.c", "rt_core_math.inc"}},
 }
 
 // One optional runtime translation unit backed by an external system/Homebrew library.
