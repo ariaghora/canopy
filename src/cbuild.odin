@@ -371,6 +371,40 @@ append_unique_flags :: proc(dst: ^[dynamic]string, src: []string) {
 	}
 }
 
+// Append a single linker flag unless an identical `-Wl,-rpath,...` flag is already present.
+append_link_flag_dedup_rpath :: proc(dst: ^[dynamic]string, flag: string) {
+	if strings.has_prefix(flag, "-Wl,-rpath,") && slice.contains(dst[:], flag) {
+		return
+	}
+	append(dst, flag)
+}
+
+// Append standard executable-relative runtime library search paths (rpaths) for relocatable binaries.
+append_default_rpaths :: proc(args: ^[dynamic]string) {
+	when ODIN_OS == .Darwin {
+		rpaths := [?]string {
+			"-Wl,-rpath,@executable_path",
+			"-Wl,-rpath,@executable_path/lib",
+			"-Wl,-rpath,@executable_path/../lib",
+			"-Wl,-rpath,@executable_path/../Frameworks",
+		}
+		for rp in rpaths {
+			append_link_flag_dedup_rpath(args, rp)
+		}
+	} else when ODIN_OS != .Windows {
+		append_link_flag_dedup_rpath(args, "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib")
+	} else {
+		_ = args
+	}
+}
+
+// Append external library link flags while deduplicating `-Wl,-rpath,...` entries against existing link flags.
+append_link_ext_libs :: proc(dst: ^[dynamic]string, ext_libs: []string) {
+	for flag in ext_libs {
+		append_link_flag_dedup_rpath(dst, flag)
+	}
+}
+
 // The extra TU of an external unit (the CPython C-API shim of the native _cffi_backend), when this build needs it:
 // --pybridge supplies the real libpython instead, so the shim (and its duplicate symbols) stays out of that link.
 cffi_shim_unit :: proc(ext: Ext_Rt_Unit) -> (u: Rt_Unit, ok: bool) {
@@ -420,7 +454,7 @@ queue_runtime_jobs :: proc(
 		}
 		if pybridge_enabled {
 			append(&args, ..pybridge_compile_flags())
-			append(&ext_libs, ..pybridge_link_flags())
+			append_link_ext_libs(&ext_libs, pybridge_link_flags())
 		}
 		append(&args, strings.concatenate({rt_dir, "/rt.c"}), "-I", rt_dir, "-o", obj)
 		append(jobs, Cc_Job {
@@ -589,7 +623,7 @@ queue_runtime_jobs :: proc(
 		u := PYBRIDGE_RT_UNIT
 		pflags := pybridge_compile_flags()
 		plibs := pybridge_link_flags()
-		append(&ext_libs, ..plibs)
+		append_link_ext_libs(&ext_libs, plibs)
 		cc_flags := make([dynamic]string)
 		append(&cc_flags, ..cold_rt_flags)
 		append(&cc_flags, ..pflags)
@@ -1001,7 +1035,7 @@ build_split :: proc(opts: Options, units: []Split_Unit, tmp: string) -> (msg: st
 	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
 		append(&link_args, "-lpthread")
 	}
-	append(&link_args, ..ext_libs[:])
+	append_link_ext_libs(&link_args, ext_libs[:])
 	link := Cc_Job{module = -2, label = "the link", args = link_args[:], log = strings.concatenate({tmp, "/link.log"})}
 	if start_msg := cc_job_start(opts, &link); start_msg != "" {
 		return start_msg, !strict

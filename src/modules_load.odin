@@ -820,7 +820,7 @@ ld_cffi_ext_source :: proc(mod_name, path: string) -> string {
 	if dot := strings.last_index_byte(mod_name, '.'); dot >= 0 {
 		leaf = mod_name[dot + 1:]
 	}
-	return fmt.aprintf("import _cffi_backend as _cffi_cb\n_cffi_m = _cffi_cb._load_ext(%q, %q, %q)\nffi = _cffi_m.ffi\nlib = _cffi_m.lib\n", mod_name, path, strings.concatenate({"PyInit_", leaf}))
+	return fmt.aprintf("import _cffi_backend as _cffi_cb\n_cffi_m = _cffi_cb._load_ext(%q, %q, %q)\n__file__ = _cffi_m.__file__\nffi = _cffi_m.ffi\nlib = _cffi_m.lib\n", mod_name, path, strings.concatenate({"PyInit_", leaf}))
 }
 
 // The module `leaf` inside folder `dir`: a package (leaf/__init__.py), a pure-Python file (leaf.py), a compiled
@@ -6829,8 +6829,10 @@ rw_module_attr :: proc(n: u32, target: int) {
 		return
 	}
 	if nd.b == intern("__file__") && ld_modules[target].path != "" {
-		nodes[n] = Node{kind = .Str_Lit, pos = nd.pos, a = intern(ld_modules[target].path)}
-		return
+		if _, has_file_exp := ld_modules[target].exports[nd.b]; !has_file_exp {
+			nodes[n] = Node{kind = .Str_Lit, pos = nd.pos, a = intern(ld_modules[target].path)}
+			return
+		}
 	}
 	if nd.b == intern("__dict__") {
 		mod_call := node_add(Node{kind = .Name, pos = nd.pos, a = intern("__canopy_mod")})

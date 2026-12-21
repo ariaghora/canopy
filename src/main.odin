@@ -447,7 +447,7 @@ run_c_compiler :: proc(opts: Options, c_text: string, tmp: string) -> string {
 	when ODIN_OS != .Darwin && ODIN_OS != .Windows {
 		append(&link_args, "-lpthread")
 	}
-	append(&link_args, ..ext_libs[:])
+	append_link_ext_libs(&link_args, ext_libs[:])
 	if msg := run_cc(opts, link_args[:]); msg != "" {
 		return msg
 	}
@@ -485,6 +485,7 @@ append_link_flags :: proc(args: ^[dynamic]string, opts: Options, caps: Cc_Caps) 
 	} else {
 		_ = caps
 	}
+	append_default_rpaths(args)
 }
 
 // On macOS, ld64 -S/-x removes debug and local symbols but retains non-exported global symbols in the symtab;

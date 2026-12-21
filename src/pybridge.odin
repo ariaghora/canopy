@@ -165,9 +165,9 @@ pybridge_link_flags :: proc() -> []string {
 			fw_bin := ld_join(cfg.framework_prefix, cfg.ldlibrary)
 			if os.is_file(fw_bin) {
 				append(&libs, fw_bin)
-				append(&libs, strings.concatenate({"-Wl,-rpath,", cfg.framework_prefix}))
+				append_link_flag_dedup_rpath(&libs, strings.concatenate({"-Wl,-rpath,", cfg.framework_prefix}))
 				if cfg.libdir != "" {
-					append(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
+					append_link_flag_dedup_rpath(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
 				}
 				linked = true
 			}
@@ -177,7 +177,7 @@ pybridge_link_flags :: proc() -> []string {
 		lib_path := ld_join(cfg.libdir, cfg.ldlibrary)
 		if os.is_file(lib_path) {
 			append(&libs, lib_path)
-			append(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
+			append_link_flag_dedup_rpath(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
 			linked = true
 		}
 	}
@@ -185,14 +185,14 @@ pybridge_link_flags :: proc() -> []string {
 		lib_path := ld_join(cfg.libpl, cfg.ldlibrary)
 		if os.is_file(lib_path) {
 			append(&libs, lib_path)
-			append(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libpl}))
+			append_link_flag_dedup_rpath(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libpl}))
 			linked = true
 		}
 	}
 	if !linked {
 		if cfg.libdir != "" {
 			append(&libs, strings.concatenate({"-L", cfg.libdir}))
-			append(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
+			append_link_flag_dedup_rpath(&libs, strings.concatenate({"-Wl,-rpath,", cfg.libdir}))
 		}
 		if cfg.ver_short != "" {
 			append(&libs, strings.concatenate({"-lpython", cfg.ver_short}))
