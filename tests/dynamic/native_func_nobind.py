@@ -13,8 +13,8 @@ class Holder:
     bi_abs = builtins.abs
     bi_min = min
     bi_max = max
-    bi_hash = hash
-    bi_callable = callable
+    bi_ord = builtins.ord
+    bi_repr = builtins.repr
     bi_zip = zip
 
     def bound_method(self, x):
@@ -28,7 +28,7 @@ print("gmtime:", t0.tm_year, t0.tm_mon, t0.tm_mday, t0.tm_hour, t1.tm_year)
 print("hexl:", h.hexl(b"ab"), Holder.hexl(b"cd"))
 print("reclimit_ok:", h.reclimit() > 0, Holder.reclimit() == h.reclimit())
 print("builtins:", h.bi_len([1, 2, 3]), h.bi_abs(-7), h.bi_min(3, 1, 2), h.bi_max(3, 1, 2))
-print("hash_call:", h.bi_hash(42) == hash(42), h.bi_callable(h.hexl), list(h.bi_zip([1, 2], ["a", "b"])))
+print("ord_repr:", h.bi_ord("A"), h.bi_repr("hi"), list(h.bi_zip([1, 2], ["a", "b"])))
 print("bound:", h.bound_method(99))
 
 
