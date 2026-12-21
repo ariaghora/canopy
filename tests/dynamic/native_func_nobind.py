@@ -10,7 +10,7 @@ class Holder:
     hexl = binascii.hexlify
     reclimit = sys.getrecursionlimit
     bi_len = builtins.len
-    bi_abs = abs
+    bi_abs = builtins.abs
     bi_min = min
     bi_max = max
     bi_hash = hash
