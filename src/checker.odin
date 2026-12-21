@@ -1214,6 +1214,7 @@ Ck_Func :: struct {
 	node:      u32, // Func_Def node
 	sym:       u32, // its symbol
 	reads:     [dynamic]u32, // global variable symbols read by the body
+	read_nodes: [dynamic]u32, // global variable Name nodes read by the body
 	calls:     [dynamic]u32, // function symbols called by the body
 	named:     [dynamic]u32, // methods that a call by name in the body (ck_note_dynamic) may run: only those of a class that exists when the call runs
 	pallowed:    [dynamic]u32, // parameter i: the tag mask its declared type may grow to (0: it never holds a Num)
@@ -1237,6 +1238,7 @@ Ck_Site :: struct {
 	pos:      u32,
 	callee:   u32, // function symbol
 	assigned: []u64, // bit set of the symbols definitely assigned at the call
+	may:      []u64, // bit set of the symbols possibly currently bound at the call
 	dyn:      bool, // a dynamic call (callee == 0): it may reach any function that escapes
 	top_pos:  u32, // position of the module-level statement that makes the call
 	top_order: int, // precomputed ck_order_pos(top_pos)
@@ -1247,6 +1249,7 @@ Ck_Site :: struct {
 Ck_Flow :: struct {
 	must: [dynamic]u64,
 	may:  [dynamic]u64,
+	live: [dynamic]u64, // possibly currently bound (assigned on some reaching path and not definitely deleted)
 	dead: bool,
 }
 
@@ -1335,6 +1338,7 @@ ck_top_order:   map[u32]int // position of each top-level statement of the flatt
 ck_funcs:       [dynamic]Ck_Func
 ck_func_of:     map[u32]int // function symbol -> index in ck_funcs
 ck_sites:       [dynamic]Ck_Site
+ck_mod_end_must: [dynamic]u64 // globals definitely assigned at the end of ck_check_module
 ck_slot_masks:  map[u64]u32 // slot key -> tag mask the slot has had to grow to; survives the rounds
 ck_slot_of:     map[u32]Ck_Slot // declared int/float/bool variable/parameter symbol -> its slot (this round)
 ck_value_vars:  map[u64]bool // key (func node, name) -> annotated variable widened to Value (persists)
@@ -1560,6 +1564,7 @@ ck_reset :: proc() {
 	clear(&ck_func_of)
 	clear(&ck_funcs)
 	clear(&ck_sites)
+	clear(&ck_mod_end_must)
 	clear(&ck_slot_of)
 	clear(&ck_declared)
 	clear(&ck_bound)
@@ -1689,6 +1694,7 @@ ck_flow_new :: proc(dead: bool) -> Ck_Flow {
 	return Ck_Flow {
 		must = make([dynamic]u64, 0, 4, context.temp_allocator),
 		may = make([dynamic]u64, 0, 4, context.temp_allocator),
+		live = make([dynamic]u64, 0, 4, context.temp_allocator),
 		dead = dead,
 	}
 }
@@ -1700,7 +1706,7 @@ ck_bits_clone :: proc(bits: [dynamic]u64) -> [dynamic]u64 {
 }
 
 ck_flow_clone :: proc(f: Ck_Flow) -> Ck_Flow {
-	return Ck_Flow{must = ck_bits_clone(f.must), may = ck_bits_clone(f.may), dead = f.dead}
+	return Ck_Flow{must = ck_bits_clone(f.must), may = ck_bits_clone(f.may), live = ck_bits_clone(f.live), dead = f.dead}
 }
 
 ck_bits_set :: proc(bits: ^[dynamic]u64, sym: u32) {
@@ -1724,9 +1730,15 @@ ck_bits_has :: proc(bits: []u64, sym: u32) -> bool {
 	return word < len(bits) && bits[word] & (u64(1) << (idx % 64)) != 0
 }
 
+ck_mod_bits_has :: proc(bits: []u64, sym: u32) -> bool {
+	word := int(sym / 64)
+	return word < len(bits) && bits[word] & (u64(1) << (sym % 64)) != 0
+}
+
 ck_flow_set :: proc(f: ^Ck_Flow, sym: u32) {
 	ck_bits_set(&f.must, sym)
 	ck_bits_set(&f.may, sym)
+	ck_bits_set(&f.live, sym)
 }
 
 // State after two paths meet: definitely assigned on both, possibly assigned on either.
@@ -1746,6 +1758,11 @@ ck_flow_merge :: proc(a, b: Ck_Flow) -> Ck_Flow {
 		word_a := a.may[i] if i < len(a.may) else 0
 		word_b := b.may[i] if i < len(b.may) else 0
 		append(&r.may, word_a | word_b)
+	}
+	for i in 0 ..< max(len(a.live), len(b.live)) {
+		word_a := a.live[i] if i < len(a.live) else 0
+		word_b := b.live[i] if i < len(b.live) else 0
+		append(&r.live, word_a | word_b)
 	}
 	return r
 }
@@ -1772,6 +1789,15 @@ ck_may_name :: proc(target: u32) {
 		sym = existing
 	}
 	ck_bits_set(&ck_flow.may, sym)
+	ck_bits_set(&ck_flow.live, sym)
+}
+
+ck_record_site :: proc(pos: u32, callee: u32, dyn: bool) {
+	bits := make([]u64, len(ck_flow.must), context.allocator)
+	copy(bits, ck_flow.must[:])
+	may_bits := make([]u64, len(ck_flow.live), context.allocator)
+	copy(may_bits, ck_flow.live[:])
+	append(&ck_sites, Ck_Site{pos = pos, callee = callee, assigned = bits, may = may_bits, dyn = dyn, top_pos = ck_top_pos, top_order = ck_order_pos(ck_top_pos)})
 }
 
 ck_loop_prescan :: proc(ref: u32) {
@@ -2230,9 +2256,7 @@ ck_dynamic_call :: proc(n: u32) -> Type_Id {
 	if ck_cur_func != 0 {
 		ck_funcs[ck_cur_fi].dyn_calls = true
 	} else if !ck_flow.dead {
-		bits := make([]u64, len(ck_flow.must), context.allocator)
-		copy(bits, ck_flow.must[:])
-		append(&ck_sites, Ck_Site{pos = nd.pos, assigned = bits, dyn = true, top_pos = ck_top_pos, top_order = ck_order_pos(ck_top_pos)})
+		ck_record_site(nd.pos, 0, true)
 	}
 	return TY_VALUE
 }
@@ -3027,6 +3051,8 @@ ck_check_module :: proc() {
 		ck_top_pos = nodes[stmt].pos
 		ck_stmt(stmt)
 	}
+	resize(&ck_mod_end_must, len(ck_flow.must))
+	copy(ck_mod_end_must[:], ck_flow.must[:])
 }
 
 // In CPython Lib / third-party modules, a function may declare `global x` and assign it
@@ -3421,6 +3447,15 @@ ck_visit :: proc(fi: int, c: []u64, visited: []bool, cond: [][]u64, stack: ^[dyn
 	return true
 }
 
+ck_mark_fn_read_maybe_unbound :: proc(fi: int, g: u32) {
+	symbols[g].needs_set_flag = true
+	for rn in ck_funcs[fi].read_nodes {
+		if nodes[rn].kind == .Name && nodes[rn].b == g {
+			nodes[rn].flags += {.Maybe_Unbound}
+		}
+	}
+}
+
 ck_check_calls :: proc() {
 	// Index escaping functions by how they escape:
 	//   * mod_uncond_esc: escaped by module-level code with len(end_must) == 0, sorted by earliest active top_order
@@ -3587,6 +3622,13 @@ ck_check_calls :: proc() {
 					for g in fn.reads {
 						if !ck_bits_has(site.assigned, g) && !ck_bits_has(cond[fi], g) && !cdef_own_binding(fn.sym, g) && !rtc_hidden_cls_var(g) {
 							if fn_is_lib[fi] && symbols[g].needs_set_flag {
+								if symbols[g].kind == .Global {
+									ck_mark_fn_read_maybe_unbound(fi, g)
+								}
+								continue
+							}
+							if symbols[g].kind == .Global && ck_bits_has(site.may, g) {
+								ck_mark_fn_read_maybe_unbound(fi, g)
 								continue
 							}
 							var_name := intern_get(symbols[g].name)
@@ -3742,6 +3784,10 @@ ck_check_calls :: proc() {
 						fn := ck_funcs[fi]
 						for g in fn.reads {
 							if !ck_bits_has(site.assigned, g) && !cdef_own_binding(fn.sym, g) && !rtc_hidden_cls_var(g) {
+								if symbols[g].kind == .Global && ck_bits_has(site.may, g) {
+									ck_mark_fn_read_maybe_unbound(fi, g)
+									continue
+								}
 								var_name := intern_get(symbols[g].name)
 								fn_name := intern_get(symbols[fn.sym].name)
 								if root < 0 {
@@ -4180,7 +4226,8 @@ ck_name_read :: proc(n: u32) -> Type_Id {
 	case .Global:
 		if ck_cur_func != 0 {
 			ck_note_read(sym)
-			if ck_has_prefix(intern_get(nodes[ck_cur_func].a), "__canopy_getmod_") || (ld_pos_is_lib_or_tp(nd.pos) && symbols[sym].needs_set_flag) {
+			append(&ck_funcs[ck_cur_fi].read_nodes, n)
+			if ck_has_prefix(intern_get(nodes[ck_cur_func].a), "__canopy_getmod_") || (ld_pos_is_lib_or_tp(nd.pos) && (symbols[sym].needs_set_flag || !ck_mod_bits_has(ck_mod_end_must[:], sym))) {
 				nodes[n].flags += {.Maybe_Unbound}
 				symbols[sym].needs_set_flag = true
 			}
@@ -4628,6 +4675,7 @@ ck_stmt :: proc(s: u32) {
 				ck_flow = result
 				ck_bits_or(&ck_flow.must, fin_out.must)
 				ck_bits_or(&ck_flow.may, fin_out.may)
+				ck_flow.live = fin_out.live
 			}
 		}
 	case .Del:
@@ -6253,9 +6301,7 @@ ck_user_call :: proc(n: u32, sym: u32) -> Type_Id {
 			append(calls, inst.sym)
 		}
 	} else if !ck_flow.dead {
-		bits := make([]u64, len(ck_flow.must), context.allocator)
-		copy(bits, ck_flow.must[:])
-		append(&ck_sites, Ck_Site{pos = nd.pos, callee = inst.sym, assigned = bits, top_pos = ck_top_pos, top_order = ck_order_pos(ck_top_pos)})
+		ck_record_site(nd.pos, inst.sym, false)
 	}
 	return Type_Id(types[symbols[inst.sym].type].a)
 }
@@ -7237,9 +7283,7 @@ ck_note_callee :: proc(callee: u32, pos: u32) {
 		}
 		append(calls, callee)
 	} else if !ck_flow.dead {
-		bits := make([]u64, len(ck_flow.must), context.allocator)
-		copy(bits, ck_flow.must[:])
-		append(&ck_sites, Ck_Site{pos = pos, callee = callee, assigned = bits, top_pos = ck_top_pos, top_order = ck_order_pos(ck_top_pos)})
+		ck_record_site(pos, callee, false)
 	}
 }
 
@@ -7307,9 +7351,7 @@ ck_note_dynamic :: proc(name: u32, pos: u32) {
 	if ck_cur_func != 0 {
 		ck_funcs[ck_cur_fi].dyn_calls = true
 	} else if !ck_flow.dead {
-		bits := make([]u64, len(ck_flow.must), context.allocator)
-		copy(bits, ck_flow.must[:])
-		append(&ck_sites, Ck_Site{pos = pos, assigned = bits, dyn = true, top_pos = ck_top_pos, top_order = ck_order_pos(ck_top_pos)})
+		ck_record_site(pos, 0, true)
 	}
 }
 

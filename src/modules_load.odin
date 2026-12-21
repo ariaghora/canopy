@@ -6857,7 +6857,7 @@ rw_module_attr :: proc(n: u32, target: int) {
 		return
 	}
 	if exp, found := ld_modules[target].exports[nd.b]; found {
-		nodes[n] = Node{kind = .Name, pos = nd.pos, a = exp.mangled}
+		nodes[n] = Node{kind = .Name, pos = nd.pos, a = exp.mangled, e = intern(ld_modules[target].name_text), f = nd.b}
 		return
 	}
 	if nd.b == intern("__doc__") {

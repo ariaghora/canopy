@@ -129,6 +129,7 @@ ck_del_name :: proc(target: u32) {
 	nodes[target].type = symbols[sym].type
 	ck_bits_set(&ck_flow.may, sym)
 	ck_bits_clear(&ck_flow.must, sym)
+	ck_bits_clear(&ck_flow.live, sym)
 }
 
 // The emitter side: the variable becomes unbound again (a read of an unbound variable that may have been assigned

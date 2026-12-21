@@ -2006,10 +2006,18 @@ em_unbound_check :: proc(n: Node) {
 	if n.b == 0 || !symbols[n.b].needs_set_flag {
 		return
 	}
-	fn := "rt_unbound_global" if symbols[n.b].kind == .Global else "rt_unbound"
 	em_ln("if (!", em_flag_name(n.b), ") {")
 	em_ind += 1
-	em_ln(fn, "(\"", intern_get(n.a), "\");")
+	if symbols[n.b].kind == .Global {
+		if n.e != 0 && n.f != 0 {
+			msg := fmt.tprintf("module '%s' has no attribute '%s'", intern_get(n.e), intern_get(n.f))
+			em_ln("rt_fail(\"AttributeError\", ", emf_c_lit(msg), ");")
+		} else {
+			em_ln("rt_unbound_global(", emf_c_lit(display_name(n.a)), ");")
+		}
+	} else {
+		em_ln("rt_unbound(", emf_c_lit(display_name(n.a)), ");")
+	}
 	em_ind -= 1
 	em_ln("}")
 }
