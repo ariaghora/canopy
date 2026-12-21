@@ -2315,7 +2315,8 @@ static cffi_ctype *cffi_resolve_ctx_enum(cffi_compiled_ffi *cffi, const struct c
         enames[i] = nm;
         evals[i] = i;
         int gi = cffi_bsearch_global(cffi->ctx, nm);
-        if (gi >= 0 && CFFI_GETOP(cffi->ctx->globals[gi].type_op) == CFFI_OP_CONSTANT_INT) {
+        unsigned char gop = gi >= 0 ? CFFI_GETOP(cffi->ctx->globals[gi].type_op) : 0;
+        if (gop == CFFI_OP_CONSTANT_INT || gop == CFFI_OP_ENUM) {
             evals[i] = cffi_to_i64(cffi_eval_const_int(&cffi->ctx->globals[gi]));
         }
         p = comma ? comma + 1 : p + elen;
@@ -2482,6 +2483,7 @@ static rt_val cffi_lib_resolve_global(cffi_lib_obj *lib, int gi)
         return rt_val_obj(&fn->hdr);
     }
     case CFFI_OP_CONSTANT_INT:
+    case CFFI_OP_ENUM:
         return cffi_eval_const_int(g);
     case CFFI_OP_CONSTANT: {
         int (*getconst)(unsigned long long *) = NULL;
@@ -3277,7 +3279,10 @@ static rt_val cffi_ffi_m_integer_const(rt_val *a, int64_t n)
     const char *name = cffi_str_cstr(a[1], "constant name");
     if (cffi->ctx) {
         int gi = cffi_bsearch_global(cffi->ctx, name);
-        if (gi >= 0 && CFFI_GETOP(cffi->ctx->globals[gi].type_op) == CFFI_OP_CONSTANT_INT) return cffi_eval_const_int(&cffi->ctx->globals[gi]);
+        if (gi >= 0) {
+            unsigned char gop = CFFI_GETOP(cffi->ctx->globals[gi].type_op);
+            if (gop == CFFI_OP_CONSTANT_INT || gop == CFFI_OP_ENUM) return cffi_eval_const_int(&cffi->ctx->globals[gi]);
+        }
     }
     rt_fail_fmt("ValueError", "integer constant '%s' not found", name);
 }
