@@ -61,6 +61,64 @@ static rt_val bi_any(rt_val *a, int64_t n)
     return rt_val_bool(false);
 }
 
+rt_val rt_f3_input(rt_val *a, int64_t n)
+{
+    if (n > 1) rt_fail_fmt("TypeError", "input expected at most 1 argument, got %lld", (long long)n);
+    rt_dict *mods = rt_sys_modules();
+    rt_val sys_mod;
+    if (rt_dict_lookup(mods, rt_val_str(RT_STR("sys")), &sys_mod)) {
+        rt_val miss = rt_val_dummy();
+        rt_val sin = rt_val_getattr_default(sys_mod, rt_name_c("stdin"), miss);
+        if (rt_val_is_dummy(sin) || rt_val_is_none(sin)) rt_fail("RuntimeError", "input(): lost sys.stdin");
+        rt_val sout = rt_val_getattr_default(sys_mod, rt_name_c("stdout"), miss);
+        if (rt_val_is_dummy(sout) || rt_val_is_none(sout)) rt_fail("RuntimeError", "input(): lost sys.stdout");
+        if (n == 1 && !rt_val_is_none(a[0])) {
+            rt_val p = rt_val_str(rt_val_to_str(a[0]));
+            rt_val_call_method(sout, "write", &p, 1);
+            rt_val fl = rt_val_getattr_default(sout, rt_name_c("flush"), miss);
+            if (!rt_val_is_dummy(fl) && !rt_val_is_none(fl)) rt_val_call(fl, NULL, 0);
+        }
+        rt_val line_v = rt_val_call_method(sin, "readline", NULL, 0);
+        if (rt_val_is_obj(line_v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&line_v, RT_T_STR);
+        if (!rt_val_is_str(line_v)) rt_fail("TypeError", "readline() did not return str");
+        rt_str line = *rt_val_str_ptr(line_v);
+        if (line.len == 0) rt_fail("EOFError", "EOF when reading a line");
+        int64_t end = line.len;
+        if (end > 0 && line.p[end - 1] == '\n') {
+            end--;
+            if (end > 0 && line.p[end - 1] == '\r') end--;
+        }
+        return rt_val_str(make_str(line.p, (size_t)end));
+    }
+    if (n == 1 && !rt_val_is_none(a[0])) {
+        rt_str ps = rt_val_to_str(a[0]);
+        if (ps.len > 0) out_bytes(ps.p, (size_t)ps.len);
+    }
+    out_flush();
+    size_t cap = 64, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) rt_fail("MemoryError", "out of memory");
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); rt_fail("MemoryError", "out of memory"); }
+            buf = nb;
+        }
+        buf[len++] = (char)ch;
+        if (ch == '\n') break;
+    }
+    if (len == 0) { free(buf); rt_fail("EOFError", "EOF when reading a line"); }
+    if (len > 0 && buf[len - 1] == '\n') {
+        len--;
+        if (len > 0 && buf[len - 1] == '\r') len--;
+    }
+    rt_str out = make_str(buf, len);
+    free(buf);
+    return rt_val_str(out);
+}
+
 SYS_FUNC(bif_abs, bi_abs, "abs");
 SYS_FUNC(bif_len, bi_len, "len");
 SYS_FUNC(bif_repr, bi_repr, "repr");
@@ -68,6 +126,7 @@ SYS_FUNC(bif_ord, bi_ord, "ord");
 SYS_FUNC(bif_chr, bi_chr, "chr");
 SYS_FUNC(bif_all, bi_all, "all");
 SYS_FUNC(bif_any, bi_any, "any");
+SYS_FUNC(bif_input, rt_f3_input, "input");
 
 static void nm_build_builtins(rt_obj *m)
 {
@@ -78,6 +137,7 @@ static void nm_build_builtins(rt_obj *m)
     nm_set(m, "chr", sys_func_val(&bif_chr));
     nm_set(m, "all", sys_func_val(&bif_all));
     nm_set(m, "any", sys_func_val(&bif_any));
+    nm_set(m, "input", sys_func_val(&bif_input));
     if (rt_io_open_val_hook) nm_set(m, "open", rt_io_open_val_hook());
     if (rt_eval_val_hook) nm_set(m, "eval", rt_eval_val_hook());
     if (rt_exec_val_hook) nm_set(m, "exec", rt_exec_val_hook());

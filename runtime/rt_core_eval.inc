@@ -6894,6 +6894,7 @@ static rt_val ev_builtins_dict_val(void)
     rt_dict_set(d, cstr_val("hex"), rt_val_func(rt_func_new(rt_f3_hex, "hex", -1, 0, NULL)));
     rt_dict_set(d, cstr_val("ascii"), rt_val_func(rt_func_new(rt_f3_ascii, "ascii", -1, 0, NULL)));
     rt_dict_set(d, cstr_val("dir"), rt_val_func(rt_func_new(rt_f3_dir, "dir", -1, 0, NULL)));
+    rt_dict_set(d, cstr_val("input"), rt_val_func(rt_func_new(rt_f3_input, "input", -1, 0, NULL)));
 
     /* Dynamic evaluation builtins (recursive eval/exec/compile) */
     rt_dict_set(d, cstr_val("eval"), rt_eval_fn_val());

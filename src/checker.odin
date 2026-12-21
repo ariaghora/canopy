@@ -1544,6 +1544,7 @@ ck_reset :: proc() {
 	ck_exec_sym = 0
 	ck_compile_sym = 0
 	ck_import_sym = 0
+	ck_input_sym = 0
 	resize(&symbols, ck_sym_mark)
 	resize(&types, ck_types_mark)
 	ck_glob_cur_gen += 1
@@ -3817,6 +3818,7 @@ ck_eval_sym: u32 // the Builtin symbol of `eval` (lazy so user `def eval` / `eva
 ck_exec_sym: u32
 ck_compile_sym: u32
 ck_import_sym: u32
+ck_input_sym: u32
 
 ck_object_symbol :: proc(name: u32) -> u32 {
 	if ck_object_sym == 0 {
@@ -3850,6 +3852,12 @@ ck_eval_symbol :: proc(name: u32, allow_import: bool = false) -> (u32, bool) {
 			ck_import_sym = sym_add(Symbol{name = name, kind = .Builtin, builtin = .Dunder_Import})
 		}
 		return ck_import_sym, true
+	}
+	if allow_import && intern_get(name) == "input" {
+		if ck_input_sym == 0 {
+			ck_input_sym = sym_add(Symbol{name = name, kind = .Builtin, builtin = .Misc_Fn})
+		}
+		return ck_input_sym, true
 	}
 	return 0, false
 }

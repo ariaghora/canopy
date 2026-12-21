@@ -170,6 +170,12 @@ ck_misc_builtin :: proc(nd: Node, name: string) -> Type_Id {
 			}
 		}
 		return TY_VALUE
+	case "input":
+		args := ck_args(nd, name, 0, 1)
+		if len(args) == 1 {
+			ck_expr(args[0], false)
+		}
+		return TY_STR
 	}
 	fatal(nd.pos, "internal error: unknown F3 builtin '%s'", name)
 }

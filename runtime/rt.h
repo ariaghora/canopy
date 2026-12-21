@@ -1536,6 +1536,7 @@ rt_val rt_f3_callable(rt_val *a, int64_t n);  rt_val rt_f3_hash(rt_val *a, int64
 rt_val rt_f3_divmod(rt_val *a, int64_t n);  rt_val rt_f3_pow(rt_val *a, int64_t n);  rt_val rt_f3_round(rt_val *a, int64_t n);
 rt_val rt_f3_bin(rt_val *a, int64_t n);  rt_val rt_f3_oct(rt_val *a, int64_t n);  rt_val rt_f3_hex(rt_val *a, int64_t n);  rt_val rt_f3_ascii(rt_val *a, int64_t n);
 rt_val rt_f3_dir(rt_val *a, int64_t n);                                  /* dir(m) of a native module: the sorted attribute names */
+rt_val rt_f3_input(rt_val *a, int64_t n);                                /* input([prompt]) */
 rt_val rt_f3_dir_dict(rt_val d);                                         /* dir() in a class body: sorted string keys of the namespace mapping */
 extern rt_class rt_type_map;                                             /* the class `map` (runtime/rt_core_itertools.inc) */
 extern rt_class rt_type_filter;                                          /* the class `filter` (runtime/rt_core_itertools.inc) */
