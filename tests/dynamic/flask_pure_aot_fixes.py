@@ -31,9 +31,6 @@ print("prop_kw_del:", b.val)
 
 
 # 2. property subclass overriding __get__, __set__, __delete__ (cached_property pattern)
-_MISSING = object()
-
-
 class CachedProp(property):
     def __init__(self, fget, name=None, doc=None):
         super().__init__(fget, doc=doc)
@@ -42,11 +39,9 @@ class CachedProp(property):
     def __get__(self, obj, owner=None):
         if obj is None:
             return self
-        val = obj.__dict__.get(self._key, _MISSING)
-        if val is _MISSING:
-            val = self.fget(obj)
-            obj.__dict__[self._key] = val
-        return val
+        if self._key not in obj.__dict__:
+            obj.__dict__[self._key] = self.fget(obj)
+        return obj.__dict__[self._key]
 
     def __set__(self, obj, value):
         obj.__dict__[self._key] = value
