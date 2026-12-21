@@ -201,7 +201,7 @@ static uint64_t pl_mask(int kind)
     case PLK_FLOAT: return PM_NUM;
     case PLK_COMPLEX: return PM(add) | PM(radd) | PM(sub) | PM(rsub) | PM(mul) | PM(rmul) | PM(truediv) | PM(rtruediv) | PM(pow) | PM(rpow) | PM(neg) | PM(pos) | PM(abs) | PM(eq) | PM(ne) | PM(hash) | PM(repr) | PM(bool) | PM(format);
     case PLK_BYTES: return PM(len) | PM(getitem) | PM(contains) | PM(iter) | PM_CMP | PM(hash) | PM(repr) | PM(add) | PM(radd) | PM(mul) | PM(rmul) | PM(mod);
-    case PLK_BYTEARRAY: return PM(len) | PM(getitem) | PM(setitem) | PM(delitem) | PM(contains) | PM(iter) | PM_CMP | PM(hash) | PM(repr) | PM(add) | PM(radd) | PM(mul) | PM(rmul) | PM(mod);
+    case PLK_BYTEARRAY: return PM(len) | PM(getitem) | PM(setitem) | PM(delitem) | PM(contains) | PM(iter) | PM_CMP | PM(hash) | PM(repr) | PM(add) | PM(radd) | PM(mul) | PM(rmul) | PM(mod) | PM(init);
     default: return 0;
     }
 }
@@ -357,9 +357,18 @@ static rt_str pl_set_repr(rt_val self, rt_val p)
     return sb_take(mark);
 }
 
-/* a.__init__(args) of a list, dict or set: the payload is emptied and filled from the argument */
+/* a.__init__(args) of a list, dict, set or bytearray: the payload is emptied and filled from the argument */
 static rt_val pl_init(rt_val *a, int64_t n, int kind, rt_val p)
 {
+    if (kind == PLK_BYTEARRAY) {
+        rt_val init_ba = pl_class(PLK_BYTEARRAY)->construct(a + 1, n - 1);
+        rt_bytes *dst = rt_val_bytes_ptr(p);
+        rt_bytes *src = rt_val_bytes_ptr(init_ba);
+        dst->p = src->p;
+        dst->len = src->len;
+        dst->cap = src->cap;
+        return rt_val_none();
+    }
     const char *tn = kind == PLK_LIST ? "list" : kind == PLK_DICT ? "dict" : "set";
     if (n > 2) rt_fail_fmt("TypeError", "%s expected at most 1 argument, got %lld", tn, (long long)(n - 1));
     if (kind == PLK_LIST) {

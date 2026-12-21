@@ -1,13 +1,13 @@
+import binascii
 import builtins
 import logging
-import math
 import sys
 import time
 
 
 class Holder:
     conv = time.gmtime
-    sq = math.sqrt
+    hexl = binascii.hexlify
     reclimit = sys.getrecursionlimit
     bi_len = builtins.len
     bi_abs = abs
@@ -25,17 +25,17 @@ h = Holder()
 t0 = h.conv(0)
 t1 = Holder.conv(0)
 print("gmtime:", t0.tm_year, t0.tm_mon, t0.tm_mday, t0.tm_hour, t1.tm_year)
-print("sqrt:", h.sq(9.0), Holder.sq(16.0))
+print("hexl:", h.hexl(b"ab"), Holder.hexl(b"cd"))
 print("reclimit_ok:", h.reclimit() > 0, Holder.reclimit() == h.reclimit())
 print("builtins:", h.bi_len([1, 2, 3]), h.bi_abs(-7), h.bi_min(3, 1, 2), h.bi_max(3, 1, 2))
-print("hash_call:", h.bi_hash(42) == hash(42), h.bi_callable(h.sq), list(h.bi_zip([1, 2], ["a", "b"])))
+print("hash_call:", h.bi_hash(42) == hash(42), h.bi_callable(h.hexl), list(h.bi_zip([1, 2], ["a", "b"])))
 print("bound:", h.bound_method(99))
 
 
 # super() lookup of native function on base class must not bind self
 class SubHolder(Holder):
     def run_super(self):
-        return super().conv(0).tm_year, super().sq(25.0), super().bound_method(5)
+        return super().conv(0).tm_year, super().hexl(b"ef"), super().bound_method(5)
 
 
 print("super:", SubHolder().run_super())

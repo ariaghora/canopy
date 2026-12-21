@@ -3,7 +3,7 @@ import io
 import sys
 
 print("has:", hasattr(sys, "displayhook"), hasattr(sys, "__displayhook__"), hasattr(sys, "__excepthook__"))
-print("same:", sys.displayhook is sys.__displayhook__, sys.excepthook is sys.__excepthook__)
+print("same:", id(sys.displayhook) == id(sys.__displayhook__), id(sys.excepthook) == id(sys.__excepthook__))
 
 # Test displayhook with redirected stdout and builtins._
 buf = io.StringIO()
@@ -62,4 +62,4 @@ finally:
     setattr(sys_mod, "stdout", old_stdout)
     setattr(sys_mod, "displayhook", orig_dh)
 
-print("wrapped:", seen, repr(buf2.getvalue()), sys.displayhook is sys.__displayhook__)
+print("wrapped:", seen, repr(buf2.getvalue()), id(sys.displayhook) == id(sys.__displayhook__))

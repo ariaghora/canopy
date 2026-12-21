@@ -12,6 +12,9 @@ _Noreturn void by_not_contiguous(void) { rt_fail("BufferError", "memoryview: und
 
 bool by_flat(rt_val v, const unsigned char **p, int64_t *n)
 {
+    if (rt_val_is_obj(v) && rt_cls_ops) {
+        if (!rt_cls_ops->pl_unwrap_tag(&v, RT_T_BYTES)) rt_cls_ops->pl_unwrap_tag(&v, RT_T_BYTEARRAY);
+    }
     if (!RT_BYTESLIKE_P(v)) {
         if (rt_ctypes_get_buf) {
             unsigned char *cp = NULL;
@@ -519,6 +522,7 @@ static int64_t by_search(const unsigned char *h, int64_t start, int64_t end, con
 
 static void by_needle(rt_val v, unsigned char *one, const unsigned char **p, int64_t *n)
 {
+    if (rt_val_is_obj(v) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&v, RT_T_INT);
     if (rt_val_is_big(v)) rt_fail("ValueError", "byte must be in range(0, 256)");
     if (BY_ISINT(v)) {
         if (rt_val_i48(v) < 0 || rt_val_i48(v) > 255) rt_fail("ValueError", "byte must be in range(0, 256)");
@@ -1238,10 +1242,15 @@ static rt_val by_find_family(rt_val recv, const char *name, rt_val *args, int64_
     unsigned char one;
     const unsigned char *s;
     int64_t sn, st, en;
-    if (!rt_val_is_big(args[0]) && !BY_ISINT(args[0]) && !RT_BYTESLIKE_P(args[0])) {
+    rt_val a0 = args[0];
+    if (rt_val_is_obj(a0) && rt_cls_ops) {
+        if (!rt_cls_ops->pl_unwrap_tag(&a0, RT_T_BYTES) && !rt_cls_ops->pl_unwrap_tag(&a0, RT_T_BYTEARRAY))
+            rt_cls_ops->pl_unwrap_tag(&a0, RT_T_INT);
+    }
+    if (!rt_val_is_big(a0) && !BY_ISINT(a0) && !RT_BYTESLIKE_P(a0)) {
         rt_fail_fmt("TypeError", "argument should be integer or bytes-like object, not '%s'", tag_name(args[0]));
     }
-    by_needle(args[0], &one, &s, &sn);
+    by_needle(a0, &one, &s, &sn);
     const rt_bytes *b = rt_val_bytes_ptr(recv);
     by_range(args, nargs, 1, b->len, &st, &en);
     if (mode == 4) {
@@ -2007,12 +2016,16 @@ rt_val rt_memoryview_new(rt_val *a, int64_t n)
 {
     if (!rt_bytes_ops) rt_bytes_ops = &by_ops_table;
     if (n != 1) rt_fail_fmt("TypeError", "memoryview() takes exactly 1 argument (%lld given)", (long long)n);
-    if (!RT_BYTESLIKE_P(a[0])) {
+    rt_val mv0 = a[0];
+    if (rt_val_is_obj(mv0) && rt_cls_ops) {
+        if (!rt_cls_ops->pl_unwrap_tag(&mv0, RT_T_BYTES)) rt_cls_ops->pl_unwrap_tag(&mv0, RT_T_BYTEARRAY);
+    }
+    if (!RT_BYTESLIKE_P(mv0)) {
         if (rt_ctypes_get_buf) {
             unsigned char *cp = NULL;
             int64_t clen = 0;
             int cro = 0;
-            if (rt_ctypes_get_buf(a[0], &cp, &clen, &cro)) {
+            if (rt_ctypes_get_buf(mv0, &cp, &clen, &cro)) {
                 rt_bytes *v = rt_alloc(sizeof *v);
                 v->len = clen;
                 v->cap = clen;
@@ -2029,15 +2042,15 @@ rt_val rt_memoryview_new(rt_val *a, int64_t n)
         rt_fail_fmt("TypeError", "memoryview: a bytes-like object is required, not '%s'", tag_name(a[0]));
     }
     rt_bytes *v = rt_alloc(sizeof *v);
-    *v = *rt_val_bytes_ptr(a[0]);
-    v->ro = rt_val_is_bytes(a[0]) || rt_val_bytes_ptr(a[0])->ro;
-    if (!rt_val_is_memview(a[0])) {
+    *v = *rt_val_bytes_ptr(mv0);
+    v->ro = rt_val_is_bytes(mv0) || rt_val_bytes_ptr(mv0)->ro;
+    if (!rt_val_is_memview(mv0)) {
         v->stride = 1;
         v->fmt = 'B';
         v->itemsize = 1;
     }
     v->exports = 0;
-    v->owner = (rt_val_is_bytearray(a[0])) ? rt_val_bytes_ptr(a[0]) : (rt_val_is_memview(a[0]) ? rt_val_bytes_ptr(a[0])->owner : NULL);
+    v->owner = (rt_val_is_bytearray(mv0)) ? rt_val_bytes_ptr(mv0) : (rt_val_is_memview(mv0) ? rt_val_bytes_ptr(mv0)->owner : NULL);
     if (v->owner) v->owner->exports++;
     return by_val(RT_T_MEMVIEW, v);
 }
