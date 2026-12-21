@@ -1092,7 +1092,7 @@ void rt_raw_setattr(rt_val o, const rt_name *name, rt_val v)
             c->nbases = out_nb;
             c->mro = NULL;
             c->nmro = 0;
-            c->ready &= ~(RT_CLS_READY | RT_CLS_HAS_FIELDS | RT_CLS_PL_READY | RT_CLS_HAS_GETATTRIBUTE | RT_CLS_HAS_GETATTR | RT_CLS_HAS_SETATTR | (0xFF << 8));
+            c->ready &= ~(RT_CLS_READY | RT_CLS_HAS_FIELDS | RT_CLS_PL_READY | RT_CLS_HAS_GETATTRIBUTE | RT_CLS_HAS_GETATTR | RT_CLS_HAS_SETATTR | (0x0F << 8));
             class_ready(c);
             rt_mro_cache_invalidate();
             return;

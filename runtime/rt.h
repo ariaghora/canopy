@@ -755,7 +755,8 @@ struct rt_class {
 #define RT_CLS_HAS_SETATTR (1 << 17)
 #define RT_CLS_GC_DIRTY (1 << 18)
 #define RT_CLS_GC_EXACT (1 << 19)
-#define RT_CLS_GC_PTRS_SHIFT 8
+/* bits 8..11 are reserved for pl_base_kind (PLK_*, 0..11); bits 12..15 hold RT_CLS_GC_PTRS */
+#define RT_CLS_GC_PTRS_SHIFT 12
 #define RT_CLS_GC_PTRS_MASK 0xFu
 #define RT_CLS_GC_PTRS(n) (((int)((n) & RT_CLS_GC_PTRS_MASK)) << RT_CLS_GC_PTRS_SHIFT)
 #define RT_CLS_GC_VALS_SHIFT 20

@@ -11,6 +11,7 @@
  * that derive from a builtin type". */
 
 enum { PLK_NONE, PLK_LIST, PLK_DICT, PLK_SET, PLK_FROZENSET, PLK_TUPLE, PLK_STR, PLK_INT, PLK_FLOAT, PLK_COMPLEX, PLK_BYTES, PLK_BYTEARRAY };
+_Static_assert(PLK_BYTEARRAY <= 15, "PLK_* must fit in bits 8..11 of rt_class.ready");
 
 /* which builtin type with a payload is the class m (0: none) */
 static int pl_kind(const rt_class *m)
@@ -33,14 +34,14 @@ static int pl_kind(const rt_class *m)
 /* the kind of the payload of the instances of c: the first builtin type with a payload on its mro */
 static int pl_base_kind(rt_class *c)
 {
-    if (c->ready & RT_CLS_PL_READY) return (c->ready >> 8) & 0xFF;
+    if (c->ready & RT_CLS_PL_READY) return (c->ready >> 8) & 0x0F;
     class_ready(c);
     int res = PLK_NONE;
     for (int32_t k = 0; k < c->nmro; k++) {
         int pk = pl_kind(c->mro[k]);
         if (pk) { res = pk; break; }
     }
-    c->ready = (c->ready & ~(0xFF << 8)) | RT_CLS_PL_READY | ((res & 0xFF) << 8);
+    c->ready = (c->ready & ~(0x0F << 8)) | RT_CLS_PL_READY | ((res & 0x0F) << 8);
     return res;
 }
 
