@@ -178,6 +178,52 @@ static rt_val sys_excepthook(rt_val *a, int64_t n)
     else fprintf(stderr, "%s\n", tn);
     return rt_val_none();
 }
+static rt_val sys_displayhook(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "sys.displayhook() takes exactly one argument (%lld given)", (long long)n);
+    rt_val o = a[0];
+    if (rt_val_is_none(o)) return rt_val_none();
+    rt_dict *mods = rt_sys_modules();
+    rt_val bi_mod;
+    bool has_bi = rt_dict_lookup(mods, rt_val_str(RT_STR("builtins")), &bi_mod);
+    if (!has_bi && rt_native_module_exists("builtins")) {
+        bi_mod = rt_native_module("builtins");
+        has_bi = true;
+    }
+    if (has_bi && rt_val_is_obj(bi_mod)) rt_val_setattr(bi_mod, rt_name_c("_"), rt_val_none());
+    rt_val sys_mod = rt_native_module("sys");
+    rt_val miss = rt_val_dummy();
+    rt_val out = rt_val_getattr_default(sys_mod, rt_name_c("stdout"), miss);
+    if (rt_val_is_dummy(out) || rt_val_is_none(out)) rt_fail("RuntimeError", "lost sys.stdout");
+    rt_str rep = rt_val_repr(o);
+    rt_val rep_v = rt_val_str(rep);
+    rt_try t;
+    rt_try_push(&t);
+    if (RT_SETJMP(t.jb) == 0) {
+        rt_val_call_method(out, "write", &rep_v, 1);
+        rt_try_pop(&t);
+    } else {
+        rt_val exc = rt_try_caught(&t);
+        if (!rt_val_is_obj(exc) || !rt_class_is_subclass(rt_val_obj_ptr(exc)->cls, &rt_exc_UnicodeEncodeError))
+            rt_raise_val(exc);
+        rt_val enc = rt_val_getattr_default(out, rt_name_c("encoding"), miss);
+        if (rt_val_is_dummy(enc) || rt_val_is_none(enc)) enc = rt_val_str(RT_STR("utf-8"));
+        rt_val enc_args[2] = { enc, rt_val_str(RT_STR("backslashreplace")) };
+        rt_val raw = rt_val_call_method(rep_v, "encode", enc_args, 2);
+        rt_val buf = rt_val_getattr_default(out, rt_name_c("buffer"), miss);
+        if (!rt_val_is_dummy(buf) && !rt_val_is_none(buf)) {
+            rt_val_call_method(buf, "write", &raw, 1);
+        } else {
+            rt_val dec_args[2] = { enc, rt_val_str(RT_STR("strict")) };
+            rt_val esc = rt_val_call_method(raw, "decode", dec_args, 2);
+            rt_val_call_method(out, "write", &esc, 1);
+        }
+    }
+    rt_val nl_v = rt_val_str(RT_STR("\n"));
+    rt_val_call_method(out, "write", &nl_v, 1);
+    if (has_bi && rt_val_is_obj(bi_mod)) rt_val_setattr(bi_mod, rt_name_c("_"), o);
+    return rt_val_none();
+}
 static rt_val sys_exc_info(rt_val *a, int64_t n)
 {
     (void)a;
@@ -345,6 +391,7 @@ static rt_val sys_getprofile(rt_val *a, int64_t n)
 }
 
 SYS_FUNC(sysf_excepthook, sys_excepthook, "excepthook");
+SYS_FUNC(sysf_displayhook, sys_displayhook, "displayhook");
 SYS_FUNC(sysf_exc_info, sys_exc_info, "exc_info");
 SYS_FUNC(sysf_exception, sys_exception, "exception");
 SYS_FUNC(sysf_exit, sys_exit, "exit");
@@ -501,6 +548,9 @@ static void nm_build_sys(rt_obj *m)
     nm_set(m, "getrecursionlimit", sys_func_val(&sysf_getrecursionlimit));
     nm_set(m, "setrecursionlimit", sys_func_val(&sysf_setrecursionlimit));
     nm_set(m, "excepthook", sys_func_val(&sysf_excepthook));
+    nm_set(m, "__excepthook__", sys_func_val(&sysf_excepthook));
+    nm_set(m, "displayhook", sys_func_val(&sysf_displayhook));
+    nm_set(m, "__displayhook__", sys_func_val(&sysf_displayhook));
     nm_set(m, "exc_info", sys_func_val(&sysf_exc_info));
     nm_set(m, "exception", sys_func_val(&sysf_exception));
     nm_set(m, "settrace", sys_func_val(&sysf_settrace));
