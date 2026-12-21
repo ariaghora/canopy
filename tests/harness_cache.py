@@ -12,6 +12,7 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+import tokenize
 import warnings as py_warnings
 from pathlib import Path
 from typing import Callable, Iterator
@@ -318,10 +320,10 @@ class SplitGate:
         )
         if self.warm_at_start:
             self.slots = max(1, min(4, jobs // 2)) if jobs >= 2 else 1
-            self.threads_per_build = max(1, min(jobs, max(2, (jobs + self.slots - 1) // self.slots)))
+            self.threads_per_build = 1 if self.slots > 1 else max(1, min(4, jobs))
         else:
             self.slots = 1
-            self.threads_per_build = max(1, jobs)
+            self.threads_per_build = max(1, min(4, jobs))
         self._sem = threading.Semaphore(self.slots)
 
     def __enter__(self) -> SplitGate:
@@ -700,7 +702,14 @@ def is_oracle_cacheable(path: Path, *, is_multi: bool = False) -> bool:
         # __file__, and there are only ~50 of them (~0.25s wall at -j 8). Always run them live.
         return False
     try:
-        return not bool(_ORACLE_NONDET_RE.search(path.read_text(encoding="utf-8", errors="replace")))
+        src = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tokens = [tok.string for tok in tokenize.generate_tokens(io.StringIO(src).readline)
+                      if tok.type != tokenize.COMMENT]
+            text_to_check = " ".join(tokens)
+        except (tokenize.TokenError, IndentationError):
+            text_to_check = src
+        return not bool(_ORACLE_NONDET_RE.search(text_to_check))
     except OSError:
         return False
 

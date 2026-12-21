@@ -459,7 +459,15 @@ def read_run_limits(path: Path) -> tuple[int | None, float | None]:
     return mem, seconds
 
 
-def run_cpython(ctx: Ctx, path: Path, wd: Path, args: list[str] | None = None, *, is_multi: bool = False) -> Proc:
+def run_cpython(
+    ctx: Ctx,
+    path: Path,
+    wd: Path,
+    args: list[str] | None = None,
+    *,
+    is_multi: bool = False,
+    timeout: float | None = None,
+) -> Proc:
     # PYTHONHASHSEED=0: canopy's str hash is CPython's siphash13 with a zero key, so a set of strings iterates in
     # the same order only when python3 runs with the hash seed 0 (ints, floats, bools, None and tuples of them
     # hash the same under any seed). `-I` would ignore the variable, so it is never used for this oracle run.
@@ -471,7 +479,7 @@ def run_cpython(ctx: Ctx, path: Path, wd: Path, args: list[str] | None = None, *
         if cached is not None:
             return Proc(cached[0], cached[1], cached[2])
     env_py = ["env", "PYTHONHASHSEED=0", ctx.python, "-X", "utf8", "-B", str(path), *argv_args]
-    res = sh(env_py, ctx.timeout, cwd=wd)
+    res = sh(env_py, ctx.timeout if timeout is None else timeout, cwd=wd)
     if oracle_key and res.rc is not None and res.rc >= 0 and not res.limit:
         hc.oracle_put(ctx.cache_root, oracle_key, res.rc, res.out, res.err, path=path)
     return res
@@ -703,7 +711,9 @@ def test_run(ctx: Ctx, path: Path, group: str = "run") -> Result:
     with test_workdir(ctx, group, path.name) as wd:
         args = read_args(path)
         hdrs = read_run_headers(path)
-        exp = run_cpython(ctx, path, wd, args)
+        max_mb, max_seconds = read_run_limits(path)
+        oracle_timeout = max(ctx.timeout, 60.0) if (max_seconds and ctx.timeout >= 30.0) else ctx.timeout
+        exp = run_cpython(ctx, path, wd, args, timeout=oracle_timeout)
         if exp.rc is None or exp.rc < 0:
             return Result(group, name, "fail", f"the test program itself is broken: python3 {describe_rc(exp)}")
         if ctx.stop_event.is_set():
@@ -726,7 +736,6 @@ def test_run(ctx: Ctx, path: Path, group: str = "run") -> Result:
             return Result(group, name, "fail", "\n".join(warn_problems))
         if ctx.stop_event.is_set():
             return Result(group, name, "skip", "interrupted")
-        max_mb, max_seconds = read_run_limits(path)
         got = sh([str(exe), *args], max_seconds or ctx.timeout, cwd=wd, max_rss=(max_mb << 20) if max_mb else None)
         report = compare_runs(exp, got)
         return Result(group, name, "fail" if report else "pass", report)

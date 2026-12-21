@@ -176,38 +176,39 @@ def main() -> int:
     ap.add_argument("--cc", default="cc")
     ap.add_argument("--show", type=int, default=15)
     args = ap.parse_args()
-    work = Path(tempfile.mkdtemp(prefix="edge_check_"))
-    exe = work / "edge_driver"
-    cc = limits.run_limited([args.cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O1",
-                             str(HERE / "edge_driver.c"), "-lm", "-o", str(exe)], 180, max_rss=4096 * 1024 ** 2)
-    if cc.rc != 0:
-        print("driver build failed:\n" + cc.out.decode("utf-8", "replace") + cc.err.decode("utf-8", "replace"))
-        return 1
-    cs = cases(args.seed, args.random)
-    path = work / "cases.txt"
-    path.write_text("".join(c + "\n" for c, _ in cs), encoding="utf-8")
-    got = limits.run_limited([str(exe), str(path)], 300, max_rss=1024 * 1024 ** 2, max_out=256 * 1024 ** 2)
-    if got.rc != 0:
-        print(f"driver failed: rc={got.rc} limit={got.limit}\n{got.err.decode('utf-8', 'replace')[-2000:]}")
-        return 1
-    lines = got.out.decode().splitlines()
-    if len(lines) != len(cs):
-        print(f"driver printed {len(lines)} lines for {len(cs)} cases")
-        return 1
-    bad = 0
-    kinds: dict[str, list[int]] = {}
-    for (cmd, want), line in zip(cs, lines):
-        k = kinds.setdefault(cmd.split()[0], [0, 0])
-        if want == line:
-            k[0] += 1
-            continue
-        k[1] += 1
-        bad += 1
-        if bad <= args.show:
-            print(f"MISMATCH {cmd}\n   python3 : {want}\n   runtime : {line}")
-    print(f"edge differential test: {len(cs)} cases (seed {args.seed}), {len(cs) - bad} agree with python3, {bad} differ")
-    print("  " + ", ".join(f"{name} {a}/{a + b}" for name, (a, b) in sorted(kinds.items())))
-    return 1 if bad else 0
+    with tempfile.TemporaryDirectory(prefix="edge_check_") as td:
+        work = Path(td)
+        exe = work / "edge_driver"
+        cc = limits.run_limited([args.cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O1",
+                                 str(HERE / "edge_driver.c"), "-lm", "-o", str(exe)], 180, max_rss=4096 * 1024 ** 2)
+        if cc.rc != 0:
+            print("driver build failed:\n" + cc.out.decode("utf-8", "replace") + cc.err.decode("utf-8", "replace"))
+            return 1
+        cs = cases(args.seed, args.random)
+        path = work / "cases.txt"
+        path.write_text("".join(c + "\n" for c, _ in cs), encoding="utf-8")
+        got = limits.run_limited([str(exe), str(path)], 300, max_rss=1024 * 1024 ** 2, max_out=256 * 1024 ** 2)
+        if got.rc != 0:
+            print(f"driver failed: rc={got.rc} limit={got.limit}\n{got.err.decode('utf-8', 'replace')[-2000:]}")
+            return 1
+        lines = got.out.decode().splitlines()
+        if len(lines) != len(cs):
+            print(f"driver printed {len(lines)} lines for {len(cs)} cases")
+            return 1
+        bad = 0
+        kinds: dict[str, list[int]] = {}
+        for (cmd, want), line in zip(cs, lines):
+            k = kinds.setdefault(cmd.split()[0], [0, 0])
+            if want == line:
+                k[0] += 1
+                continue
+            k[1] += 1
+            bad += 1
+            if bad <= args.show:
+                print(f"MISMATCH {cmd}\n   python3 : {want}\n   runtime : {line}")
+        print(f"edge differential test: {len(cs)} cases (seed {args.seed}), {len(cs) - bad} agree with python3, {bad} differ")
+        print("  " + ", ".join(f"{name} {a}/{a + b}" for name, (a, b) in sorted(kinds.items())))
+        return 1 if bad else 0
 
 
 if __name__ == "__main__":
