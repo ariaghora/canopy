@@ -1302,13 +1302,16 @@ static EvNode *ev_ast_to_expr(rt_val v)
                     rt_val cv = rt_val_getattr(it, rt_name_c("value"));
                     ps[i].is_expr = 0;
                     ps[i].lit = (rt_val_is_str(cv)) ? *rt_val_str_ptr(cv) : RT_STR("");
-                } else {
+                } else if (rt_val_is_obj(it) && rt_val_obj_ptr(it)->cls == rt_ast_class(RT_AST_FORMATTED_VALUE)) {
                     ps[i].is_expr = 1;
                     ps[i].expr = ev_ast_to_expr(rt_val_getattr(it, rt_name_c("value")));
                     rt_val cv = rt_val_getattr_default(it, rt_name_c("conversion"), rt_val_int(-1));
                     ps[i].conv = (rt_val_is_int(cv) && rt_val_i48(cv) > 0) ? (int)rt_val_i48(cv) : 0;
                     rt_val sp = rt_val_getattr_default(it, rt_name_c("format_spec"), rt_val_none());
                     if (!rt_val_is_none(sp)) ps[i].spec = ev_ast_to_expr(sp);
+                } else {
+                    ps[i].is_expr = 1;
+                    ps[i].expr = ev_ast_to_expr(it);
                 }
             }
             n->u.fstr.parts = ps;
