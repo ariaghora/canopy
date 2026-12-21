@@ -245,6 +245,22 @@ emit_c :: proc() -> string {
 		em_ind -= 1
 		em_ln("};")
 		em_ln(fmt.tprintf("rt_mod_register_batch(canopy_mregs, %d);", len(mregs)))
+		has_tp := false
+		for mi in 1 ..< len(ld_modules) {
+			if ld_modules[mi].is_third_party {
+				has_tp = true
+				break
+			}
+		}
+		if has_tp && len(ld_site_paths) > 0 {
+			em_ln("{ rt_list *canopy_sp = rt_val_list_ptr(rt_native_attr(\"sys\", \"path\"));")
+			em_ind += 1
+			for sp in ld_site_paths {
+				em_ln(fmt.tprintf("rt_list_append(canopy_sp, rt_val_str((rt_str){{ %s, %d }}));", emf_c_lit(sp), len(sp)))
+			}
+			em_ind -= 1
+			em_ln("}")
+		}
 	}
 	for name in gc_root_calls {
 		em_ln(name, "();")

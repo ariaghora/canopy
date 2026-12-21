@@ -2249,6 +2249,9 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 		if intern_get(name_id) == "importlib" {
 			ld_expand_importlib_init(module_root)
 		}
+		if intern_get(name_id) == "importlib.metadata" {
+			ld_expand_importlib_metadata(module_root)
+		}
 		if intern_get(name_id) == "sqlite3" {
 			// Connection.iterdump() in runtime/rt_core_sqlite3.inc dynamically imports `sqlite3.dump._iterdump`.
 			// Preload it statically so standalone binaries work on any host without CPython's Lib/ on disk.
@@ -2669,6 +2672,25 @@ ld_expand_importlib_bootstrap :: proc(root: u32) {
 		}
 		append(&out, s)
 	}
+	nodes[root].a = list_add(out[:])
+}
+
+// Register MetadataPathFinder on sys.meta_path when importlib.metadata loads, so
+// importlib.metadata.version()/distributions() work without pulling importlib._bootstrap_external.
+ld_expand_importlib_metadata :: proc(root: u32) {
+	stmts := list_get(nodes[root].a)
+	out := make([dynamic]u32, 0, len(stmts) + 1, context.temp_allocator)
+	for s in stmts {
+		append(&out, s)
+	}
+	pos := nodes[stmts[len(stmts) - 1]].pos if len(stmts) > 0 else u32(0)
+	mpf := node_add(Node{kind = .Name, pos = pos, a = intern("MetadataPathFinder")})
+	mp := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("sys")}), b = intern("meta_path")})
+	cond := node_add(Node{kind = .Compare, pos = pos, a = mpf, b = list_add([]u32{u32(Op.Not_In), mp})})
+	mp2 := node_add(Node{kind = .Attribute, pos = pos, a = node_add(Node{kind = .Name, pos = pos, a = intern("sys")}), b = intern("meta_path")})
+	app := node_add(Node{kind = .Attribute, pos = pos, a = mp2, b = intern("append")})
+	call := node_add(Node{kind = .Call, pos = pos, a = app, b = list_add([]u32{node_add(Node{kind = .Name, pos = pos, a = intern("MetadataPathFinder")})})})
+	append(&out, node_add(Node{kind = .If, pos = pos, a = cond, b = list_add([]u32{node_add(Node{kind = .Expr_Stmt, pos = pos, a = call})})}))
 	nodes[root].a = list_add(out[:])
 }
 
