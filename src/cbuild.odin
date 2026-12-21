@@ -547,6 +547,9 @@ queue_runtime_jobs :: proc(
 		if ext.define != "" {
 			append(&cc_flags, strings.concatenate({"-D", ext.define}))
 		}
+		if pybridge_enabled && ext.extra_unit.name != "" {
+			append(&cc_flags, "-DCANOPY_WITH_PYBRIDGE")
+		}
 		append(&cc_flags, ..ef.cflags)
 		obj := fmt.aprintf("%s/%s.o", tmp, u.name)
 		rt_total += 1
