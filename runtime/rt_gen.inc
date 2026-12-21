@@ -439,7 +439,7 @@ static const uint8_t rt_zip_kwhasdef[] = { 1 };
 static const rt_sig rt_zip_sig = { .nposonly = 0, .nkwonly = 1, .varargs = 1, .varkw = 0, .kwhasdef = rt_zip_kwhasdef };
 static rt_func rt_zip_fn = {
     .fn = rt_zip_call, .name = "zip", .nparams = 0, .ndefaults = 0, .defaults = NULL,
-    .pnames = rt_zip_pnames, .sig = &rt_zip_sig,
+    .pnames = rt_zip_pnames, .has_env = RT_FUNC_NOBIND, .sig = &rt_zip_sig,
 };
 
 rt_val rt_zip_val(void) { return rt_val_func(&rt_zip_fn); }

@@ -5,7 +5,12 @@
  * getattr / setattr / hasattr work on it like on any object.  The compiler turns `import m` of a native core into rt_native_module("m")
  * and `m.name` into rt_native_attr("m", "name"); `from m import a` is `a = m.a`. */
 
-void nm_set(rt_obj *m, const char *attr, rt_val v) { rt_obj_extra_put(m, rt_name_c(attr), v); }
+void nm_set(rt_obj *m, const char *attr, rt_val v)
+{
+    if (rt_val_is_func(v) && m && m->cls && (m->cls->ready & RT_CLS_MODULE))
+        rt_val_func_ptr(v)->has_env |= RT_FUNC_NOBIND;
+    rt_obj_extra_put(m, rt_name_c(attr), v);
+}
 
 static rt_val nm_repr(rt_val *a, int64_t n)
 {
@@ -397,6 +402,7 @@ static rt_func bi_import_func = {
     .ndefaults = 4,
     .defaults = bi_import_defaults,
     .pnames = bi_import_pnames,
+    .has_env = RT_FUNC_NOBIND,
 };
 
 rt_val rt_builtin_import_val(void)

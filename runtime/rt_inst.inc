@@ -178,6 +178,13 @@ rt_func *rt_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name
     return rt_func_new_pn(fn, name, nparams, ndefaults, defaults, NULL);
 }
 
+rt_func *rt_builtin_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name)
+{
+    rt_func *f = rt_func_new(fn, name, -1, 0, NULL);
+    f->has_env = RT_FUNC_NOBIND;
+    return f;
+}
+
 rt_val rt_bound_new(rt_val self, rt_val fn)
 {
     rt_bound *b = rt_alloc_kind_uninit(sizeof *b, RT_GCK_VALS);
@@ -1465,7 +1472,10 @@ static bool super_attr_lookup(rt_class *cls, rt_val self, const rt_name *n, rt_v
     bool bind;
     if (super_find(cls, self, n, &fn, &bind)) {
         if (!rt_val_is_class(self)) { *out = bind_func(self, fn); return true; }
-        if (cls_live && !rt_class_is_subclass(rt_val_class_ptr(self), cls)) { *out = rt_val_is_func(fn) ? rt_bound_new(self, fn) : fn; return true; }
+        if (cls_live && !rt_class_is_subclass(rt_val_class_ptr(self), cls)) {
+            *out = (rt_val_is_func(fn) && !(rt_val_func_ptr(fn)->has_env & RT_FUNC_NOBIND)) ? rt_bound_new(self, fn) : fn;
+            return true;
+        }
         *out = super_class_get(self, fn);
         return true;
     }

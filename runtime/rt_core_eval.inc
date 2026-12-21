@@ -6944,6 +6944,11 @@ static rt_val ev_builtins_dict_val(void)
     rt_dict_set(d, cstr_val("None"), rt_val_none());
     rt_dict_set(d, cstr_val("__debug__"), rt_val_bool(true));
 
+    for (int64_t i = 0; i < d->nent; i++) {
+        if (!rt_val_is_dummy(d->ent[i].key) && rt_val_is_func(d->ent[i].value))
+            rt_val_func_ptr(d->ent[i].value)->has_env |= RT_FUNC_NOBIND;
+    }
+
     ev_builtins_cache = bv;
     RT_ATOMIC_STORE_REL(&ev_builtins_inited, 1u);
     if (mt) rt_lock_release(&ev_init_lock);
@@ -11163,6 +11168,7 @@ static rt_func evf_eval = {
     .ndefaults = 2,
     .defaults = ev_eval_defaults,
     .pnames = ev_eval_pnames,
+    .has_env = RT_FUNC_NOBIND,
     .sig = &ev_eval_sig
 };
 
@@ -11177,6 +11183,7 @@ static rt_func evf_exec = {
     .ndefaults = 2,
     .defaults = ev_exec_defaults,
     .pnames = ev_exec_pnames,
+    .has_env = RT_FUNC_NOBIND,
     .sig = &ev_exec_sig
 };
 
@@ -11194,6 +11201,7 @@ static rt_func evf_compile = {
     .ndefaults = 3,
     .defaults = ev_compile_defaults,
     .pnames = ev_compile_pnames,
+    .has_env = RT_FUNC_NOBIND,
     .sig = &ev_compile_sig
 };
 

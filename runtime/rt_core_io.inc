@@ -2646,10 +2646,10 @@ IOF(iof_incnl_newlines, incnl_newlines_get, "IncrementalNewlineDecoder.newlines"
 /* Module-level functions */
 static const char *const io_open_pnames[] = { "file", "mode", "buffering", "encoding", "errors", "newline", "closefd", "opener" };
 static rt_val io_open_defaults[7];
-static rt_func iof_open = { .fn = io_open_impl, .name = "open", .nparams = 8, .ndefaults = 7, .defaults = io_open_defaults, .pnames = io_open_pnames };
+static rt_func iof_open = { .fn = io_open_impl, .name = "open", .nparams = 8, .ndefaults = 7, .defaults = io_open_defaults, .pnames = io_open_pnames, .has_env = RT_FUNC_NOBIND };
 
 static const char *const io_open_code_pnames[] = { "path" };
-static rt_func iof_open_code = { .fn = io_open_code_impl, .name = "open_code", .nparams = 1, .ndefaults = 0, .defaults = NULL, .pnames = io_open_code_pnames };
+static rt_func iof_open_code = { .fn = io_open_code_impl, .name = "open_code", .nparams = 1, .ndefaults = 0, .defaults = NULL, .pnames = io_open_code_pnames, .has_env = RT_FUNC_NOBIND };
 
 static const char *const io_text_enc_pnames[] = { "encoding", "stacklevel" };
 static rt_val io_text_enc_defaults[1];

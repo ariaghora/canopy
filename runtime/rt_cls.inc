@@ -785,7 +785,7 @@ static bool cls_meta_attr(rt_val recv, const rt_name *n, rt_val *out)
     if (m == &rt_type_type) return false;
     rt_val v;
     if (!class_find(m, n, &v)) return false;
-    if (rt_val_is_func(v)) *out = rt_bound_new(recv, v);
+    if (rt_val_is_func(v)) *out = (rt_val_func_ptr(v)->has_env & RT_FUNC_NOBIND) ? v : rt_bound_new(recv, v);
     else if (descr_live && rt_val_is_obj(v) && descr_kind(v) != 0) *out = descr_get(v, recv, true, m);
     else if (rt_val_is_obj(v)) {
         rt_val get_fn;

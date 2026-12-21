@@ -1683,6 +1683,7 @@ typedef struct {
 void rt_funcs_init(const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots);
 void rt_class_define_descs(rt_class *c, const rt_func_desc *descs, size_t n, rt_gc_mod_roots *roots);
 rt_func *rt_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults);
+rt_func *rt_builtin_func_new(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name);
 rt_func *rt_func_new_pn(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults, const char *const *pnames);
 rt_func *rt_func_new_sig(rt_val (*fn)(rt_val *args, int64_t nargs), const char *name, int64_t nparams, int64_t ndefaults, rt_val *defaults, const char *const *pnames, const rt_sig *sig);
 rt_val rt_call_ex(rt_val f, rt_list *pos, rt_dict *kw);                 /* f(*xs, **d): pos is the evaluated positional list, kw the keyword dict (NULL: none) */

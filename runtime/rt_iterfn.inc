@@ -316,11 +316,11 @@ static const uint8_t rt_minmax_kwhasdef[] = { 1, 1 };
 static const rt_sig rt_minmax_sig = { .nposonly = 0, .nkwonly = 2, .varargs = 1, .varkw = 0, .kwhasdef = rt_minmax_kwhasdef };
 static rt_func rt_min_fn = {
     .fn = rt_min_call, .name = "min", .nparams = 0, .ndefaults = 0, .defaults = NULL,
-    .pnames = rt_minmax_pnames, .sig = &rt_minmax_sig,
+    .pnames = rt_minmax_pnames, .has_env = RT_FUNC_NOBIND, .sig = &rt_minmax_sig,
 };
 static rt_func rt_max_fn = {
     .fn = rt_max_call, .name = "max", .nparams = 0, .ndefaults = 0, .defaults = NULL,
-    .pnames = rt_minmax_pnames, .sig = &rt_minmax_sig,
+    .pnames = rt_minmax_pnames, .has_env = RT_FUNC_NOBIND, .sig = &rt_minmax_sig,
 };
 
 rt_val rt_min_val(void) { return rt_val_func(&rt_min_fn); }
