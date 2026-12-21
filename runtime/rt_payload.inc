@@ -444,8 +444,11 @@ static rt_val pl_dunder(int id, rt_val *a, int64_t n)
     case PL_index: PL_ARGC(0); return p;
     case PL_format:
         PL_ARGC(1);
-        if (!rt_val_is_str(a[1])) rt_fail_fmt("TypeError", "__format__() argument must be str, not %s", tag_name(a[1]));
-        return rt_val_str(rt_val_format(p, *rt_val_str_ptr(a[1])));
+        {
+            rt_val sp = a[1];
+            if (!rt_unwrap_str(&sp)) rt_fail_fmt("TypeError", "__format__() argument must be str, not %s", tag_name(sp));
+            return rt_val_str(rt_val_format(p, *rt_val_str_ptr(sp)));
+        }
     case PL_init:
         if (!kind) rt_fail_fmt("TypeError", "descriptor '__init__' requires a '%s' object", "builtin");
         return pl_init(a, n, kind, p);

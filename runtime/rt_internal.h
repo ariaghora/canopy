@@ -262,6 +262,11 @@ typedef struct {
 } rt_cls_ops_t;
 extern const rt_cls_ops_t *rt_cls_ops;
 
+static inline bool rt_unwrap_str(rt_val *v)
+{
+    return rt_val_is_str(*v) || (rt_val_is_obj(*v) && rt_cls_ops && rt_cls_ops->pl_unwrap_tag(v, RT_T_STR));
+}
+
 typedef struct {
     rt_val (*union_make)(rt_val a, rt_val b);
     rt_val (*ga_collect_params)(rt_val args);

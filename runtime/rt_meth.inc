@@ -345,13 +345,13 @@ static const char *arg_tname(rt_val v) { return rt_val_is_none(v) ? "None" : tag
 
 static rt_str arg_str(rt_val v, const char *who)
 {
-    if (!rt_val_is_str(v)) rt_fail_fmt("TypeError", who, arg_tname(v));       /* who: a message with one %s for the type name */
+    if (!rt_unwrap_str(&v)) rt_fail_fmt("TypeError", who, arg_tname(v));     /* who: a message with one %s for the type name */
     return *rt_val_str_ptr(v);
 }
 
 static rt_str arg_str_sub(rt_val v, const char *name)                     /* the substring argument of count, find, index, ... */
 {
-    if (!rt_val_is_str(v)) rt_fail_fmt("TypeError", "%s() argument 1 must be str, not %s", name, arg_tname(v));
+    if (!rt_unwrap_str(&v)) rt_fail_fmt("TypeError", "%s() argument 1 must be str, not %s", name, arg_tname(v));
     return *rt_val_str_ptr(v);
 }
 
@@ -483,16 +483,19 @@ static bool tail_match(rt_str s, rt_str sub, rt_val *args, int64_t nargs, bool e
 static bool str_affix(rt_str s, rt_val *args, int64_t nargs, bool ends)
 {
     const char *who = ends ? "endswith" : "startswith";
-    if (rt_val_is_tuple(args[0])) {
-        rt_tuple *t = rt_val_tuple_ptr(args[0]);
+    rt_val a0 = args[0];
+    if (rt_val_is_obj(a0) && rt_cls_ops) rt_cls_ops->pl_unwrap_tag(&a0, RT_T_TUPLE);
+    if (rt_val_is_tuple(a0)) {
+        rt_tuple *t = rt_val_tuple_ptr(a0);
         for (int64_t i = 0; i < t->len; i++) {
-            if (!rt_val_is_str(t->items[i])) rt_fail_fmt("TypeError", "tuple for %s must only contain str, not %s", who, tag_name(t->items[i]));
-            if (tail_match(s, *rt_val_str_ptr(t->items[i]), args, nargs, ends)) return true;
+            rt_val it = t->items[i];
+            if (!rt_unwrap_str(&it)) rt_fail_fmt("TypeError", "tuple for %s must only contain str, not %s", who, tag_name(it));
+            if (tail_match(s, *rt_val_str_ptr(it), args, nargs, ends)) return true;
         }
         return false;
     }
-    if (!rt_val_is_str(args[0])) rt_fail_fmt("TypeError", "%s first arg must be str or a tuple of str, not %s", who, tag_name(args[0]));
-    return tail_match(s, *rt_val_str_ptr(args[0]), args, nargs, ends);
+    if (!rt_unwrap_str(&a0)) rt_fail_fmt("TypeError", "%s first arg must be str or a tuple of str, not %s", who, tag_name(a0));
+    return tail_match(s, *rt_val_str_ptr(a0), args, nargs, ends);
 }
 
 static rt_str str_replace(rt_str s, rt_str old, rt_str nw, int64_t count)
@@ -897,6 +900,9 @@ static rt_val str_translate(rt_str s, rt_val table)
             continue;
         }
         if (rt_val_is_none(mapped)) continue;
+        if (rt_val_is_obj(mapped) && rt_cls_ops) {
+            if (!rt_cls_ops->pl_unwrap_tag(&mapped, RT_T_STR)) rt_cls_ops->pl_unwrap_tag(&mapped, RT_T_INT);
+        }
         if (rt_val_is_str(mapped)) {
             str_tr_append(&buf, &len, &cap, rt_val_str_ptr(mapped)->p, (size_t)rt_val_str_ptr(mapped)->len);
         } else if (rt_val_is_int(mapped) || rt_val_is_bool(mapped)) {
@@ -925,6 +931,9 @@ rt_val rt_str_maketrans(rt_val *args, int64_t nargs)
             if (rt_val_is_dummy(d->ent[i].key)) continue;
             rt_val k = d->ent[i].key;
             rt_val v = d->ent[i].value;
+            if (rt_val_is_obj(k) && rt_cls_ops) {
+                if (!rt_cls_ops->pl_unwrap_tag(&k, RT_T_STR)) rt_cls_ops->pl_unwrap_tag(&k, RT_T_INT);
+            }
             if (rt_val_is_str(k)) {
                 rt_str ks = *rt_val_str_ptr(k);
                 int w = 0;
@@ -939,11 +948,12 @@ rt_val rt_str_maketrans(rt_val *args, int64_t nargs)
         }
         return rt_val_dict(out);
     }
-    if (!rt_val_is_str(args[0])) rt_fail("TypeError", "first maketrans argument must be a string if there is a second argument");
-    if (!rt_val_is_str(args[1])) rt_fail_fmt("TypeError", "maketrans() argument 2 must be str, not %s", arg_tname(args[1]));
-    if (nargs == 3 && !rt_val_is_str(args[2])) rt_fail_fmt("TypeError", "maketrans() argument 3 must be str, not %s", arg_tname(args[2]));
-    rt_str s1 = *rt_val_str_ptr(args[0]);
-    rt_str s2 = *rt_val_str_ptr(args[1]);
+    rt_val a0 = args[0], a1 = args[1], a2 = nargs == 3 ? args[2] : rt_val_none();
+    if (!rt_unwrap_str(&a0)) rt_fail("TypeError", "first maketrans argument must be a string if there is a second argument");
+    if (!rt_unwrap_str(&a1)) rt_fail_fmt("TypeError", "maketrans() argument 2 must be str, not %s", arg_tname(a1));
+    if (nargs == 3 && !rt_unwrap_str(&a2)) rt_fail_fmt("TypeError", "maketrans() argument 3 must be str, not %s", arg_tname(a2));
+    rt_str s1 = *rt_val_str_ptr(a0);
+    rt_str s2 = *rt_val_str_ptr(a1);
     int64_t i1 = 0, i2 = 0;
     while (i1 < s1.len && i2 < s2.len) {
         int w1, w2;
@@ -955,7 +965,7 @@ rt_val rt_str_maketrans(rt_val *args, int64_t nargs)
     }
     if (i1 < s1.len || i2 < s2.len) rt_fail("ValueError", "the first two maketrans arguments must have equal length");
     if (nargs == 3) {
-        rt_str s3 = *rt_val_str_ptr(args[2]);
+        rt_str s3 = *rt_val_str_ptr(a2);
         int w3;
         for (int64_t i3 = 0; i3 < s3.len; i3 += w3) {
             uint32_t c3 = cp_at(s3, i3, &w3);
@@ -1011,8 +1021,9 @@ static rt_val str_method_bm(rt_str s, uint16_t bid, const char *name, rt_val *ar
     }
     case RT_BM_removeprefix: case RT_BM_removesuffix: {
         need_args("str", name, nargs, 1, 1);
-        if (!rt_val_is_str(args[0])) rt_fail_fmt("TypeError", "%s() argument must be str, not %s", name, tag_name(args[0]));
-        rt_str x = *rt_val_str_ptr(args[0]);
+        rt_val a0 = args[0];
+        if (!rt_unwrap_str(&a0)) rt_fail_fmt("TypeError", "%s() argument must be str, not %s", name, tag_name(a0));
+        rt_str x = *rt_val_str_ptr(a0);
         if (bid == RT_BM_removeprefix) { if (x.len > 0 && x.len <= s.len && memcmp(s.p, x.p, (size_t)x.len) == 0) return str_piece(s, x.len, s.len); }
         else if (x.len > 0 && x.len <= s.len && memcmp(s.p + s.len - x.len, x.p, (size_t)x.len) == 0) return str_piece(s, 0, s.len - x.len);
         return rt_val_str(s);
@@ -1813,7 +1824,8 @@ bool builtin_method_call_nm(rt_val recv, const rt_name *nm, rt_val *args, int64_
         case RT_BM___eq__:
             if (rt_val_is_str(recv)) {
                 need_args("str", name, nargs, 1, 1);
-                *out = rt_val_is_str(args[0]) ? rt_val_bool(rt_val_eq(recv, args[0])) : rt_not_implemented();
+                rt_val a0 = args[0];
+                *out = rt_unwrap_str(&a0) ? rt_val_bool(rt_val_eq(recv, a0)) : rt_not_implemented();
                 return true;
             }
             break;

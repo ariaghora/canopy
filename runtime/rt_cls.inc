@@ -901,9 +901,10 @@ static rt_val ond_init(rt_val *a, int64_t n)
 static rt_val ond_format(rt_val *a, int64_t n)
 {
     ond_argc(n, 1);
-    if (!rt_val_is_str(a[1])) rt_fail_fmt("TypeError", "__format__() argument must be str, not %s", tag_name(a[1]));
-    if (rt_val_str_ptr(a[1])->len != 0 && pl_obj_kind(a[0])) return rt_val_str(rt_val_format(pl_self(a[0]), *rt_val_str_ptr(a[1])));      /* an int, float or str subclass formats as its value */
-    if (rt_val_str_ptr(a[1])->len != 0) rt_fail_fmt("TypeError", "unsupported format string passed to %s.__format__", rt_val_obj_ptr(a[0])->cls->name);
+    rt_val sp = a[1];
+    if (!rt_unwrap_str(&sp)) rt_fail_fmt("TypeError", "__format__() argument must be str, not %s", tag_name(sp));
+    if (rt_val_str_ptr(sp)->len != 0 && pl_obj_kind(a[0])) return rt_val_str(rt_val_format(pl_self(a[0]), *rt_val_str_ptr(sp)));      /* an int, float or str subclass formats as its value */
+    if (rt_val_str_ptr(sp)->len != 0) rt_fail_fmt("TypeError", "unsupported format string passed to %s.__format__", rt_val_obj_ptr(a[0])->cls->name);
     return rt_val_str(rt_val_to_str(a[0]));
 }
 static const rt_name *ond_attr_name(rt_val v)

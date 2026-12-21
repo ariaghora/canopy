@@ -128,6 +128,9 @@ rt_val rt_bytes_lit(const char *p, int64_t n)
 
 bool by_buf(rt_val v, const unsigned char **p, int64_t *n)
 {
+    if (rt_val_is_obj(v) && rt_cls_ops) {
+        if (!rt_cls_ops->pl_unwrap_tag(&v, RT_T_BYTES)) rt_cls_ops->pl_unwrap_tag(&v, RT_T_BYTEARRAY);
+    }
     if (!RT_BYTESLIKE_P(v)) {
         if (rt_ctypes_get_buf) {
             unsigned char *cp = NULL;
@@ -424,7 +427,8 @@ static void rt_bytes_setslice(rt_val x, rt_val a, rt_val b, rt_val c, rt_val v, 
         } else {
             if (rt_val_is_memview(x)) rt_fail_fmt("TypeError", "a bytes-like object is required, not '%s'", tag_name(v));
 
-            if (IS_NUM(v) || rt_val_is_str(v)) rt_fail("TypeError", "can assign only bytes, buffers, or iterables of ints in range(0, 256)");
+            rt_val vs = v;
+            if (IS_NUM(v) || rt_unwrap_str(&vs)) rt_fail("TypeError", "can assign only bytes, buffers, or iterables of ints in range(0, 256)");
             if (rt_val_is_none(v)) rt_fail("TypeError", "cannot convert 'NoneType' object to bytearray");
             rt_list *l = rt_list_new();
             rt_list_extend(l, v);
@@ -747,7 +751,7 @@ static rt_val by_encode_idna(rt_str s)
 int by_codec(rt_val enc, const char *who, const char **canon)
 {
     if (rt_val_is_none(enc)) { *canon = "utf-8"; return CK_UTF8; }
-    if (!rt_val_is_str(enc)) rt_fail_fmt("TypeError", "%s() argument 'encoding' must be str, not %s", who, tag_name(enc));
+    if (!rt_unwrap_str(&enc)) rt_fail_fmt("TypeError", "%s() argument 'encoding' must be str, not %s", who, tag_name(enc));
     rt_str s = *rt_val_str_ptr(enc);
     char norm[64];
     int ckind = 0, carg = 0;
@@ -773,7 +777,7 @@ int by_codec(rt_val enc, const char *who, const char **canon)
 int by_handler(rt_val e, const char *who)
 {
     if (rt_val_is_none(e)) return EH_STRICT;
-    if (!rt_val_is_str(e)) rt_fail_fmt("TypeError", "%s() argument 'errors' must be str, not %s", who, tag_name(e));
+    if (!rt_unwrap_str(&e)) rt_fail_fmt("TypeError", "%s() argument 'errors' must be str, not %s", who, tag_name(e));
     rt_str s = *rt_val_str_ptr(e);
     static const struct { const char *name; int kind; } tab[] = {
         { "strict", EH_STRICT }, { "ignore", EH_IGNORE }, { "replace", EH_REPLACE }, { "backslashreplace", EH_BACKSLASH },
@@ -786,6 +790,7 @@ int by_handler(rt_val e, const char *who)
 
 _Noreturn void by_unknown_handler(rt_val e)
 {
+    rt_unwrap_str(&e);
     rt_fail_fmt("LookupError", "unknown error handler name '%.*s'", (int)rt_val_str_ptr(e)->len, rt_val_str_ptr(e)->p);
 }
 
@@ -1491,7 +1496,8 @@ static rt_val by_hex_m(const unsigned char *p, int64_t n, rt_val *args, int64_t 
     if (nargs > 0 && !rt_val_is_none(args[0])) {
         const unsigned char *sp;
         int64_t sl;
-        if (rt_val_is_str(args[0])) { sp = (const unsigned char *)rt_val_str_ptr(args[0])->p; sl = rt_val_str_ptr(args[0])->len; }
+        rt_val a0 = args[0];
+        if (rt_unwrap_str(&a0)) { sp = (const unsigned char *)rt_val_str_ptr(a0)->p; sl = rt_val_str_ptr(a0)->len; }
         else if (!by_buf(args[0], &sp, &sl)) rt_fail("TypeError", "sep must be str or bytes.");
         if (sl != 1) rt_fail("ValueError", "sep must be length 1.");
         if (sp[0] > 127) rt_fail("ValueError", "sep must be ASCII.");
@@ -1646,9 +1652,10 @@ static int by_hexval(unsigned char c)
 static rt_val by_fromhex(int tag, rt_val *args, int64_t nargs)
 {
     by_argc("fromhex", nargs, 1, 1);
-    if (!rt_val_is_str(args[0])) rt_fail_fmt("TypeError", "fromhex() argument must be str, not %s", tag_name(args[0]));
-    const unsigned char *p = (const unsigned char *)rt_val_str_ptr(args[0])->p;
-    int64_t n = rt_val_str_ptr(args[0])->len, i = 0;
+    rt_val a0 = args[0];
+    if (!rt_unwrap_str(&a0)) rt_fail_fmt("TypeError", "fromhex() argument must be str, not %s", tag_name(a0));
+    const unsigned char *p = (const unsigned char *)rt_val_str_ptr(a0)->p;
+    int64_t n = rt_val_str_ptr(a0)->len, i = 0;
     size_t mark = g_sb.len;
     while (i < n) {
         unsigned char c = p[i];
@@ -1826,10 +1833,11 @@ static rt_val rt_bytes_call_method(rt_val recv, const char *name, rt_val *args, 
         }
         if (BYM("cast")) {
             by_argc(name, nargs, 1, 2);
-            if (!rt_val_is_str(args[0])) rt_fail_fmt("TypeError", "cast() argument 'format' must be str, not %s", tag_name(args[0]));
+            rt_val a0 = args[0];
+            if (!rt_unwrap_str(&a0)) rt_fail_fmt("TypeError", "cast() argument 'format' must be str, not %s", tag_name(a0));
             if (by_strided(recv)) rt_fail("TypeError", "memoryview: casts are restricted to C-contiguous views");
-            const char *fmt = rt_val_str_ptr(args[0])->p;
-            int64_t flen = rt_val_str_ptr(args[0])->len;
+            const char *fmt = rt_val_str_ptr(a0)->p;
+            int64_t flen = rt_val_str_ptr(a0)->len;
             if (flen == 2 && fmt[0] == '@') { fmt++; flen = 1; }
             int nsz = flen == 1 ? mv_fmt_itemsize(fmt[0]) : 0;
             if (nsz == 0)
@@ -1930,12 +1938,13 @@ rt_val rt_bytes_new_call(int tag, rt_val *a, int64_t n)
     if (n == 0) return by_empty(tag);
     rt_val x = a[0];
     if (n >= 2) {
-        if (!rt_val_is_str(x)) rt_fail("TypeError", "encoding without a string argument");
+        if (!rt_unwrap_str(&x)) rt_fail("TypeError", "encoding without a string argument");
         rt_val r = rt_str_encode(*rt_val_str_ptr(x), a + 1, n - 1);
         r = rt_val_bytes_tagged(tag, rt_val_bytes_ptr(r));
         return r;
     }
-    if (rt_val_is_str(x)) rt_fail("TypeError", "string argument without an encoding");
+    rt_val xs = x;
+    if (rt_unwrap_str(&xs)) rt_fail("TypeError", "string argument without an encoding");
     if (tag == RT_T_BYTES) {                                   /* bytes(o): the __bytes__ of a program class comes first; bytearray(o) never calls it */
         rt_val dv;
         if (by_dunder_bytes(x, &dv)) return dv;

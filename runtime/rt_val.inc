@@ -645,7 +645,7 @@ rt_val rt_val_add(rt_val a, rt_val b)
     if ((rt_val_is_complex(a) || rt_val_is_complex(b)) && (rt_val_is_complex(a) || IS_NUM(a)) && (rt_val_is_complex(b) || IS_NUM(b)))
         return rt_complex_ops->add(a, b);
     OBJ_BINOP(RT_WK_ADD, RT_WK_RADD);
-    if (rt_val_is_str(a)) { if (!rt_val_is_str(b)) concat_error("str", b); return rt_val_str(rt_str_concat(*rt_val_str_ptr(a), *rt_val_str_ptr(b))); }
+    if (rt_val_is_str(a)) { if (!rt_unwrap_str(&b)) concat_error("str", b); return rt_val_str(rt_str_concat(*rt_val_str_ptr(a), *rt_val_str_ptr(b))); }
     if (rt_val_is_list(a)) { if (!rt_val_is_list(b)) concat_error("list", b); return rt_val_list(rt_list_concat(rt_val_list_ptr(a), rt_val_list_ptr(b))); }
     if (rt_val_is_tuple(a)) { if (!rt_val_is_tuple(b)) concat_error("tuple", b); return rt_val_tuple(rt_tuple_concat(rt_val_tuple_ptr(a), rt_val_tuple_ptr(b))); }
     if (RT_BYTES_P(a)) return rt_bytes_ops->add(a, b);
@@ -1201,7 +1201,7 @@ rt_bool rt_val_contains(rt_val c, rt_val item)
     case RT_T_PYOBJ: if (rt_pybridge_ops) return rt_pybridge_ops->contains(c, item);
         rt_fail("RuntimeError", "pybridge not initialized");
     case RT_T_STR:
-        if (!rt_val_is_str(item)) rt_fail_fmt("TypeError", "'in <string>' requires string as left operand, not %s", tag_name(item));
+        if (!rt_unwrap_str(&item)) rt_fail_fmt("TypeError", "'in <string>' requires string as left operand, not %s", tag_name(item));
         return rt_str_in(*rt_val_str_ptr(item), *rt_val_str_ptr(c));
     default: rt_fail_fmt("TypeError", "argument of type '%s' is not a container or iterable", tag_name(c));
     }

@@ -191,10 +191,16 @@ static rt_val type_construct_str(rt_val *a, int64_t n)
     if (n == 1) return rt_val_str(rt_val_to_str(a[0]));
     if (n > 3) construct_too_many("str", 3, n);
     /* str(object, encoding, errors) decodes a bytes-like object; any other object ends in a TypeError */
-    if (!rt_val_is_str(a[1])) rt_fail_fmt("TypeError", "str() argument 'encoding' must be str, not %s", tag_name(a[1]));
-    if (n == 3 && !rt_val_is_str(a[2])) rt_fail_fmt("TypeError", "str() argument 'errors' must be str, not %s", tag_name(a[2]));
-    if (RT_BYTESLIKE_P(a[0])) return rt_bytes_ops->decode_val(a[0], a + 1, n - 1);
-    if (rt_val_is_str(a[0])) rt_fail("TypeError", "decoding str is not supported");
+    rt_val enc = a[1], errs = n == 3 ? a[2] : rt_val_none();
+    if (!rt_unwrap_str(&enc)) rt_fail_fmt("TypeError", "str() argument 'encoding' must be str, not %s", tag_name(enc));
+    if (n == 3 && !rt_unwrap_str(&errs)) rt_fail_fmt("TypeError", "str() argument 'errors' must be str, not %s", tag_name(errs));
+    rt_val b0 = a[0];
+    if (rt_val_is_obj(b0) && rt_cls_ops) {
+        if (!rt_cls_ops->pl_unwrap_tag(&b0, RT_T_BYTES)) rt_cls_ops->pl_unwrap_tag(&b0, RT_T_BYTEARRAY);
+    }
+    if (RT_BYTESLIKE_P(b0)) return rt_bytes_ops->decode_val(b0, a + 1, n - 1);
+    rt_val s0 = a[0];
+    if (rt_unwrap_str(&s0)) rt_fail("TypeError", "decoding str is not supported");
     rt_fail_fmt("TypeError", "decoding to str: need a bytes-like object, %s found", tag_name(a[0]));
 }
 

@@ -6598,8 +6598,9 @@ static rt_val ev_bi_format(rt_val *a, int64_t n)
     if (n < 1 || n > 2) rt_fail_fmt("TypeError", "format() takes 1 or 2 arguments (%lld given)", (long long)n);
     rt_str spec = RT_STR("");
     if (n == 2) {
-        if (!rt_val_is_str(a[1])) rt_fail("TypeError", "format() argument 2 must be str");
-        spec = *rt_val_str_ptr(a[1]);
+        rt_val sp = a[1];
+        if (!rt_unwrap_str(&sp)) rt_fail("TypeError", "format() argument 2 must be str");
+        spec = *rt_val_str_ptr(sp);
     }
     return rt_val_str(rt_val_format(a[0], spec));
 }

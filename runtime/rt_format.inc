@@ -779,7 +779,7 @@ rt_str rt_val_format(rt_val v, rt_str spec)
         rt_val arg = rt_val_str(spec);
         rt_val r;
         if (rt_obj_special_nm(v, rt_wk(RT_WK_FORMAT), &arg, 1, &r)) {
-            if (!rt_val_is_str(r)) {
+            if (!rt_unwrap_str(&r)) {
                 rt_str tn = rt_val_type_name(r);
                 rt_fail_fmt("TypeError", "__format__ must return a str, not %.*s", (int)tn.len, tn.p);
             }
