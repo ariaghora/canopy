@@ -59,6 +59,18 @@ else:
     print(repr(ffi.NULL), pp[0] == ffi.NULL, ffi.typeof(pp))
     a2 = ffi.addressof(p[0])
     print(a2.x)
+    # CType.fields returns a fresh list each time (mutating it does not affect future calls)
+    t_pt = ffi.typeof("pt_t")
+    f1 = t_pt.fields
+    f1.append(("bogus", None))
+    f2 = t_pt.fields
+    print(len(f2), [nm for nm, _ in f2])
+    # Exact GC tracing + atomic cd->data survive forced GC cleanly
+    import gc
+    for i in range(200):
+        _tmp = ffi.new("pt_t *", {"x": i, "y": i + 1})
+    gc.collect()
+    print(p.x, p.y, arr[1], ffi.from_handle(h), add(4, 5))
     for bad in (lambda: ffi.new("nosuch *"), lambda: ffi.cdef("int ;;;"), lambda: p.nope, lambda: arr[10]):
         try:
             bad()
