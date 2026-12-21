@@ -194,6 +194,7 @@ typedef struct cffi_compiled_ffi cffi_compiled_ffi;
 
 struct cffi_cfield {
     rt_obj hdr;
+    /* Exact GC-traced pointers (RT_CLS_GC_EXACT | RT_CLS_GC_PTRS(2)): */
     const char *name;
     cffi_ctype *type;
     int64_t offset;
@@ -201,14 +202,32 @@ struct cffi_cfield {
     int32_t bitshift;
     int32_t bitsize;
 };
+_Static_assert(offsetof(cffi_cfield, name) == sizeof(rt_obj), "cffi_cfield.name offset");
+_Static_assert(offsetof(cffi_cfield, type) == sizeof(rt_obj) + sizeof(void *), "cffi_cfield.type offset");
 
 struct cffi_ctype {
     rt_obj hdr;
+    /* Exact GC-traced rt_val slot (RT_CLS_GC_VALS(1)): cached tuple of (name, CField) pairs or None. */
+    rt_val fields_cache;
+    /* Exact GC-traced raw pointers (RT_CLS_GC_PTRS(8)): */
+    const char *cname;
+    cffi_ctype *item;
+    cffi_ctype *ptr_cache;
+    cffi_cfield **fields;
+    cffi_ctype **args;
+    cffi_ctype *result;
+    const char **enum_names;
+    int64_t *enum_vals;
+    /* Non-GC scalar and libffi fields (not scanned): */
+    ffi_type *ffi_t;
     cffi_kind kind;
     int prim_id;
     int64_t size;
     int64_t align;
     int64_t length;
+    int64_t nfields;
+    int64_t nargs;
+    int64_t nenums;
     int is_signed;
     int is_float;
     int is_bool;
@@ -218,39 +237,40 @@ struct cffi_ctype {
     int is_packed;
     int has_varargs;
     int abi;
-    const char *cname;
     int cname_pos;
-    cffi_ctype *item;
-    cffi_ctype *ptr_cache;
-    cffi_cfield **fields;
-    int64_t nfields;
-    cffi_ctype **args;
-    int64_t nargs;
-    cffi_ctype *result;
-    const char **enum_names;
-    int64_t *enum_vals;
-    int64_t nenums;
-    ffi_type *ffi_t;
 };
+_Static_assert(offsetof(cffi_ctype, fields_cache) == sizeof(rt_obj), "cffi_ctype.fields_cache offset");
+_Static_assert(offsetof(cffi_ctype, cname) == sizeof(rt_obj) + sizeof(rt_val), "cffi_ctype.cname offset");
+_Static_assert(offsetof(cffi_ctype, enum_vals) == sizeof(rt_obj) + sizeof(rt_val) + 7u * sizeof(void *), "cffi_ctype.enum_vals offset");
 
 struct cffi_cdata {
     rt_obj hdr;
+    /* Exact GC-traced rt_val slots (RT_CLS_GC_VALS(2)): */
+    rt_val keepalive;
+    rt_val gc_destructor;
+    /* Exact GC-traced raw pointers (RT_CLS_GC_PTRS(3)): */
     cffi_ctype *ct;
     unsigned char *data;
+    void *closure_rec;
+    /* Non-GC scalar fields (not scanned): */
     int64_t own_size;
     int64_t arr_len;
     int is_own;
-    rt_val keepalive;
-    rt_val gc_destructor;
-    void *closure_rec;
 };
+_Static_assert(offsetof(cffi_cdata, keepalive) == sizeof(rt_obj), "cffi_cdata.keepalive offset");
+_Static_assert(offsetof(cffi_cdata, gc_destructor) == sizeof(rt_obj) + sizeof(rt_val), "cffi_cdata.gc_destructor offset");
+_Static_assert(offsetof(cffi_cdata, ct) == sizeof(rt_obj) + 2u * sizeof(rt_val), "cffi_cdata.ct offset");
+_Static_assert(offsetof(cffi_cdata, closure_rec) == sizeof(rt_obj) + 2u * sizeof(rt_val) + 2u * sizeof(void *), "cffi_cdata.closure_rec offset");
 
 typedef struct cffi_buffer_obj {
     rt_obj hdr;
+    /* Exact GC-traced slots (RT_CLS_GC_VALS(1) | RT_CLS_GC_PTRS(1)): */
+    rt_val keepalive;
     unsigned char *data;
     int64_t size;
-    rt_val keepalive;
 } cffi_buffer_obj;
+_Static_assert(offsetof(cffi_buffer_obj, keepalive) == sizeof(rt_obj), "cffi_buffer_obj.keepalive offset");
+_Static_assert(offsetof(cffi_buffer_obj, data) == sizeof(rt_obj) + sizeof(rt_val), "cffi_buffer_obj.data offset");
 
 typedef struct cffi_clib_obj {
     rt_obj hdr;
@@ -261,12 +281,15 @@ typedef struct cffi_clib_obj {
 
 typedef struct cffi_bltn_fn_obj {
     rt_obj hdr;
-    const char *name;
+    /* Exact GC-traced pointers (RT_CLS_GC_PTRS(2)): */
     cffi_ctype *ct;
+    const char *name;
     void *wrapper_fn;
     void *direct_fn;
     int op_kind;
 } cffi_bltn_fn_obj;
+_Static_assert(offsetof(cffi_bltn_fn_obj, ct) == sizeof(rt_obj), "cffi_bltn_fn_obj.ct offset");
+_Static_assert(offsetof(cffi_bltn_fn_obj, name) == sizeof(rt_obj) + sizeof(void *), "cffi_bltn_fn_obj.name offset");
 
 struct cffi_compiled_ffi {
     rt_obj hdr;
@@ -380,7 +403,7 @@ static void cffi_ensure_roots(void)
 static char *cffi_strdup(const char *s)
 {
     size_t n = strlen(s);
-    char *p = (char *)rt_alloc(n + 1u);
+    char *p = (char *)rt_alloc_atomic(n + 1u);
     memcpy(p, s, n + 1u);
     return p;
 }
@@ -389,7 +412,7 @@ static const char *cffi_str_cstr(rt_val v, const char *ctx)
 {
     if (rt_val_is_str(v)) {
         const rt_str *s = rt_val_str_ptr(v);
-        char *p = (char *)rt_alloc((size_t)s->len + 1u);
+        char *p = (char *)rt_alloc_atomic((size_t)s->len + 1u);
         if (s->len > 0) memcpy(p, s->p, (size_t)s->len);
         p[s->len] = '\0';
         return p;
@@ -397,7 +420,7 @@ static const char *cffi_str_cstr(rt_val v, const char *ctx)
     const unsigned char *bp = NULL;
     int64_t bn = 0;
     if (rt_val_is_bytes(v) && by_flat(v, &bp, &bn)) {
-        char *p = (char *)rt_alloc((size_t)bn + 1u);
+        char *p = (char *)rt_alloc_atomic((size_t)bn + 1u);
         if (bn > 0) memcpy(p, bp, (size_t)bn);
         p[bn] = '\0';
         return p;
@@ -804,6 +827,7 @@ static int cffi_prim_id_from_name(const char *name)
 static cffi_ctype *cffi_ctype_alloc(cffi_kind kind)
 {
     cffi_ctype *ct = (cffi_ctype *)rt_obj_new(&cffi_ctype_class, sizeof(cffi_ctype));
+    ct->fields_cache = rt_val_none();
     ct->kind = kind;
     ct->size = -1;
     ct->align = 1;
@@ -823,7 +847,7 @@ static char *cffi_format_cname(const cffi_ctype *ct, const char *insert, int *ou
     size_t ilen = strlen(insert);
     int need_space = (ilen > 0 && pos > 0 && base[pos - 1] != ' ' && base[pos - 1] != '*' && base[pos - 1] != '(' &&
                       insert[0] != '[' && insert[0] != ')' && insert[0] != '*' && insert[0] != ' ' && insert[0] != '(');
-    char *out = (char *)rt_alloc(blen + ilen + 2u);
+    char *out = (char *)rt_alloc_atomic(blen + ilen + 2u);
     size_t k = 0;
     if (pos > 0) { memcpy(out + k, base, pos); k += pos; }
     if (need_space) out[k++] = ' ';
@@ -893,7 +917,9 @@ static cffi_ctype *cffi_make_ptr(cffi_ctype *item)
         ct->cname = cffi_format_cname(item, " *", &pos);
         ct->cname_pos = pos;
     }
+    rt_gc_wb(ct);
     item->ptr_cache = ct;
+    rt_gc_wb(&item->ptr_cache);
     return ct;
 }
 
@@ -911,6 +937,7 @@ static cffi_ctype *cffi_make_arr(cffi_ctype *item, int64_t length)
     else snprintf(brk, sizeof brk, "[]");
     ct->cname = cffi_format_cname(item, brk, &pos);
     ct->cname_pos = pos - (int)strlen(brk);
+    rt_gc_wb(ct);
     return ct;
 }
 
@@ -924,8 +951,9 @@ static cffi_ctype *cffi_make_func(cffi_ctype **args, int64_t nargs, cffi_ctype *
     ct->align = (int64_t)_Alignof(void *);
     ct->nargs = nargs;
     if (nargs > 0) {
-        ct->args = (cffi_ctype **)rt_alloc((size_t)nargs * sizeof(cffi_ctype *));
+        ct->args = (cffi_ctype **)rt_alloc_kind((size_t)nargs * sizeof(cffi_ctype *), RT_GCK_PTRS);
         memcpy(ct->args, args, (size_t)nargs * sizeof(cffi_ctype *));
+        rt_gc_wb_buf_range(ct->args, (size_t)nargs * sizeof(cffi_ctype *), ct->args, (size_t)nargs * sizeof(cffi_ctype *));
     }
     ct->result = res ? res : cffi_make_void();
     ct->has_varargs = has_varargs ? 1 : 0;
@@ -939,6 +967,7 @@ static cffi_ctype *cffi_make_func(cffi_ctype **args, int64_t nargs, cffi_ctype *
     if (tl < sizeof tail - 2u) snprintf(tail + tl, sizeof tail - tl, ")");
     ct->cname = cffi_format_cname(ct->result, tail, &pos);
     ct->cname_pos = pos - (int)strlen(tail) + 2;
+    rt_gc_wb(ct);
     return ct;
 }
 
@@ -947,6 +976,7 @@ static cffi_ctype *cffi_make_struct_or_union(const char *name, int is_union)
     cffi_ctype *ct = cffi_ctype_alloc(is_union ? CFFI_K_UNION : CFFI_K_STRUCT);
     ct->cname = cffi_strdup(name);
     ct->cname_pos = (int)strlen(ct->cname);
+    rt_gc_wb(ct);
     return ct;
 }
 
@@ -962,11 +992,13 @@ static cffi_ctype *cffi_make_enum(const char *name, const char **enames, const i
     ct->is_complete = 1;
     ct->nenums = nenums;
     if (nenums > 0) {
-        ct->enum_names = (const char **)rt_alloc((size_t)nenums * sizeof(const char *));
-        ct->enum_vals = (int64_t *)rt_alloc((size_t)nenums * sizeof(int64_t));
+        ct->enum_names = (const char **)rt_alloc_kind((size_t)nenums * sizeof(const char *), RT_GCK_PTRS);
+        ct->enum_vals = (int64_t *)rt_alloc_atomic((size_t)nenums * sizeof(int64_t));
         memcpy((void *)ct->enum_names, enames, (size_t)nenums * sizeof(const char *));
         memcpy(ct->enum_vals, evals, (size_t)nenums * sizeof(int64_t));
+        rt_gc_wb_buf_range((void *)ct->enum_names, (size_t)nenums * sizeof(const char *), (void *)ct->enum_names, (size_t)nenums * sizeof(const char *));
     }
+    rt_gc_wb(ct);
     return ct;
 }
 
@@ -1067,21 +1099,22 @@ static ffi_type *cffi_ffi_type_for(cffi_ctype *ct)
 static cffi_cdata *cffi_cdata_new(cffi_ctype *ct, unsigned char *ext_data, int64_t own_size, int is_own, rt_val keepalive)
 {
     rt_class *cls = is_own ? &cffi_cdata_own_class : &cffi_cdata_base_class;
+    unsigned char *data_ptr = ext_data;
+    int64_t final_own_size = own_size;
+    if (!ext_data && is_own) {
+        int64_t sz = own_size >= 0 ? own_size : (ct->size >= 0 ? ct->size : 0);
+        size_t alloc_sz = sz > 0 ? (size_t)sz : 1u;
+        data_ptr = (unsigned char *)rt_alloc_atomic(alloc_sz);
+        memset(data_ptr, 0, alloc_sz);
+        final_own_size = sz;
+    }
     cffi_cdata *cd = (cffi_cdata *)rt_obj_new(cls, sizeof(cffi_cdata));
     cd->ct = ct;
+    cd->data = data_ptr;
     cd->is_own = is_own;
     cd->keepalive = keepalive;
     cd->gc_destructor = rt_val_none();
-    if (ext_data || !is_own) {
-        cd->data = ext_data;
-        cd->own_size = own_size;
-    } else {
-        int64_t sz = own_size >= 0 ? own_size : (ct->size >= 0 ? ct->size : 0);
-        size_t alloc_sz = sz > 0 ? (size_t)sz : 1u;
-        cd->data = (unsigned char *)rt_alloc(alloc_sz);
-        memset(cd->data, 0, alloc_sz);
-        cd->own_size = sz;
-    }
+    cd->own_size = final_own_size;
     cd->arr_len = (ct->kind == CFFI_K_ARRAY) ? ct->length : -1;
     if (ct->kind == CFFI_K_ARRAY && ct->length < 0 && ct->item && ct->item->size > 0 && cd->own_size >= 0) {
         cd->arr_len = cd->own_size / ct->item->size;
@@ -1097,6 +1130,7 @@ static void cffi_keep_ref(rt_val owner, rt_val ref)
     cffi_cdata *cd = (cffi_cdata *)rt_val_obj_ptr(owner);
     if (rt_val_is_none(cd->keepalive)) {
         cd->keepalive = ref;
+        rt_gc_wb_val(&cd->keepalive, ref);
     } else if (rt_val_is_list(cd->keepalive)) {
         rt_list_append(rt_val_list_ptr(cd->keepalive), ref);
     } else {
@@ -1104,6 +1138,7 @@ static void cffi_keep_ref(rt_val owner, rt_val ref)
         rt_list_append(lst, cd->keepalive);
         rt_list_append(lst, ref);
         cd->keepalive = rt_val_list(lst);
+        rt_gc_wb_val(&cd->keepalive, cd->keepalive);
     }
 }
 
@@ -1846,11 +1881,28 @@ static rt_val cffi_ctype_fields(rt_val *a, int64_t n)
     cffi_ctype *ct = (cffi_ctype *)rt_val_obj_ptr(a[0]);
     (void)n;
     if ((ct->kind != CFFI_K_STRUCT && ct->kind != CFFI_K_UNION) || !ct->is_complete) return rt_val_none();
-    rt_list *lst = rt_list_new();
-    for (int64_t i = 0; i < ct->nfields; i++) {
-        rt_val pair[2] = { sys_cstr(ct->fields[i]->name ? ct->fields[i]->name : ""), rt_val_obj(&ct->fields[i]->hdr) };
-        rt_list_append(lst, rt_val_tuple(rt_tuple_from(2, pair)));
+    int mt = rt_mt_is_active();
+    if (mt) rt_lock_acquire(&cffi_lock);
+    rt_tuple *cached = rt_val_is_tuple(ct->fields_cache) ? rt_val_tuple_ptr(ct->fields_cache) : NULL;
+    if (!cached) {
+        if (mt) rt_lock_release(&cffi_lock);
+        rt_tuple *built = rt_tuple_new(ct->nfields);
+        for (int64_t i = 0; i < ct->nfields; i++) {
+            rt_val pair[2] = { sys_cstr(ct->fields[i]->name ? ct->fields[i]->name : ""), rt_val_obj(&ct->fields[i]->hdr) };
+            built->items[i] = rt_val_tuple(rt_tuple_from(2, pair));
+        }
+        if (mt) rt_lock_acquire(&cffi_lock);
+        if (rt_val_is_tuple(ct->fields_cache)) {
+            cached = rt_val_tuple_ptr(ct->fields_cache);
+        } else {
+            ct->fields_cache = rt_val_tuple(built);
+            rt_gc_wb_val(&ct->fields_cache, ct->fields_cache);
+            cached = built;
+        }
     }
+    if (mt) rt_lock_release(&cffi_lock);
+    rt_list *lst = rt_list_new_cap(cached->len);
+    for (int64_t i = 0; i < cached->len; i++) rt_list_append(lst, cached->items[i]);
     return rt_val_list(lst);
 }
 
@@ -2270,9 +2322,11 @@ static void cffi_complete_ctx_struct(cffi_compiled_ffi *cffi, cffi_ctype *ct, co
     ct->align = (su->alignment > 0) ? (int64_t)su->alignment : 1;
     ct->is_packed = (su->flags & CFFI_F_PACKED) != 0;
     ct->is_complete = 1;
+    ct->fields_cache = rt_val_none();
     if (su->num_fields > 0 && su->first_field_index >= 0) {
         ct->nfields = su->num_fields;
-        ct->fields = (cffi_cfield **)rt_alloc((size_t)su->num_fields * sizeof(cffi_cfield *));
+        ct->fields = (cffi_cfield **)rt_alloc_kind((size_t)su->num_fields * sizeof(cffi_cfield *), RT_GCK_PTRS);
+        rt_gc_wb(&ct->fields);
         for (int fi = 0; fi < su->num_fields; fi++) {
             const struct cffi_field_s *fs = &cffi->ctx->fields[su->first_field_index + fi];
             cffi_cfield *cf = (cffi_cfield *)rt_obj_new(&cffi_cfield_class, sizeof(cffi_cfield));
@@ -2288,7 +2342,9 @@ static void cffi_complete_ctx_struct(cffi_compiled_ffi *cffi, cffi_ctype *ct, co
             } else {
                 cf->type = cffi_resolve_ctx_op(cffi, fs->field_type_op);
             }
+            rt_gc_wb(cf);
             ct->fields[fi] = cf;
+            rt_gc_wb(&ct->fields[fi]);
         }
     }
 }
@@ -2480,6 +2536,7 @@ static rt_val cffi_lib_resolve_global(cffi_lib_obj *lib, int gi)
         fn->wrapper_fn = g->address;
         fn->direct_fn = g->size_or_direct_fn;
         fn->op_kind = (int)op;
+        rt_gc_wb(fn);
         return rt_val_obj(&fn->hdr);
     }
     case CFFI_OP_CONSTANT_INT:
@@ -2715,7 +2772,8 @@ static rt_val cffi_fn_complete_struct_or_union(rt_val *a, int64_t n)
     rt_list *lst = rt_val_list_ptr(rt_iter_collect(rt_val_iter(a[1])));
     int64_t nf = lst->len;
     int64_t offset = 0, max_align = 1, max_size = 0;
-    ct->fields = nf > 0 ? (cffi_cfield **)rt_alloc((size_t)nf * sizeof(cffi_cfield *)) : NULL;
+    ct->fields = nf > 0 ? (cffi_cfield **)rt_alloc_kind((size_t)nf * sizeof(cffi_cfield *), RT_GCK_PTRS) : NULL;
+    rt_gc_wb(&ct->fields);
     ct->nfields = nf;
     for (int64_t i = 0; i < nf; i++) {
         rt_list *fl = rt_val_list_ptr(rt_iter_collect(rt_val_iter(rt_list_item(lst, i))));
@@ -2743,7 +2801,9 @@ static rt_val cffi_fn_complete_struct_or_union(rt_val *a, int64_t n)
             if (ftype->size > 0) offset += ftype->size;
         }
         if (ftype->size > max_size) max_size = ftype->size;
+        rt_gc_wb(cf);
         ct->fields[i] = cf;
+        rt_gc_wb(&ct->fields[i]);
     }
     int64_t final_align = (totalalign > 0) ? totalalign : max_align;
     int64_t raw_size = is_union ? max_size : offset;
@@ -2751,6 +2811,7 @@ static rt_val cffi_fn_complete_struct_or_union(rt_val *a, int64_t n)
     ct->align = final_align;
     ct->is_packed = (pack > 0);
     ct->is_complete = 1;
+    ct->fields_cache = rt_val_none();
     ct->ffi_t = NULL;
     return rt_val_none();
 }
@@ -3036,6 +3097,7 @@ static rt_val cffi_fn_callback(rt_val *a, int64_t n)
     rt_lock_release(&cffi_lock);
     cffi_cdata *cd = cffi_cdata_new(cffi_make_ptr(fn_ct), (unsigned char *)code_ptr, 0, 0, a[1]);
     cd->closure_rec = rec;
+    rt_gc_wb(&cd->closure_rec);
     return cffi_cdata_val(cd);
 }
 
@@ -3045,6 +3107,7 @@ static rt_val cffi_fn_gcp(rt_val *a, int64_t n)
     cffi_cdata *src = (cffi_cdata *)rt_val_obj_ptr(a[0]);
     cffi_cdata *cd = cffi_cdata_new(src->ct, src->data, src->own_size, 0, a[0]);
     cd->gc_destructor = a[1];
+    rt_gc_wb_val(&cd->gc_destructor, a[1]);
     return cffi_cdata_val(cd);
 }
 
@@ -3393,13 +3456,13 @@ SYS_FUNC(cf_ctype_elements, cffi_ctype_elements, "CType.elements");
 SYS_FUNC(cf_ctype_relements, cffi_ctype_relements, "CType.relements");
 
 static rt_slot cffi_ctype_slots[] = { IOS("__repr__", cf_ctype_repr) };
-static rt_class cffi_ctype_class = { .name = "CType", .slots = cffi_ctype_slots, .nslots = 1, .size = sizeof(cffi_ctype) };
+static rt_class cffi_ctype_class = { .name = "CType", .slots = cffi_ctype_slots, .nslots = 1, .size = sizeof(cffi_ctype), .ready = RT_CLS_GC_EXACT | RT_CLS_GC_VALS(1) | RT_CLS_GC_PTRS(8) };
 
 SYS_FUNC(cf_cfield_type, cffi_cfield_type, "CField.type");
 SYS_FUNC(cf_cfield_offset, cffi_cfield_offset, "CField.offset");
 SYS_FUNC(cf_cfield_bitshift, cffi_cfield_bitshift, "CField.bitshift");
 SYS_FUNC(cf_cfield_bitsize, cffi_cfield_bitsize, "CField.bitsize");
-static rt_class cffi_cfield_class = { .name = "CField", .size = sizeof(cffi_cfield) };
+static rt_class cffi_cfield_class = { .name = "CField", .size = sizeof(cffi_cfield), .ready = RT_CLS_GC_EXACT | RT_CLS_GC_PTRS(2) };
 
 SYS_FUNC(cf_cdata_repr, cffi_cdata_repr, "_CDataBase.__repr__");
 SYS_FUNC(cf_cdata_getattr, cffi_cdata_getattr, "_CDataBase.__getattr__");
@@ -3434,9 +3497,10 @@ static rt_slot cffi_cdata_slots[] = {
 static rt_class cffi_cdata_base_class = {
     .name = "_CDataBase", .slots = cffi_cdata_slots,
     .nslots = (int32_t)(sizeof cffi_cdata_slots / sizeof cffi_cdata_slots[0]), .size = sizeof(cffi_cdata),
+    .ready = RT_CLS_GC_EXACT | RT_CLS_GC_VALS(2) | RT_CLS_GC_PTRS(3),
 };
 static rt_class *cffi_cdata_own_bases[1] = { &cffi_cdata_base_class };
-static rt_class cffi_cdata_own_class = { .name = "__CDataOwn", .size = sizeof(cffi_cdata), .bases = cffi_cdata_own_bases, .nbases = 1 };
+static rt_class cffi_cdata_own_class = { .name = "__CDataOwn", .size = sizeof(cffi_cdata), .ready = RT_CLS_GC_EXACT | RT_CLS_GC_VALS(2) | RT_CLS_GC_PTRS(3), .bases = cffi_cdata_own_bases, .nbases = 1 };
 
 SYS_FUNC(cf_buf_new, cffi_buf_new, "buffer.__new__");
 SYS_FUNC(cf_buf_len, cffi_buf_len, "buffer.__len__");
@@ -3445,7 +3509,7 @@ SYS_FUNC(cf_buf_setitem, cffi_buf_setitem, "buffer.__setitem__");
 static rt_slot cffi_buf_slots[] = {
     IOS("__new__", cf_buf_new), IOS("__len__", cf_buf_len), IOS("__getitem__", cf_buf_getitem), IOS("__setitem__", cf_buf_setitem),
 };
-static rt_class cffi_buffer_class = { .name = "buffer", .slots = cffi_buf_slots, .nslots = 4, .size = sizeof(cffi_buffer_obj) };
+static rt_class cffi_buffer_class = { .name = "buffer", .slots = cffi_buf_slots, .nslots = 4, .size = sizeof(cffi_buffer_obj), .ready = RT_CLS_GC_EXACT | RT_CLS_GC_VALS(1) | RT_CLS_GC_PTRS(1) };
 
 SYS_FUNC(cf_clib_load_fn, cffi_clib_load_function, "CLibrary.load_function");
 SYS_FUNC(cf_clib_read_var, cffi_clib_read_variable, "CLibrary.read_variable");
@@ -3463,7 +3527,7 @@ static rt_func cf_bltn_call = {
 };
 SYS_FUNC(cf_bltn_repr, cffi_bltn_repr, "__FFIFunctionWrapper.__repr__");
 static rt_slot cffi_bltn_slots[] = { IOS("__call__", cf_bltn_call), IOS("__repr__", cf_bltn_repr) };
-static rt_class cffi_bltn_fn_class = { .name = "__FFIFunctionWrapper", .slots = cffi_bltn_slots, .nslots = 2, .size = sizeof(cffi_bltn_fn_obj) };
+static rt_class cffi_bltn_fn_class = { .name = "__FFIFunctionWrapper", .slots = cffi_bltn_slots, .nslots = 2, .size = sizeof(cffi_bltn_fn_obj), .ready = RT_CLS_GC_EXACT | RT_CLS_GC_PTRS(2) };
 
 SYS_FUNC(cf_lib_getattr, cffi_lib_getattr, "Lib.__getattr__");
 SYS_FUNC(cf_lib_setattr, cffi_lib_setattr, "Lib.__setattr__");
