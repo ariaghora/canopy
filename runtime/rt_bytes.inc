@@ -1421,8 +1421,10 @@ static rt_val by_join(rt_val recv, rt_val *args, int64_t nargs)
     int64_t o = 0;
     for (int64_t k = 0; k < l->len; k++) {
         if (k > 0 && sep->len) { memcpy(r->p + o, sep->p, (size_t)sep->len); o += sep->len; }
-        const rt_bytes *it = rt_val_bytes_ptr(rt_list_item(l, k));
-        if (it->len) { memcpy(r->p + o, it->p, (size_t)it->len); o += it->len; }
+        const unsigned char *p;
+        int64_t n;
+        by_buf(rt_list_item(l, k), &p, &n);
+        if (n) { memcpy(r->p + o, p, (size_t)n); o += n; }
     }
     return by_val(by_rtag(recv), r);
 }
