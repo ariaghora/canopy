@@ -252,7 +252,7 @@ emit_c :: proc() -> string {
 				break
 			}
 		}
-		if has_tp && len(ld_site_paths) > 0 {
+		if has_tp && len(ld_site_paths) > 0 && ("sys" in em_native_mods) {
 			em_ln("{ rt_list *canopy_sp = rt_val_list_ptr(rt_native_attr(\"sys\", \"path\"));")
 			em_ind += 1
 			for sp in ld_site_paths {
