@@ -25,53 +25,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import portable_cc as pc  # noqa: E402
+import harness_cache as hc  # noqa: E402
 
 FLAGS = ["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O2"]
-LARGE_C_BYTES_DEFAULT = 4 * 1024 * 1024
+LARGE_C_BYTES_DEFAULT = 1024 * 1024
 LARGE_RSS_MB = 4096
 
-EXT_UNITS = {
-    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"], ""),
-    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"], ""),
-    "rt_core_zlib": ("rt_reg_mod_zlib(", "CANOPY_WITH_ZLIB", "zlib", ["-lz"], ""),
-    "rt_core_bz2": ("rt_reg_mod__bz2(", "CANOPY_WITH_BZ2", "bzip2", ["-lbz2"], ""),
-    "rt_core_lzma": ("rt_reg_mod__lzma(", "CANOPY_WITH_LZMA", "liblzma", ["-llzma"], "xz"),
-    "rt_core_ssl": ("rt_reg_mod__ssl(", "CANOPY_WITH_SSL", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
-    "rt_core_hashlib": ("rt_reg_mod__hashlib(", "CANOPY_WITH_HASHLIB", "libcrypto", ["-lcrypto"], "openssl@3"),
-    "rt_core_ctypes": ("rt_reg_mod__ctypes(", "CANOPY_WITH_CTYPES", "libffi", ["-lffi"], "libffi"),
-    "rt_core_cffi_backend": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
-    "rt_core_cffi_shim": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
-}
-
-
-def resolve_pkg(pkg_name: str, fallback_libs: list[str], homebrew_pkg: str = "") -> tuple[list[str], list[str]]:
-    cflags: list[str] = []
-    libs: list[str] = []
-    try:
-        r = subprocess.run(["pkg-config", "--cflags", pkg_name], capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and r.stdout.strip():
-            cflags = r.stdout.split()
-        r = subprocess.run(["pkg-config", "--libs", pkg_name], capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and r.stdout.strip():
-            libs = r.stdout.split()
-    except OSError:
-        pass
-    if not libs:
-        if homebrew_pkg:
-            for pfx in ("/opt/homebrew/opt", "/usr/local/opt"):
-                inc = Path(pfx) / homebrew_pkg / "include"
-                lib = Path(pfx) / homebrew_pkg / "lib"
-                if inc.is_dir() and not cflags:
-                    cflags.append(f"-I{inc}")
-                if lib.is_dir():
-                    libs.append(f"-L{lib}")
-                if inc.is_dir() or lib.is_dir():
-                    break
-        libs.extend(fallback_libs)
-    return cflags, libs
-
-
-EXT_FLAGS = {stem: resolve_pkg(pkg, fb, hb) for stem, (_, _, pkg, fb, hb) in EXT_UNITS.items()}
+EXT_UNITS = hc.EXT_UNITS
+EXT_FLAGS = hc.resolve_all_ext_flags()
 
 
 def _format_failure(res: pc.limits.Limited) -> str:
@@ -83,50 +44,40 @@ def _format_failure(res: pc.limits.Limited) -> str:
     return err[:400] if err else f"exit code {res.rc}"
 
 
-def _write_strict_cc_wrapper(cc: str, work: Path) -> Path:
-    """POSIX sh wrapper that enforces exact FLAGS on every -c compile invocation in split-TU builds."""
-    wrapper = work / "strict_cc.sh"
-    cc_q = shlex.quote(cc)
-    flags_q = " ".join(shlex.quote(f) for f in FLAGS)
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        'for a in "$@"; do\n'
-        '  if [ "$a" = "-c" ]; then\n'
-        f'    exec {cc_q} "$@" {flags_q}\n'
-        "  fi\n"
-        "done\n"
-        f'exec {cc_q} "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    return wrapper
-
-
-def _prune_split_cache(split_cache: Path, max_tu_bytes: int = 256 * 1024 * 1024) -> None:
-    """Keep all rt-*.o entries and cap tu-*.o total size (LRU by mtime) so peak disk stays bounded."""
-    try:
-        entries: list[tuple[float, int, Path]] = []
-        total = 0
-        for p in split_cache.glob("tu-*.o"):
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            entries.append((st.st_mtime, st.st_size, p))
-            total += st.st_size
-        if total <= max_tu_bytes:
-            return
-        entries.sort()
-        for _, sz, p in entries:
-            if total <= max_tu_bytes:
-                break
-            try:
-                p.unlink()
-                total -= sz
-            except OSError:
-                pass
-    except OSError:
-        pass
+def _prepare_oracle(
+    it: pc.Item,
+    work: Path,
+    *,
+    cache_root: Path | None = None,
+    py_fp: str = "",
+) -> bool:
+    """Populate `it.flags`, `it.dir`, and CPython oracle expectation without emitting monolithic C."""
+    hdrs = pc.rt.read_run_headers(it.path)
+    if hdrs.expect_error:
+        it.note = "skipped (expected compile error)"
+        return False
+    it.flags = list(hdrs.flags)
+    d = work / it.ident
+    d.mkdir(parents=True, exist_ok=True)
+    is_multi = it.ident.startswith("multi_")
+    oracle_key = ""
+    if cache_root is not None and py_fp and hc.is_oracle_cacheable(it.path, is_multi=is_multi):
+        oracle_key = hc.oracle_cache_key(py_fp, it.path, it.args, is_multi=is_multi)
+        cached = hc.oracle_get(cache_root, oracle_key)
+        if cached is not None:
+            it.exp_rc, it.exp_out, it.exp_err = cached
+            it.dir = d
+            return True
+    exp = pc.run(["env", "PYTHONHASHSEED=0", sys.executable, "-X", "utf8", "-B", str(it.path), *it.args], 60, cwd=it.cwd)
+    if exp.rc is None or exp.rc < 0:
+        reason = f"[{exp.limit}]" if exp.limit else f"rc {exp.rc}"
+        it.note = f"the python3 oracle run failed ({reason})"
+        return False
+    if oracle_key and not exp.limit:
+        hc.oracle_put(cache_root, oracle_key, exp.rc, exp.out, exp.err)
+    it.exp_out, it.exp_rc, it.exp_err = exp.out, exp.rc, exp.err
+    it.dir = d
+    return True
 
 
 def build_and_run(
@@ -137,11 +88,14 @@ def build_and_run(
     canopy: Path,
     strict_cc: Path | None = None,
     split_cache: Path | None = None,
+    cache_root: Path | None = None,
     split_bytes: int = LARGE_C_BYTES_DEFAULT,
+    direct_split: bool = False,
     monolithic: bool = False,
     compile_timeout: float = 300.0,
     max_mem_mb: int = 2048,
     large_sem: threading.Semaphore | None = None,
+    split_threads: int = 2,
     keep: bool = False,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, bool]:
@@ -151,8 +105,15 @@ def build_and_run(
         return "", False
     exe = it.dir / "bin"
     prog_c = it.dir / "prog.c"
-    prog_size = prog_c.stat().st_size
-    use_split = (not monolithic) and (strict_cc is not None) and (split_cache is not None) and (prog_size >= split_bytes)
+    use_split = (not monolithic) and (strict_cc is not None) and (split_cache is not None) and direct_split
+    prog_size = 0
+    if not use_split:
+        if not prog_c.is_file():
+            p = pc.run([str(canopy), str(it.path), "--emit-c", str(prog_c), *it.flags], 120, rss_mb=max_mem_mb)
+            if p.rc != 0 or not prog_c.is_file():
+                return f"COMPILE {it.ident}: canopy --emit-c failed: {_format_failure(p)}", False
+        prog_size = prog_c.stat().st_size
+        use_split = (not monolithic) and (strict_cc is not None) and (split_cache is not None) and (prog_size >= split_bytes)
     if use_split:
         assert strict_cc is not None and split_cache is not None
         if not keep:
@@ -163,6 +124,7 @@ def build_and_run(
             "CANOPY_SPLIT_STRICT=1",
             f"CANOPY_CACHE_DIR={split_cache}",
             f"CANOPY_RUNTIME={ROOT / 'runtime'}",
+            f"CANOPY_THREADS={split_threads}",
             str(canopy),
             str(it.path),
             "-o",
@@ -171,21 +133,20 @@ def build_and_run(
             str(strict_cc),
             *it.flags,
         ]
-        if large_sem is not None:
-            with large_sem:
+        with hc.shared_split_lock(cache_root):
+            if large_sem is not None:
+                with large_sem:
+                    c = pc.run(cmd, compile_timeout, rss_mb=rss)
+            else:
                 c = pc.run(cmd, compile_timeout, rss_mb=rss)
-                if not keep:
-                    _prune_split_cache(split_cache)
-        else:
-            c = pc.run(cmd, compile_timeout, rss_mb=rss)
-            if not keep:
-                _prune_split_cache(split_cache)
     else:
         prog_src = prog_c.read_text("utf-8", "replace")
         extra_libs: list[str] = []
         for stem, (marker, _, _, _, _) in EXT_UNITS.items():
             if marker in prog_src:
-                extra_libs.extend(EXT_FLAGS[stem][1])
+                for lib in EXT_FLAGS[stem][1]:
+                    if lib not in extra_libs:
+                        extra_libs.append(lib)
         is_large = prog_size >= LARGE_C_BYTES_DEFAULT
         rss = max(max_mem_mb, LARGE_RSS_MB) if is_large else max_mem_mb
         cmd = [cc, *FLAGS, f"-I{ROOT / 'runtime'}", str(prog_c), str(rt_obj), "-lm", *extra_libs, "-o", str(exe)]
@@ -223,6 +184,8 @@ def main() -> int:
     ap.add_argument("--split-kb", type=int, default=LARGE_C_BYTES_DEFAULT // 1024,
                     help="use strict-C11 split-TU compilation when emitted prog.c >= this many KiB (0 = always split)")
     ap.add_argument("--monolithic", action="store_true", help="always compile monolithic --emit-c prog.c instead of split-TU for large tests")
+    ap.add_argument("--no-cache", action="store_true", help="disable persistent rt/split/oracle caches")
+    ap.add_argument("--cache-dir", default=None, help="override persistent cache directory")
     ap.add_argument("--keep", metavar="DIR", help="keep generated C, build cache, and binaries in DIR")
     ap.add_argument("--show", type=int, default=12)
     args = ap.parse_args()
@@ -236,69 +199,65 @@ def main() -> int:
         return 2
     print("compiler:", ver.out.decode("utf-8", "replace").strip().split("\n")[0], "|", "flags:", " ".join(FLAGS), "-lm")
     stop_event = threading.Event()
+    cache_root: Path | None = (
+        None
+        if args.no_cache
+        else (Path(args.cache_dir).expanduser().resolve() if args.cache_dir else hc.default_cache_root())
+    )
+    py_fp = hc.python_fingerprint(sys.executable) if cache_root is not None else ""
     work = Path(args.keep).resolve() if args.keep else Path(tempfile.mkdtemp(prefix="portable_native_"))
     with pc.rt.managed_work_dir(work, keep=bool(args.keep), stop_event=stop_event):
         work.mkdir(parents=True, exist_ok=True)
-        r = pc.run([args.cc, *FLAGS, f"-I{ROOT / 'runtime'}", "-fsyntax-only", str(ROOT / "runtime" / "rt.c")], args.timeout, rss_mb=args.max_mem_mb)
-        if r.rc != 0:
-            print("runtime/rt.c did not compile:\n" + _format_failure(r))
+        rt_obj, rt_err, _rt_hit = hc.build_strict_rt_archive(
+            cc=args.cc,
+            cflags=FLAGS,
+            runtime_dir=ROOT / "runtime",
+            work_dir=work,
+            jobs=max(1, args.jobs),
+            timeout=args.timeout,
+            max_rss=args.max_mem_mb * 1024 ** 2,
+            max_out=64 * 1024 ** 2,
+            cache_root=cache_root,
+            keep_objs=bool(args.keep),
+            stop_event=stop_event,
+            ext_flags=EXT_FLAGS,
+        )
+        if rt_err or rt_obj is None:
+            print(rt_err or "failed to build runtime archive")
             return 1
-        ext_defines = [f"-D{macro}" for (_, macro, _, _, _) in EXT_UNITS.values()]
-        ext_cflags = [flag for (cf, _) in EXT_FLAGS.values() for flag in cf]
-        r_ext = pc.run([args.cc, *FLAGS, *ext_defines, *ext_cflags, f"-I{ROOT / 'runtime'}", "-fsyntax-only", str(ROOT / "runtime" / "rt.c")],
-                       args.timeout, rss_mb=args.max_mem_mb)
-        if r_ext.rc != 0:
-            print("runtime/rt.c (with ext units) did not compile:\n" + _format_failure(r_ext))
-            return 1
-        rt_srcs = sorted((ROOT / "runtime").glob("rt_*.c"))
-        rt_objs: list[Path] = []
-        def compile_rt(src: Path) -> tuple[Path, pc.limits.Limited]:
-            obj = work / (src.stem + ".o")
-            if stop_event.is_set():
-                return obj, pc.limits.Limited(0, b"", b"")
-            cflags = ([f"-D{EXT_UNITS[src.stem][1]}"] + EXT_FLAGS[src.stem][0]) if src.stem in EXT_UNITS else []
-            return obj, pc.run([args.cc, *FLAGS, *cflags, f"-I{ROOT / 'runtime'}", "-c", str(src), "-o", str(obj)], args.timeout, rss_mb=args.max_mem_mb)
-        rt_ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs))
-        rt_futs: list[concurrent.futures.Future[tuple[Path, pc.limits.Limited]]] = []
-        try:
-            rt_futs = [rt_ex.submit(compile_rt, src) for src in rt_srcs]
-            for fut in rt_futs:
-                obj, res = fut.result()
-                if res.rc != 0:
-                    print(f"{obj.stem}.c did not compile:\n" + _format_failure(res))
-                    return 1
-                rt_objs.append(obj)
-        except BaseException:
-            stop_event.set()
-            rt_ex.shutdown(wait=False, cancel_futures=True)
-            pending = [f for f in rt_futs if not f.done()]
-            _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
-            if not not_done:
-                rt_ex.shutdown(wait=True)
-            raise
+        split_key: str | None = None
+        if args.monolithic:
+            split_cache = None
+            strict_cc = None
         else:
-            rt_ex.shutdown(wait=True)
-        rt_obj = work / "libcanopy_rt.a"
-        ar = pc.run(["ar", "rcs", str(rt_obj), *(str(p) for p in rt_objs)], 120, rss_mb=args.max_mem_mb)
-        if ar.rc != 0:
-            print("ar rcs failed:\n" + _format_failure(ar))
-            return 1
-        if not args.keep:
-            for obj in rt_objs:
-                obj.unlink(missing_ok=True)
-        strict_cc = None if args.monolithic else _write_strict_cc_wrapper(args.cc, work)
-        split_cache = None if args.monolithic else (work / "split_cache")
-        large_sem = threading.Semaphore(1)
+            if cache_root is not None:
+                split_key = hc.split_cache_key(canopy, ROOT / "runtime", args.cc, FLAGS)
+                split_cache = cache_root / "split" / split_key
+            else:
+                split_cache = work / "split_cache"
+            strict_cc = hc.ensure_strict_cc_wrapper(split_cache, args.cc, FLAGS)
+        jobs_n = max(1, args.jobs)
+        split_slots = max(1, min(4, jobs_n // 2)) if jobs_n >= 2 else 1
+        split_threads = max(1, min(jobs_n, max(2, (jobs_n + split_slots - 1) // split_slots)))
+        large_sem = threading.Semaphore(split_slots)
         split_bytes = max(0, args.split_kb) * 1024
         items = pc.collect(args.groups, args.k)
+        direct_map = {
+            it.ident: (
+                (not args.monolithic)
+                and (split_bytes == 0 or hc.predict_split_candidate(it.path, is_multi=it.ident.startswith("multi_")))
+            )
+            for it in items
+        }
+        # LPT scheduling: run split-TU / stdlib programs first so they never create a tail at the end.
+        items.sort(key=lambda it: (0 if direct_map[it.ident] else 1, it.ident))
 
         def process_item(it: pc.Item) -> tuple[pc.Item, bool, str, bool]:
             if stop_event.is_set():
                 return it, False, "", False
             item_dir = work / it.ident
             try:
-                it = pc.prepare(canopy, it, work)
-                if it.dir is None or stop_event.is_set():
+                if not _prepare_oracle(it, work, cache_root=cache_root, py_fp=py_fp) or stop_event.is_set():
                     return it, False, "", False
                 err, used_split = build_and_run(
                     args.cc,
@@ -307,11 +266,14 @@ def main() -> int:
                     canopy=canopy,
                     strict_cc=strict_cc,
                     split_cache=split_cache,
+                    cache_root=cache_root,
                     split_bytes=split_bytes,
+                    direct_split=direct_map[it.ident],
                     monolithic=args.monolithic,
                     compile_timeout=args.timeout,
                     max_mem_mb=args.max_mem_mb,
                     large_sem=large_sem,
+                    split_threads=split_threads,
                     keep=bool(args.keep),
                     stop_event=stop_event,
                 )
@@ -335,6 +297,9 @@ def main() -> int:
             raise
         else:
             ex.shutdown(wait=True)
+
+        if cache_root is not None:
+            hc.prune_all_caches(cache_root, active_split_key=split_key, active_rt_archive=rt_obj)
 
         ready = [it for it, is_ready, _, _ in processed if is_ready]
         skipped = [it for it, is_ready, _, _ in processed if not is_ready]
