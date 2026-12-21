@@ -17,6 +17,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
     gc_flush_bins();
     if (gc_imm_dirty) force_major = 1;
     int is_major = force_major || !rt_gc_gen_active || gc_live_bytes >= gc_major_threshold || gc_minor_count >= GC_MAX_MINORS;
+    gc_cur_is_major = is_major;
     int imm_d = RT_ATOMIC_LOAD_RELAXED(&gc_imm_depth);
     if (is_major) gc_imm_dirty = (imm_d > 0);
     else if (imm_d > 0) gc_imm_dirty = 1;
@@ -497,6 +498,7 @@ static void gc_collect_body(int scan_stack, int run_finalizers, int force_major,
 
     /* Phase 5: run queued finalizers outside the collecting lock */
     if (rt_pybridge_ops && rt_pybridge_ops->drain_dead) rt_pybridge_ops->drain_dead();
+    if (run_finalizers && gc_weakref_drain) gc_weakref_drain();
     if (run_finalizers) gc_drain_finalizers();
 }
 

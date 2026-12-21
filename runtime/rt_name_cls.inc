@@ -550,6 +550,8 @@ void class_ready(rt_class *c)
             bool all_exact = true;
             bool found = false;
             uint32_t max_nv = 0;
+            uint32_t max_np = 0;
+            bool has_ptrs = false;
             for (int32_t k = 1; k < c->nmro; k++) {
                 rt_class *m = c->mro[k];
                 if (m->size <= sizeof(rt_obj)) continue;
@@ -557,11 +559,18 @@ void class_ready(rt_class *c)
                 if (!(m->ready & RT_CLS_GC_EXACT)) { all_exact = false; break; }
                 uint32_t mnv = (uint32_t)((m->ready >> RT_CLS_GC_VALS_SHIFT) & RT_CLS_GC_VALS_MASK);
                 if (mnv == 0 && m->nfields > 0) mnv = (uint32_t)m->nfields;
+                uint32_t mnp = (uint32_t)((m->ready >> RT_CLS_GC_PTRS_SHIFT) & RT_CLS_GC_PTRS_MASK);
+                if ((has_ptrs || mnp > 0) && max_nv != mnv && (has_ptrs || max_nv > 0)) {
+                    all_exact = false;
+                    break;
+                }
+                if (mnp > 0) has_ptrs = true;
                 if (mnv > max_nv) max_nv = mnv;
+                if (mnp > max_np) max_np = mnp;
             }
-            if (found && all_exact && max_nv <= RT_CLS_GC_VALS_MASK &&
-                sizeof(rt_obj) + (size_t)max_nv * sizeof(rt_val) <= c->size) {
-                c->ready |= RT_CLS_GC_EXACT | RT_CLS_GC_VALS(max_nv);
+            if (found && all_exact && max_nv <= RT_CLS_GC_VALS_MASK && max_np <= RT_CLS_GC_PTRS_MASK &&
+                sizeof(rt_obj) + (size_t)max_nv * sizeof(rt_val) + (size_t)max_np * sizeof(void *) <= c->size) {
+                c->ready |= RT_CLS_GC_EXACT | RT_CLS_GC_VALS(max_nv) | RT_CLS_GC_PTRS(max_np);
             }
         }
     }

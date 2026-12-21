@@ -473,6 +473,8 @@ static size_t gc_nroot_hooks;
 static gc_hook_fn gc_sweep_hooks[GC_MAX_HOOKS];
 static size_t gc_nsweep_hooks;
 static void (*gc_fin_runner)(rt_obj *o);
+static void (*gc_weakref_drain)(void);
+static int gc_cur_is_major;
 
 /* ---------- root & class registration ---------- */
 
@@ -497,6 +499,16 @@ void rt_gc_add_sweep_hook(void (*fn)(void))
 void rt_gc_set_finalizer_runner(void (*fn)(rt_obj *o))
 {
     gc_fin_runner = fn;
+}
+
+void rt_gc_set_weakref_drain(void (*fn)(void))
+{
+    gc_weakref_drain = fn;
+}
+
+int rt_gc_in_major(void)
+{
+    return gc_cur_is_major;
 }
 
 static void gc_scan_range(const void *base, size_t size);
