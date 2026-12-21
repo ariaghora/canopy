@@ -121,8 +121,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import lexer_test  # noqa: E402
 import limits  # noqa: E402
+import harness_cache as hc  # noqa: E402
 
-CFLAGS = ["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O1"]
+CFLAGS_BASE = ["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror"]
+CFLAGS = [*CFLAGS_BASE, "-O2"]
 GROUPS = ("run", "multi", "warnings", "dynamic", "gap", "reject", "runtime", "smoke", "lexer", "mypy", "limits", "portable")
 LIMITS = {"rss": limits.DEFAULT_RSS, "out": limits.DEFAULT_OUT}  # set from the command line in main()
 SMOKE_PREFERRED = ("prog_fib.py", "arith_basic.py")
@@ -302,9 +304,44 @@ class Ctx:
         self.runtime = (ROOT / args.runtime).resolve()
         self.timeout: float = args.timeout
         self.work = work
-        self.rt_obj = work / "rt.o"
+        self.rt_obj = work / "libcanopy_rt.a"
+        opt = getattr(args, "opt", "O2")
+        self.cflags: list[str] = [*CFLAGS_BASE, f"-{opt}"]
+        self.no_cache: bool = bool(getattr(args, "no_cache", False))
+        cache_dir_arg = getattr(args, "cache_dir", None)
+        self.cache_root: Path | None = (
+            None
+            if self.no_cache
+            else (Path(cache_dir_arg).expanduser().resolve() if cache_dir_arg else hc.default_cache_root())
+        )
+        self.py_fp: str = hc.python_fingerprint(self.python) if self.cache_root is not None else ""
+        self.ext_flags: dict[str, tuple[list[str], list[str]]] = hc.resolve_all_ext_flags()
+        self.split_bytes: int = max(0, int(getattr(args, "split_kb", 1024))) * 1024
+        jobs = max(1, int(getattr(args, "jobs", os.cpu_count() or 4)))
+        split_slots = max(1, min(4, jobs // 2)) if jobs >= 2 else 1
+        self.split_sem = threading.Semaphore(split_slots)
+        self.split_threads: int = max(1, min(jobs, max(2, (jobs + split_slots - 1) // split_slots)))
+        self.split_key: str | None = None
+        self.split_cache_dir: Path = work / "split_cache"
+        self.strict_cc: Path | None = None
+        self._split_init_lock = threading.Lock()
         self.keep = bool(getattr(args, "keep", None))
         self.stop_event = stop_event if stop_event is not None else threading.Event()
+
+    def ensure_split_env(self) -> tuple[Path, Path]:
+        """Lazily initialize the persistent (or ephemeral) split-TU cache directory and strict CC wrapper."""
+        if self.strict_cc is not None:
+            return self.split_cache_dir, self.strict_cc
+        with self._split_init_lock:
+            if self.strict_cc is not None:
+                return self.split_cache_dir, self.strict_cc
+            if self.cache_root is not None:
+                self.split_key = hc.split_cache_key(self.canopy, self.runtime, self.cc, self.cflags)
+                self.split_cache_dir = self.cache_root / "split" / self.split_key
+            else:
+                self.split_cache_dir = self.work / "split_cache"
+            self.strict_cc = hc.ensure_strict_cc_wrapper(self.split_cache_dir, self.cc, self.cflags)
+            return self.split_cache_dir, self.strict_cc
 
 
 @contextlib.contextmanager
@@ -420,12 +457,22 @@ def read_run_limits(path: Path) -> tuple[int | None, float | None]:
     return mem, seconds
 
 
-def run_cpython(ctx: Ctx, path: Path, wd: Path, args: list[str] | None = None) -> Proc:
+def run_cpython(ctx: Ctx, path: Path, wd: Path, args: list[str] | None = None, *, is_multi: bool = False) -> Proc:
     # PYTHONHASHSEED=0: canopy's str hash is CPython's siphash13 with a zero key, so a set of strings iterates in
     # the same order only when python3 runs with the hash seed 0 (ints, floats, bools, None and tuples of them
     # hash the same under any seed). `-I` would ignore the variable, so it is never used for this oracle run.
-    env_py = ["env", "PYTHONHASHSEED=0", ctx.python, "-X", "utf8", "-B", str(path), *(args or [])]
-    return sh(env_py, ctx.timeout, cwd=wd)
+    argv_args = args or []
+    oracle_key = ""
+    if ctx.cache_root is not None and ctx.py_fp and hc.is_oracle_cacheable(path, is_multi=is_multi):
+        oracle_key = hc.oracle_cache_key(ctx.py_fp, path, argv_args, is_multi=is_multi)
+        cached = hc.oracle_get(ctx.cache_root, oracle_key)
+        if cached is not None:
+            return Proc(cached[0], cached[1], cached[2])
+    env_py = ["env", "PYTHONHASHSEED=0", ctx.python, "-X", "utf8", "-B", str(path), *argv_args]
+    res = sh(env_py, ctx.timeout, cwd=wd)
+    if oracle_key and res.rc is not None and res.rc >= 0 and not res.limit:
+        hc.oracle_put(ctx.cache_root, oracle_key, res.rc, res.out, res.err)
+    return res
 
 
 def diff_outputs(exp: bytes, got: bytes, limit: int = 40) -> str:
@@ -485,88 +532,41 @@ def compare_runs(exp: Proc, got: Proc) -> str:
 
 
 def build_rt(ctx: Ctx) -> str:
-    """Compile the runtime once; returns an error message or ''."""
-    src = ctx.runtime / "rt.c"
-    if not src.is_file():
-        return f"{src} does not exist"
-    p = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", "-c", str(src), "-o", str(ctx.rt_obj)], 120)
-    if p.rc != 0:
-        return f"runtime/rt.c failed to compile with {' '.join(CFLAGS)} ({describe_rc(p)}):\n{text(p.err)}"
+    """Validate runtime/rt.c (base + EXT_UNITS) and compile every runtime/rt_*.c strictly into libcanopy_rt.a."""
+    archive, err, _hit = hc.build_strict_rt_archive(
+        cc=ctx.cc,
+        cflags=ctx.cflags,
+        runtime_dir=ctx.runtime,
+        work_dir=ctx.work,
+        jobs=max(1, int(getattr(ctx.args, "jobs", os.cpu_count() or 4))),
+        timeout=max(120.0, ctx.timeout * 4),
+        max_rss=LIMITS["rss"],
+        max_out=LIMITS["out"],
+        cache_root=ctx.cache_root,
+        keep_objs=ctx.keep,
+        stop_event=ctx.stop_event,
+        ext_flags=ctx.ext_flags,
+    )
+    if err or archive is None:
+        return err or "failed to build runtime archive"
+    ctx.rt_obj = archive
     return ""
 
 
-EXT_UNITS = {
-    "rt_core_sqlite3": ("rt_reg_mod__sqlite3(", "CANOPY_WITH_SQLITE3", "sqlite3", ["-lsqlite3"], ""),
-    "rt_core_pyexpat": ("rt_reg_mod_pyexpat(", "CANOPY_WITH_PYEXPAT", "expat", ["-lexpat"], ""),
-    "rt_core_zlib": ("rt_reg_mod_zlib(", "CANOPY_WITH_ZLIB", "zlib", ["-lz"], ""),
-    "rt_core_bz2": ("rt_reg_mod__bz2(", "CANOPY_WITH_BZ2", "bzip2", ["-lbz2"], ""),
-    "rt_core_lzma": ("rt_reg_mod__lzma(", "CANOPY_WITH_LZMA", "liblzma", ["-llzma"], "xz"),
-    "rt_core_ssl": ("rt_reg_mod__ssl(", "CANOPY_WITH_SSL", "openssl", ["-lssl", "-lcrypto"], "openssl@3"),
-    "rt_core_hashlib": ("rt_reg_mod__hashlib(", "CANOPY_WITH_HASHLIB", "libcrypto", ["-lcrypto"], "openssl@3"),
-    "rt_core_ctypes": ("rt_reg_mod__ctypes(", "CANOPY_WITH_CTYPES", "libffi", ["-lffi"], "libffi"),
-    "rt_core_cffi_backend": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
-    "rt_core_cffi_shim": ("rt_reg_mod__cffi_backend(", "CANOPY_WITH_CFFI_BACKEND", "libffi", ["-lffi"], "libffi"),
-}
-_EXT_LOCK = threading.Lock()
-_EXT_OBJS: dict[tuple[Path, str], tuple[Path | None, list[str], str]] = {}
-
-
-def _resolve_ext_pkg(pkg_name: str, fallback_libs: list[str], homebrew_pkg: str = "") -> tuple[list[str], list[str]]:
-    cflags: list[str] = []
-    libs: list[str] = []
-    try:
-        r = subprocess.run(["pkg-config", "--cflags", pkg_name], capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and r.stdout.strip():
-            cflags = r.stdout.split()
-        r = subprocess.run(["pkg-config", "--libs", pkg_name], capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and r.stdout.strip():
-            libs = r.stdout.split()
-    except OSError:
-        pass
-    if not libs:
-        if homebrew_pkg:
-            for pfx in ("/opt/homebrew/opt", "/usr/local/opt"):
-                inc = Path(pfx) / homebrew_pkg / "include"
-                lib = Path(pfx) / homebrew_pkg / "lib"
-                if inc.is_dir() and not cflags:
-                    cflags.append(f"-I{inc}")
-                if lib.is_dir():
-                    libs.append(f"-L{lib}")
-                if inc.is_dir() or lib.is_dir():
-                    break
-        libs.extend(fallback_libs)
-    return cflags, libs
+EXT_UNITS = hc.EXT_UNITS
 
 
 def ext_link_args(ctx: Ctx, c_text: str) -> tuple[list[str], list[str], str]:
-    """Compile on-demand external native units referenced by `c_text`; returns (extra_objs, extra_libs, err)."""
-    extra_objs: list[str] = []
+    """Return linker flags for optional external native units referenced by `c_text` (already archived in libcanopy_rt.a)."""
     extra_libs: list[str] = []
-    for stem, (marker, macro, pkg, fb, hb) in EXT_UNITS.items():
+    for stem, (marker, _macro, _pkg, _fb, _hb) in EXT_UNITS.items():
         if marker not in c_text:
             continue
-        key = (ctx.work, stem)
-        with _EXT_LOCK:
-            cached = _EXT_OBJS.get(key)
-            if cached is None:
-                cflags, libs = _resolve_ext_pkg(pkg, fb, hb)
-                obj = ctx.work / f"{stem}.o"
-                src = ctx.runtime / f"{stem}.c"
-                p = sh([ctx.cc, *CFLAGS, f"-D{macro}", *cflags, f"-I{ctx.runtime}", "-c", str(src), "-o", str(obj)], 120)
-                if p.rc != 0:
-                    cached = (None, [], f"runtime/{stem}.c failed to compile ({describe_rc(p)}):\n{tail(p.err, 25)}")
-                else:
-                    cached = (obj, libs, "")
-                _EXT_OBJS[key] = cached
-        obj, libs, err = cached
-        if err:
-            return [], [], err
-        assert obj is not None
-        extra_objs.append(str(obj))
+        _cflags, libs = ctx.ext_flags[stem]
         for lib in libs:
             if lib not in extra_libs:
                 extra_libs.append(lib)
-    return extra_objs, extra_libs, ""
+    return [], extra_libs, ""
 
 
 def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None = None) -> tuple[Path | None, str, list[tuple[int, str]]]:
@@ -590,16 +590,21 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
         return None, ext_err, []
     if ctx.stop_event.is_set():
         return None, "interrupted", []
-    if csrc.stat().st_size >= 4 * 1024 * 1024:
+    is_inline_chain = path.parent.name == "inline_chains"
+    # Synthetic 7990-term expression chain stress tests stay at strict -O1 monolithic: Apple clang -O2
+    # spends ~172s in quadratic jump-threading on chain_arith's 7990 rt_ito_float() calls (vs ~22s at -O1),
+    # while keeping full -std=c11 -pedantic-errors -Wall -Wextra -Werror checking intact.
+    if (not is_inline_chain) and csrc.stat().st_size >= ctx.split_bytes:
         if not ctx.keep:
             csrc.unlink(missing_ok=True)
         split_exe, split_err = split_build(ctx, path, wd, flags)
         if split_exe is None:
             return None, split_err, []
         return split_exe, "", warnings
-    cc = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
+    compile_flags = [*CFLAGS_BASE, "-O1"] if is_inline_chain else ctx.cflags
+    cc = sh([ctx.cc, *compile_flags, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
     if cc.rc != 0:
-        return None, (f"generated C failed to compile with {' '.join(CFLAGS)} ({describe_rc(cc)}):\n"
+        return None, (f"generated C failed to compile with {' '.join(compile_flags)} ({describe_rc(cc)}):\n"
                       f"{tail(cc.err, 25)}"), []
     if os.environ.get("CANOPY_TEST_SPLIT"):
         split_exe, split_err = split_build(ctx, path, wd, flags)
@@ -609,22 +614,32 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
     return exe, "", warnings
 
 def split_build(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None) -> tuple[Path | None, str]:
-    """CANOPY_TEST_SPLIT=1: build the program with the real driver (`canopy file.py -o exe`), which compiles one C file
-    per Python module in parallel and uses the object cache, with the warning flags of CFLAGS forced through a
-    wrapper C compiler and CANOPY_SPLIT_STRICT set so that a fallback to one file is an error. The binary that
-    results is the one the test then runs. The cache folder is private to the harness run."""
-    wrapper = ctx.work / "split_cc.sh"
-    if not wrapper.exists():
-        tmp = ctx.work / f"split_cc.{os.getpid()}.{os.urandom(4).hex()}.tmp"
-        tmp.write_text("#!/bin/sh\nexec " + " ".join([ctx.cc, "-pedantic-errors", "-Wall", "-Wextra", "-Werror"]) + ' "$@"\n')
-        tmp.chmod(0o755)
-        os.replace(tmp, wrapper)
+    """Build the program with the real driver (`canopy file.py -o exe`) in strict-C11 split-TU mode.
+
+    Uses the bounded, race-free persistent (or per-run under --no-cache) split cache, a stable-path
+    strict_cc.sh wrapper enforcing ctx.cflags, and tests/limits.py resource limits.
+    """
+    split_dir, wrapper = ctx.ensure_split_env()
     exe = wd / "out.split.bin"
-    env = dict(os.environ, CANOPY_SPLIT_STRICT="1", CANOPY_CACHE_DIR=str(ctx.work / "split_cache"), CANOPY_RUNTIME=str(ctx.runtime))
-    p = subprocess.run([str(ctx.canopy), str(path), "-o", str(exe), "--cc", str(wrapper), *(flags or [])],
-                       capture_output=True, env=env, timeout=max(300.0, ctx.timeout * 2))
-    if p.returncode != 0 or not exe.is_file():
-        return None, f"split build (canopy -o) failed (rc {p.returncode}):\n{text(p.stderr + p.stdout)[-3000:]}"
+    cmd = [
+        "env",
+        "CANOPY_SPLIT_STRICT=1",
+        f"CANOPY_CACHE_DIR={split_dir}",
+        f"CANOPY_RUNTIME={ctx.runtime}",
+        f"CANOPY_THREADS={ctx.split_threads}",
+        str(ctx.canopy),
+        str(path),
+        "-o",
+        str(exe),
+        "--cc",
+        str(wrapper),
+        *(flags or []),
+    ]
+    rss = max(LIMITS["rss"], 4096 << 20)
+    with ctx.split_sem, hc.shared_split_lock(ctx.cache_root):
+        p = sh(cmd, max(300.0, ctx.timeout * 2), max_rss=rss)
+    if p.rc != 0 or not exe.is_file():
+        return None, f"split build (canopy -o) failed ({describe_rc(p)}):\n{text(p.err + p.out)[-3000:]}"
     return exe, ""
 
 
@@ -708,13 +723,42 @@ def test_run(ctx: Ctx, path: Path, group: str = "run") -> Result:
         return Result(group, name, "fail" if report else "pass", report)
 
 
+_BANNED_LIT_TOKENS = (
+    "__builtin", "__int128", "__attribute", "__typeof", "__asm", "__extension__",
+    "__has_", "__GNUC", "__clang", "__COUNTER__", "__auto_type", "__label__",
+    "__thread", "__restrict", "__inline", "__volatile", "__alignof__", "__signed__",
+    "__const__", "typeof", "asm", "...", "0b", "0B",
+)
+_BANNED_SPACE_TOK = re.compile(r"\(\s*\{|\?\s*:")
+
+
 def banned_in_c(src: str) -> list[tuple[int, str]]:
     """(line number, spelling) of every banned spelling in the C text `src`, comments included."""
+    hit_lines: set[int] = set()
+    for tok in _BANNED_LIT_TOKENS:
+        idx = src.find(tok)
+        while idx != -1:
+            ls = src.rfind("\n", 0, idx) + 1
+            hit_lines.add(ls)
+            le = src.find("\n", idx)
+            if le == -1:
+                break
+            idx = src.find(tok, le + 1)
+    for m in _BANNED_SPACE_TOK.finditer(src):
+        hit_lines.add(src.rfind("\n", 0, m.start()) + 1)
+    if not hit_lines:
+        return []
     found: list[tuple[int, str]] = []
-    for n, line in enumerate(src.split("\n"), 1):
+    ln = 1
+    prev = 0
+    for ls in sorted(hit_lines):
+        ln += src.count("\n", prev, ls)
+        prev = ls
+        le = src.find("\n", ls)
+        line = src[ls:] if le == -1 else src[ls:le]
         m = BANNED_C.search(C_LITERAL.sub('""', line))
         if m:
-            found.append((n, m.group(0)))
+            found.append((ln, m.group(0)))
     return found
 
 
@@ -781,7 +825,7 @@ def test_multi(ctx: Ctx, path: Path) -> Result:
                 return Result("multi", name, "fail", f"no error line contains {hdrs.expect_error!r}:\n{out}")
             return Result("multi", name, "pass")
         args = read_args(path)
-        exp = run_cpython(ctx, path, path.parent, args)
+        exp = run_cpython(ctx, path, path.parent, args, is_multi=True)
         if exp.rc is None or exp.rc < 0:
             return Result("multi", name, "fail", f"the test program itself is broken: python3 {describe_rc(exp)}")
         exe, err, warnings = compile_with_canopy(ctx, path, wd, hdrs.flags)
@@ -1587,10 +1631,14 @@ def test_warnings(ctx: Ctx, path: Path) -> Result:
             problems.append(f"expected a warning at {ln}:{col}; warnings on line {ln}: {got or 'none'}")
     if problems:
         return Result("warnings", name, "fail", "\n".join(problems))
-    cc = sh([ctx.cc, *CFLAGS, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), "-lm", "-o", str(exe)], 120)
+    c_text = csrc.read_text(encoding="utf-8", errors="replace")
+    ext_objs, ext_libs, ext_err = ext_link_args(ctx, c_text)
+    if ext_err:
+        return Result("warnings", name, "fail", ext_err)
+    cc = sh([ctx.cc, *ctx.cflags, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
     if cc.rc != 0:
         return Result("warnings", name, "fail",
-                      f"generated C failed to compile with {' '.join(CFLAGS)} ({describe_rc(cc)}):\n{tail(cc.err, 25)}")
+                      f"generated C failed to compile with {' '.join(ctx.cflags)} ({describe_rc(cc)}):\n{tail(cc.err, 25)}")
     args = read_args(path)
     exp = run_cpython(ctx, path, wd, args)
     if exp.rc is None or exp.rc < 0:
@@ -2450,11 +2498,23 @@ def self_check(args: argparse.Namespace) -> int:
                 problems.append("mypy required but not available")
         else:
             print(f"mypy: using `{' '.join(mypy)}`")
-            mypy_cache = ctx.work / "mypy-cache"
-            try:
-                res = run_mypy(mypy, run_files + rt_files, mypy_cache)
-            finally:
-                shutil.rmtree(mypy_cache, ignore_errors=True)
+            if ctx.cache_root is not None:
+                mk = hc.mypy_cache_key(mypy, ctx.python)
+                with hc.try_exclusive_lock(ctx.cache_root / "mypy" / f"{mk}.lock") as locked:
+                    if locked:
+                        res = run_mypy(mypy, run_files + rt_files, ctx.cache_root / "mypy" / mk)
+                    else:
+                        mypy_cache = ctx.work / "mypy-cache"
+                        try:
+                            res = run_mypy(mypy, run_files + rt_files, mypy_cache)
+                        finally:
+                            shutil.rmtree(mypy_cache, ignore_errors=True)
+            else:
+                mypy_cache = ctx.work / "mypy-cache"
+                try:
+                    res = run_mypy(mypy, run_files + rt_files, mypy_cache)
+                finally:
+                    shutil.rmtree(mypy_cache, ignore_errors=True)
             bad = [r for r in res if r.status == "fail"]
             print(f"mypy --strict: {len(res) - len(bad)} clean, {len(bad)} with errors")
             problems.extend(f"{r.name}:\n{r.detail}" for r in bad)
@@ -2498,6 +2558,14 @@ def main() -> int:
     ap.add_argument("--runtime", default="runtime", help="runtime directory relative to the repository root")
     ap.add_argument("--mypy", default=os.environ.get("MYPY"))
     ap.add_argument("--require-mypy", action="store_true")
+    ap.add_argument("--opt", choices=("O1", "O2"), default="O2",
+                    help="C compiler optimization level for runtime and generated C (default: O2)")
+    ap.add_argument("--split-kb", type=int, default=1024,
+                    help="use strict-C11 split-TU compilation when emitted C >= this many KiB (default: 1024)")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="disable persistent rt/split/mypy/oracle caches and build everything fresh")
+    ap.add_argument("--cache-dir", default=None,
+                    help="override persistent cache directory (default: $CANOPY_TEST_CACHE_DIR or user cache dir)")
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("--max-mem-mb", type=int, default=2048,
                     help="memory cap per child process group (macOS: physical footprint, counts compressed and swapped pages)")
@@ -2538,20 +2606,64 @@ def main() -> int:
     with managed_work_dir(work, keep=bool(args.keep), stop_event=stop_event):
         work.mkdir(parents=True, exist_ok=True)
         ctx = Ctx(args, work, stop_event=stop_event)
-        err = build_rt(ctx)
-        if err:
-            print(f"error: cannot build the runtime: {err}")
-            return 2
 
         def selected(name: str) -> bool:
             return not args.k or any(k in name for k in args.k)
 
-        jobs: list[tuple[str, str, Callable[[], Result]]] = []
         run_files = sorted((HERE / "run").glob("*.py"))
         multi_files = sorted((HERE / "multi").glob("*/main.py"))
         warn_files = sorted((HERE / "warnings").glob("*.py"))
         reject_files = sorted((HERE / "reject").glob("*.py"))
         rt_files = sorted((HERE / "runtime_errors").glob("*.py"))
+
+        # Launch mypy concurrently in the background (with persistent cache) while runtime & tests build.
+        mypy_note = ""
+        mypy_key: str | None = None
+        mypy_ex: concurrent.futures.ThreadPoolExecutor | None = None
+        mypy_fut: concurrent.futures.Future[list[Result]] | None = None
+        mypy_missing_job: tuple[str, str, Callable[[], Result]] | None = None
+        if "mypy" in wanted:
+            cmd = find_mypy(args.mypy)
+            if cmd is None:
+                mypy_note = "mypy is NOT installed: `mypy --strict` on tests/run was SKIPPED"
+                if args.require_mypy:
+                    mypy_missing_job = ("mypy", "mypy", lambda: Result("mypy", "mypy", "fail", "mypy required but not available"))
+            else:
+                mypy_files = [f for f in run_files + rt_files if selected(f"mypy/{f.parent.name}/{f.name}") or selected(f"mypy/{f.name}")]
+                if mypy_files:
+                    if ctx.cache_root is not None:
+                        mypy_key = hc.mypy_cache_key(cmd, ctx.python)
+
+                    def _run_mypy_bg(
+                        cmd: list[str] = cmd,
+                        files: list[Path] = mypy_files,
+                        mk: str | None = mypy_key,
+                    ) -> list[Result]:
+                        if ctx.stop_event.is_set():
+                            return []
+                        if ctx.cache_root is not None and mk is not None:
+                            with hc.try_exclusive_lock(ctx.cache_root / "mypy" / f"{mk}.lock") as locked:
+                                if locked:
+                                    return run_mypy(cmd, files, ctx.cache_root / "mypy" / mk)
+                        tmp_cache = work / "mypy-cache"
+                        try:
+                            return run_mypy(cmd, files, tmp_cache)
+                        finally:
+                            if not ctx.keep:
+                                shutil.rmtree(tmp_cache, ignore_errors=True)
+
+                    mypy_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    mypy_fut = mypy_ex.submit(_run_mypy_bg)
+
+        err = build_rt(ctx)
+        if err:
+            stop_event.set()
+            if mypy_ex is not None:
+                mypy_ex.shutdown(wait=False, cancel_futures=True)
+            print(f"error: cannot build the runtime: {err}")
+            return 2
+
+        jobs: list[tuple[str, str, Callable[[], Result]]] = []
         reject_files += write_inline_reject(work / "inline_reject")
         chain_run_files, chain_rt_files = write_inline_chains(work / "inline_chains")
         if "run" in wanted:
@@ -2619,23 +2731,8 @@ def main() -> int:
                         status, detail = lexer_test.check_case(ctx.canopy, case, wd, ctx.timeout)
                     return Result("lexer", case.name, status, detail)
                 jobs.append(("lexer", case.name, lex))
-        mypy_note = ""
-        if "mypy" in wanted:
-            cmd = find_mypy(args.mypy)
-            if cmd is None:
-                mypy_note = "mypy is NOT installed: `mypy --strict` on tests/run was SKIPPED"
-                if args.require_mypy:
-                    jobs.append(("mypy", "mypy", lambda: Result("mypy", "mypy", "fail", "mypy required but not available")))
-            else:
-                mypy_files = [f for f in run_files + rt_files if selected(f"mypy/{f.name}")]
-                if mypy_files:
-                    mypy_cache = work / "mypy-cache"
-                    try:
-                        pre = run_mypy(cmd, mypy_files, mypy_cache)
-                    finally:
-                        if not ctx.keep:
-                            shutil.rmtree(mypy_cache, ignore_errors=True)
-                    jobs += [("mypy", r.name, (lambda r=r: r)) for r in pre]
+        if mypy_missing_job is not None:
+            jobs.append(mypy_missing_job)
         if "limits" in wanted and selected("limits"):
             jobs += [("limits", n, (lambda r=Result("limits", n, "fail" if e else "pass", e): r))
                      for n, e in limits.check_limits()]
@@ -2645,6 +2742,25 @@ def main() -> int:
             jobs.append(("portable", "portable/checker-self-test", test_portable_selftest))
             jobs.append(("portable", "portable/edge-differential (tests/edge_check.py)", (lambda: test_edge_check(ctx))))
         jobs = [j for j in jobs if selected(j[1])]
+
+        # LPT scheduling: start the slowest tests (inline chains, heavy stdlib/split/multi/smoke) first
+        # so they run in parallel from t=0 and never leave a long single-core tail at the end.
+        _HEAVY_CHAINS = ("chain_arith", "chain_compare", "chain_logic", "chain_unary_ternary", "chain_module_level")
+        _HEAVY_HINTS = ("stdlib_", "mt_", "fastapi_", "zipimport_", "marshal_", "pep530_", "pep563_",
+                        "exc_info_", "native_func", "native_ast", "select_subprocess", "err_random_",
+                        "str_append_large", "gen_sum_range_memory", "chain_")
+
+        def _job_priority(j: tuple[str, str, Callable[[], Result]]) -> int:
+            g, n, _ = j
+            if any(h in n for h in _HEAVY_CHAINS):
+                return 0
+            if g in ("multi", "smoke") or any(h in n for h in _HEAVY_HINTS):
+                return 1
+            if g in ("run", "dynamic", "gap", "warnings", "runtime"):
+                return 2
+            return 3
+
+        jobs.sort(key=_job_priority)
 
         def run_job(fn: Callable[[], Result], g: str, n: str) -> Result:
             if ctx.stop_event.is_set():
@@ -2675,6 +2791,8 @@ def main() -> int:
                     print(indent(r.detail))
         except BaseException:
             stop_event.set()
+            if mypy_ex is not None:
+                mypy_ex.shutdown(wait=False, cancel_futures=True)
             ex.shutdown(wait=False, cancel_futures=True)
             pending = [f for f in futures if not f.done()]
             _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
@@ -2683,6 +2801,32 @@ def main() -> int:
             raise
         else:
             ex.shutdown(wait=True)
+
+        if mypy_fut is not None:
+            try:
+                mypy_results = mypy_fut.result()
+            finally:
+                assert mypy_ex is not None
+                mypy_ex.shutdown(wait=True)
+            for r in mypy_results:
+                if not selected(r.name):
+                    continue
+                idx = {"pass": 0, "fail": 1, "skip": 2}[r.status]
+                counts["mypy"][idx] += 1
+                if r.status == "fail":
+                    failures.append(r)
+                    tags = "".join(f"[{lab}] " for lab in limits.LABELS if f"[{lab}]" in r.detail)
+                    print(f"FAIL {tags}{r.name}\n{indent(r.detail)}\n", flush=True)
+                elif r.status == "pass" and args.verbose:
+                    print(f"pass {r.name}", flush=True)
+
+        if ctx.cache_root is not None:
+            hc.prune_all_caches(
+                ctx.cache_root,
+                active_split_key=ctx.split_key,
+                active_rt_archive=ctx.rt_obj,
+                active_mypy_key=mypy_key,
+            )
 
     print("=" * 60)
     if mypy_note:
