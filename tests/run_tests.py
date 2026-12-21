@@ -318,30 +318,32 @@ class Ctx:
         self.ext_flags: dict[str, tuple[list[str], list[str]]] = hc.resolve_all_ext_flags()
         self.split_bytes: int = max(0, int(getattr(args, "split_kb", 1024))) * 1024
         jobs = max(1, int(getattr(args, "jobs", os.cpu_count() or 4)))
-        split_slots = max(1, min(4, jobs // 2)) if jobs >= 2 else 1
-        self.split_sem = threading.Semaphore(split_slots)
-        self.split_threads: int = max(1, min(jobs, max(2, (jobs + split_slots - 1) // split_slots)))
+        self._jobs: int = jobs
+        # Cap concurrent heavy inline-chain monolithic compiles to avoid saturating P-cores/RAM.
+        self.chain_sem = threading.Semaphore(max(1, min(4, jobs // 2)) if jobs >= 2 else 1)
         self.split_key: str | None = None
         self.split_cache_dir: Path = work / "split_cache"
         self.strict_cc: Path | None = None
+        self.split_gate: hc.SplitGate | None = None
         self._split_init_lock = threading.Lock()
         self.keep = bool(getattr(args, "keep", None))
         self.stop_event = stop_event if stop_event is not None else threading.Event()
 
-    def ensure_split_env(self) -> tuple[Path, Path]:
+    def ensure_split_env(self) -> tuple[Path, Path, hc.SplitGate]:
         """Lazily initialize the persistent (or ephemeral) split-TU cache directory and strict CC wrapper."""
-        if self.strict_cc is not None:
-            return self.split_cache_dir, self.strict_cc
+        if self.strict_cc is not None and self.split_gate is not None:
+            return self.split_cache_dir, self.strict_cc, self.split_gate
         with self._split_init_lock:
-            if self.strict_cc is not None:
-                return self.split_cache_dir, self.strict_cc
+            if self.strict_cc is not None and self.split_gate is not None:
+                return self.split_cache_dir, self.strict_cc, self.split_gate
             if self.cache_root is not None:
                 self.split_key = hc.split_cache_key(self.canopy, self.runtime, self.cc, self.cflags)
                 self.split_cache_dir = self.cache_root / "split" / self.split_key
             else:
                 self.split_cache_dir = self.work / "split_cache"
             self.strict_cc = hc.ensure_strict_cc_wrapper(self.split_cache_dir, self.cc, self.cflags)
-            return self.split_cache_dir, self.strict_cc
+            self.split_gate = hc.SplitGate(self.split_cache_dir, self._jobs)
+            return self.split_cache_dir, self.strict_cc, self.split_gate
 
 
 @contextlib.contextmanager
@@ -602,7 +604,12 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
             return None, split_err, []
         return split_exe, "", warnings
     compile_flags = [*CFLAGS_BASE, "-O1"] if is_inline_chain else ctx.cflags
-    cc = sh([ctx.cc, *compile_flags, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)], 120)
+    cc_cmd = [ctx.cc, *compile_flags, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)]
+    if is_inline_chain:
+        with ctx.chain_sem:
+            cc = sh(cc_cmd, 240)
+    else:
+        cc = sh(cc_cmd, 120)
     if cc.rc != 0:
         return None, (f"generated C failed to compile with {' '.join(compile_flags)} ({describe_rc(cc)}):\n"
                       f"{tail(cc.err, 25)}"), []
@@ -619,14 +626,14 @@ def split_build(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None) -> tupl
     Uses the bounded, race-free persistent (or per-run under --no-cache) split cache, a stable-path
     strict_cc.sh wrapper enforcing ctx.cflags, and tests/limits.py resource limits.
     """
-    split_dir, wrapper = ctx.ensure_split_env()
+    split_dir, wrapper, gate = ctx.ensure_split_env()
     exe = wd / "out.split.bin"
     cmd = [
         "env",
         "CANOPY_SPLIT_STRICT=1",
         f"CANOPY_CACHE_DIR={split_dir}",
         f"CANOPY_RUNTIME={ctx.runtime}",
-        f"CANOPY_THREADS={ctx.split_threads}",
+        f"CANOPY_THREADS={gate.threads_per_build}",
         str(ctx.canopy),
         str(path),
         "-o",
@@ -636,7 +643,7 @@ def split_build(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None) -> tupl
         *(flags or []),
     ]
     rss = max(LIMITS["rss"], 4096 << 20)
-    with ctx.split_sem, hc.shared_split_lock(ctx.cache_root):
+    with gate, hc.shared_split_lock(ctx.cache_root):
         p = sh(cmd, max(300.0, ctx.timeout * 2), max_rss=rss)
     if p.rc != 0 or not exe.is_file():
         return None, f"split build (canopy -o) failed ({describe_rc(p)}):\n{text(p.err + p.out)[-3000:]}"
@@ -2749,12 +2756,18 @@ def main() -> int:
         _HEAVY_HINTS = ("stdlib_", "mt_", "fastapi_", "zipimport_", "marshal_", "pep530_", "pep563_",
                         "exc_info_", "native_func", "native_ast", "select_subprocess", "err_random_",
                         "str_append_large", "gen_sum_range_memory", "chain_")
+        _SPLIT_CAND_NAMES: set[str] = set()
+        for _grp_name, _dir_name in (("run", "run"), ("dynamic", "dynamic"), ("gap", "codon_gap"), ("warnings", "warnings")):
+            if _grp_name in wanted:
+                for _fp in (HERE / _dir_name).glob("*.py"):
+                    if hc.predict_split_candidate(_fp):
+                        _SPLIT_CAND_NAMES.add(f"{_grp_name}/{_fp.name}")
 
         def _job_priority(j: tuple[str, str, Callable[[], Result]]) -> int:
             g, n, _ = j
             if any(h in n for h in _HEAVY_CHAINS):
                 return 0
-            if g in ("multi", "smoke") or any(h in n for h in _HEAVY_HINTS):
+            if n in _SPLIT_CAND_NAMES or g in ("multi", "smoke") or any(h in n for h in _HEAVY_HINTS):
                 return 1
             if g in ("run", "dynamic", "gap", "warnings", "runtime"):
                 return 2

@@ -94,7 +94,7 @@ def build_and_run(
     monolithic: bool = False,
     compile_timeout: float = 300.0,
     max_mem_mb: int = 2048,
-    large_sem: threading.Semaphore | None = None,
+    large_sem: hc.SplitGate | threading.Semaphore | None = None,
     split_threads: int = 2,
     keep: bool = False,
     stop_event: threading.Event | None = None,
@@ -237,9 +237,12 @@ def main() -> int:
                 split_cache = work / "split_cache"
             strict_cc = hc.ensure_strict_cc_wrapper(split_cache, args.cc, FLAGS)
         jobs_n = max(1, args.jobs)
-        split_slots = max(1, min(4, jobs_n // 2)) if jobs_n >= 2 else 1
-        split_threads = max(1, min(jobs_n, max(2, (jobs_n + split_slots - 1) // split_slots)))
-        large_sem = threading.Semaphore(split_slots)
+        if split_cache is not None:
+            large_sem: hc.SplitGate | threading.Semaphore = hc.SplitGate(split_cache, jobs_n)
+            split_threads = large_sem.threads_per_build
+        else:
+            large_sem = threading.Semaphore(max(1, min(4, jobs_n // 2)) if jobs_n >= 2 else 1)
+            split_threads = max(1, jobs_n)
         split_bytes = max(0, args.split_kb) * 1024
         items = pc.collect(args.groups, args.k)
         direct_map = {

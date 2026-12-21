@@ -298,6 +298,59 @@ def shared_split_lock(cache_root: Path | None) -> Iterator[None]:
         os.close(fd)
 
 
+class SplitGate:
+    """Adaptive concurrency gate for split-TU `canopy` driver builds.
+
+    Each cold split-TU invocation spawns up to `os.cpu_count()` clang processes internally
+    (75 runtime TUs + PCH + shared stdlib TUs). Running multiple cold split builds concurrently
+    causes heavy CPU oversubscription and duplicates identical runtime/stdlib compiles.
+
+    - Cold split cache (no `pch-*.pch` present at startup): serialize split builds (`slots = 1`)
+      so the first build warms runtime + PCH + core stdlib once at full internal core speed,
+      leaving the remaining harness workers free for monolithic/chain/oracle/lexer tests.
+    - Warm split cache (`pch-*.pch` already present): each build is mostly cache hits + linking
+      (~0.25s, 0-1 TU compiles), so run up to `min(4, max(1, jobs // 2))` concurrently.
+    """
+
+    def __init__(self, split_cache_dir: Path, jobs: int) -> None:
+        self.warm_at_start: bool = (
+            split_cache_dir.is_dir() and any(split_cache_dir.glob("pch-*.pch"))
+        )
+        if self.warm_at_start:
+            self.slots = max(1, min(4, jobs // 2)) if jobs >= 2 else 1
+            self.threads_per_build = max(1, min(jobs, max(2, (jobs + self.slots - 1) // self.slots)))
+        else:
+            self.slots = 1
+            self.threads_per_build = max(1, jobs)
+        self._sem = threading.Semaphore(self.slots)
+
+    def __enter__(self) -> SplitGate:
+        self._sem.acquire()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._sem.release()
+
+
+@contextlib.contextmanager
+def shared_mypy_lock(cache_root: Path | None) -> Iterator[None]:
+    """Acquire a shared flock while mypy runs so concurrent end-of-run pruning never races mypy."""
+    if cache_root is None or _fcntl is None:
+        yield
+        return
+    cache_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_root / "mypy.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def try_exclusive_lock(lock_path: Path) -> Iterator[bool]:
     """Attempt a non-blocking exclusive flock; yields True if acquired, False if held elsewhere."""
@@ -422,8 +475,6 @@ def prune_all_caches(
                             break
                         if child.name == active_split_key:
                             continue
-                        if (now - mt) < PRUNE_GRACE_SECONDS:
-                            continue
                         shutil.rmtree(child, ignore_errors=True)
                         total_split -= sz
                 # Next, if still over cap, LRU-prune tu-*.o in the active split directory.
@@ -436,7 +487,7 @@ def prune_all_caches(
                             active_dir,
                             budget_for_active,
                             predicate=lambda p: p.name.startswith("tu-") and p.suffix == ".o",
-                            grace_seconds=PRUNE_GRACE_SECONDS,
+                            grace_seconds=0.0,
                         )
     # 2. Runtime archive cache (<= 64 MiB).
     with try_exclusive_lock(cache_root / "rt.lock") as locked:
@@ -447,33 +498,33 @@ def prune_all_caches(
                 MAX_RT_BYTES,
                 predicate=lambda p: p.suffix == ".a",
                 keep_paths=keep,
-                grace_seconds=PRUNE_GRACE_SECONDS,
+                grace_seconds=0.0,
             )
     # 3. Mypy cache (<= 32 MiB) - evict inactive key dirs oldest-first.
-    mypy_base = cache_root / "mypy"
-    if mypy_base.is_dir():
-        now = time.time()
-        dirs: list[tuple[float, int, Path]] = []
-        total_mypy = 0
-        for child in mypy_base.iterdir():
-            if not child.is_dir():
-                continue
-            sz = _dir_size(child)
-            total_mypy += sz
-            try:
-                mt = child.stat().st_mtime
-            except OSError:
-                mt = 0.0
-            dirs.append((mt, sz, child))
-        if total_mypy > MAX_MYPY_BYTES:
-            dirs.sort(key=lambda x: x[0])
-            for mt, sz, child in dirs:
-                if total_mypy <= MAX_MYPY_BYTES:
-                    break
-                if child.name == active_mypy_key or (now - mt) < PRUNE_GRACE_SECONDS:
+    with try_exclusive_lock(cache_root / "mypy.lock") as locked:
+        mypy_base = cache_root / "mypy"
+        if locked and mypy_base.is_dir():
+            dirs: list[tuple[float, int, Path]] = []
+            total_mypy = 0
+            for child in mypy_base.iterdir():
+                if not child.is_dir():
                     continue
-                shutil.rmtree(child, ignore_errors=True)
-                total_mypy -= sz
+                sz = _dir_size(child)
+                total_mypy += sz
+                try:
+                    mt = child.stat().st_mtime
+                except OSError:
+                    mt = 0.0
+                dirs.append((mt, sz, child))
+            if total_mypy > MAX_MYPY_BYTES:
+                dirs.sort(key=lambda x: x[0])
+                for mt, sz, child in dirs:
+                    if total_mypy <= MAX_MYPY_BYTES:
+                        break
+                    if child.name == active_mypy_key:
+                        continue
+                    shutil.rmtree(child, ignore_errors=True)
+                    total_mypy -= sz
     # 4. Oracle cache (<= 32 MiB).
     with try_exclusive_lock(cache_root / "oracle.lock") as locked:
         if locked:
@@ -481,7 +532,7 @@ def prune_all_caches(
                 cache_root / "oracle",
                 MAX_ORACLE_BYTES,
                 predicate=lambda p: p.suffix == ".json",
-                grace_seconds=PRUNE_GRACE_SECONDS,
+                grace_seconds=0.0,
             )
 
 
@@ -760,6 +811,8 @@ def predict_split_candidate(path: Path, *, is_multi: bool = False) -> bool:
     for p in paths:
         try:
             src = p.read_text(encoding="utf-8", errors="replace")
+            if "import" not in src:
+                continue
             with py_warnings.catch_warnings():
                 py_warnings.simplefilter("ignore", SyntaxWarning)
                 tree = ast.parse(src)
