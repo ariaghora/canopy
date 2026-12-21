@@ -355,6 +355,116 @@ SYS_FUNC(sysf_getprofile, sys_getprofile, "getprofile");
 SYS_FUNC(sysf_settraceall, sys_settrace, "_settraceallthreads");
 SYS_FUNC(sysf_setprofileall, sys_setprofile, "_setprofileallthreads");
 
+/* PEP 669 sys.monitoring namespace (Python/instrumentation.c) */
+static rt_val sysmon_tools[6];
+static int64_t sysmon_events[6];
+static bool sysmon_rooted;
+
+static void sysmon_ensure_roots(void)
+{
+    if (!sysmon_rooted) {
+        sysmon_rooted = true;
+        for (int i = 0; i < 6; i++) sysmon_tools[i] = rt_val_none();
+        rt_gc_add_root(sysmon_tools, sizeof sysmon_tools);
+    }
+}
+
+static int sysmon_check_id(rt_val v)
+{
+    int64_t id = rt_val_as_int(v);
+    if (id < 0 || id >= 6) rt_fail_fmt("ValueError", "tool_id must be in range(6), got %lld", (long long)id);
+    return (int)id;
+}
+
+static rt_val sysmon_get_tool(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "get_tool() takes exactly one argument (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    return sysmon_tools[sysmon_check_id(a[0])];
+}
+
+static rt_val sysmon_use_tool_id(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "use_tool_id() takes exactly 2 arguments (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    int id = sysmon_check_id(a[0]);
+    if (!rt_val_is_none(sysmon_tools[id])) rt_fail_fmt("ValueError", "tool %d is already in use", id);
+    sysmon_tools[id] = a[1];
+    return rt_val_none();
+}
+
+static rt_val sysmon_clear_tool_id(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "clear_tool_id() takes exactly one argument (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    sysmon_events[sysmon_check_id(a[0])] = 0;
+    return rt_val_none();
+}
+
+static rt_val sysmon_free_tool_id(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "free_tool_id() takes exactly one argument (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    int id = sysmon_check_id(a[0]);
+    sysmon_tools[id] = rt_val_none();
+    sysmon_events[id] = 0;
+    return rt_val_none();
+}
+
+static rt_val sysmon_get_events(rt_val *a, int64_t n)
+{
+    if (n != 1) rt_fail_fmt("TypeError", "get_events() takes exactly one argument (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    return rt_val_int(sysmon_events[sysmon_check_id(a[0])]);
+}
+
+static rt_val sysmon_set_events(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "set_events() takes exactly 2 arguments (%lld given)", (long long)n);
+    sysmon_ensure_roots();
+    int id = sysmon_check_id(a[0]);
+    sysmon_events[id] = rt_val_as_int(a[1]);
+    return rt_val_none();
+}
+
+static rt_val sysmon_get_local_events(rt_val *a, int64_t n)
+{
+    if (n != 2) rt_fail_fmt("TypeError", "get_local_events() takes exactly 2 arguments (%lld given)", (long long)n);
+    (void)sysmon_check_id(a[0]);
+    return rt_val_int(0);
+}
+
+static rt_val sysmon_set_local_events(rt_val *a, int64_t n)
+{
+    if (n != 3) rt_fail_fmt("TypeError", "set_local_events() takes exactly 3 arguments (%lld given)", (long long)n);
+    (void)sysmon_check_id(a[0]);
+    return rt_val_none();
+}
+
+static rt_val sysmon_register_callback(rt_val *a, int64_t n)
+{
+    if (n != 3) rt_fail_fmt("TypeError", "register_callback() takes exactly 3 arguments (%lld given)", (long long)n);
+    (void)sysmon_check_id(a[0]);
+    return rt_val_none();
+}
+
+static rt_val sysmon_restart_events(rt_val *a, int64_t n)
+{
+    (void)a; (void)n;
+    return rt_val_none();
+}
+
+SYS_FUNC(sysmonf_get_tool, sysmon_get_tool, "get_tool");
+SYS_FUNC(sysmonf_use_tool_id, sysmon_use_tool_id, "use_tool_id");
+SYS_FUNC(sysmonf_clear_tool_id, sysmon_clear_tool_id, "clear_tool_id");
+SYS_FUNC(sysmonf_free_tool_id, sysmon_free_tool_id, "free_tool_id");
+SYS_FUNC(sysmonf_get_events, sysmon_get_events, "get_events");
+SYS_FUNC(sysmonf_set_events, sysmon_set_events, "set_events");
+SYS_FUNC(sysmonf_get_local_events, sysmon_get_local_events, "get_local_events");
+SYS_FUNC(sysmonf_set_local_events, sysmon_set_local_events, "set_local_events");
+SYS_FUNC(sysmonf_register_callback, sysmon_register_callback, "register_callback");
+SYS_FUNC(sysmonf_restart_events, sysmon_restart_events, "restart_events");
+
 static void nm_build_sys(rt_obj *m)
 {
     static const char *const builtin_names[] = {
@@ -478,6 +588,49 @@ static void nm_build_sys(rt_obj *m)
     nm_set(m, "_framework", sys_cstr(""));
     nm_set(m, "_home", rt_val_none());
     nm_set(m, "platlibdir", sys_cstr("lib"));
+    {
+        rt_val monv = rt_mod_new(RT_STR("sys.monitoring"));
+        rt_obj *mon = rt_val_obj_ptr(monv);
+        rt_obj *evs = rt_obj_new(&itl_ns_class, sizeof(rt_obj));
+        nm_set(evs, "NO_EVENTS", rt_val_int(0));
+        nm_set(evs, "PY_START", rt_val_int(1));
+        nm_set(evs, "PY_RESUME", rt_val_int(2));
+        nm_set(evs, "PY_RETURN", rt_val_int(4));
+        nm_set(evs, "PY_YIELD", rt_val_int(8));
+        nm_set(evs, "CALL", rt_val_int(16));
+        nm_set(evs, "LINE", rt_val_int(32));
+        nm_set(evs, "INSTRUCTION", rt_val_int(64));
+        nm_set(evs, "JUMP", rt_val_int(128));
+        nm_set(evs, "BRANCH_LEFT", rt_val_int(256));
+        nm_set(evs, "BRANCH_RIGHT", rt_val_int(512));
+        nm_set(evs, "STOP_ITERATION", rt_val_int(1024));
+        nm_set(evs, "RAISE", rt_val_int(2048));
+        nm_set(evs, "EXCEPTION_HANDLED", rt_val_int(4096));
+        nm_set(evs, "PY_UNWIND", rt_val_int(8192));
+        nm_set(evs, "PY_THROW", rt_val_int(16384));
+        nm_set(evs, "RERAISE", rt_val_int(32768));
+        nm_set(evs, "C_RETURN", rt_val_int(65536));
+        nm_set(evs, "C_RAISE", rt_val_int(131072));
+        nm_set(evs, "BRANCH", rt_val_int(262144));
+        nm_set(mon, "events", rt_val_obj(evs));
+        nm_set(mon, "DEBUGGER_ID", rt_val_int(0));
+        nm_set(mon, "COVERAGE_ID", rt_val_int(1));
+        nm_set(mon, "PROFILER_ID", rt_val_int(2));
+        nm_set(mon, "OPTIMIZER_ID", rt_val_int(5));
+        nm_set(mon, "DISABLE", rt_val_obj(rt_obj_new(&rt_type_object, sizeof(rt_obj))));
+        nm_set(mon, "MISSING", rt_val_obj(rt_obj_new(&rt_type_object, sizeof(rt_obj))));
+        nm_set(mon, "get_tool", sys_func_val(&sysmonf_get_tool));
+        nm_set(mon, "use_tool_id", sys_func_val(&sysmonf_use_tool_id));
+        nm_set(mon, "clear_tool_id", sys_func_val(&sysmonf_clear_tool_id));
+        nm_set(mon, "free_tool_id", sys_func_val(&sysmonf_free_tool_id));
+        nm_set(mon, "get_events", sys_func_val(&sysmonf_get_events));
+        nm_set(mon, "set_events", sys_func_val(&sysmonf_set_events));
+        nm_set(mon, "get_local_events", sys_func_val(&sysmonf_get_local_events));
+        nm_set(mon, "set_local_events", sys_func_val(&sysmonf_set_local_events));
+        nm_set(mon, "register_callback", sys_func_val(&sysmonf_register_callback));
+        nm_set(mon, "restart_events", sys_func_val(&sysmonf_restart_events));
+        nm_set(m, "monitoring", monv);
+    }
     if (rt_io_std_stream_hook) {
         rt_val s0 = rt_io_std_stream_hook(0);
         rt_val s1 = rt_io_std_stream_hook(1);
