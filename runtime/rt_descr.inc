@@ -13,6 +13,7 @@ typedef struct { rt_obj hdr; rt_val fn; } rt_fnwrap;
 static rt_val property_make(rt_val *a, int64_t n);
 static rt_val classmethod_make(rt_val *a, int64_t n);
 static rt_val staticmethod_make(rt_val *a, int64_t n);
+static _Noreturn void property_fail(const rt_property *p, const rt_class *cls, const char *what, const rt_name *attr);
 
 static rt_field property_fields[] = {
     RT_FIELD("fget", offsetof(rt_property, fget), -1), RT_FIELD("fset", offsetof(rt_property, fset), -1), RT_FIELD("fdel", offsetof(rt_property, fdel), -1) };
@@ -166,11 +167,26 @@ static rt_val fnwrap_init(rt_val *a, int64_t n, int kind, const char *name)
 static rt_val classmethod_init(rt_val *a, int64_t n) { return fnwrap_init(a, n, 2, "classmethod"); }
 static rt_val staticmethod_init(rt_val *a, int64_t n) { return fnwrap_init(a, n, 3, "staticmethod"); }
 
+static rt_val descr_get_builtin(rt_val d, rt_val inst, bool has_inst, rt_class *owner)
+{
+    switch (descr_kind(d)) {
+    case 1: {
+        if (!has_inst) return d;
+        const rt_property *p = (const rt_property *)rt_val_obj_ptr(d);
+        if (rt_val_is_none(p->fget)) property_fail(p, rt_val_obj_ptr(inst)->cls, "getter", NULL);
+        return rt_val_call(p->fget, &inst, 1);
+    }
+    case 2: return rt_bound_new(rt_val_class(owner), ((const rt_fnwrap *)rt_val_obj_ptr(d))->fn);
+    case 3: return ((const rt_fnwrap *)rt_val_obj_ptr(d))->fn;
+    default: return d;
+    }
+}
+
 static rt_val descr_dunder_get(rt_val *a, int64_t n)
 {
     if (n < 2 || n > 3) rt_fail("TypeError", "__get__ expected 1 or 2 arguments");
     rt_class *owner = (n == 3 && rt_val_is_class(a[2])) ? rt_val_class_ptr(a[2]) : (rt_val_is_obj(a[1]) ? rt_val_obj_ptr(a[1])->cls : NULL);
-    return descr_get(a[0], a[1], !rt_val_is_none(a[1]), owner);
+    return descr_get_builtin(a[0], a[1], !rt_val_is_none(a[1]), owner);
 }
 
 static rt_val property_dunder_set(rt_val *a, int64_t n)
@@ -309,17 +325,16 @@ static _Noreturn void property_fail(const rt_property *p, const rt_class *cls, c
 /* d.__get__(inst, owner): `inst` is the instance (has_inst) or a class access; owner is the class of the access */
 rt_val descr_get(rt_val d, rt_val inst, bool has_inst, rt_class *owner)
 {
-    switch (descr_kind(d)) {
-    case 1: {
-        if (!has_inst) return d;
-        const rt_property *p = (const rt_property *)rt_val_obj_ptr(d);
-        if (rt_val_is_none(p->fget)) property_fail(p, rt_val_obj_ptr(inst)->cls, "getter", NULL);
-        return rt_val_call(p->fget, &inst, 1);
+    rt_class *dc = rt_val_obj_ptr(d)->cls;
+    if (dc != &rt_type_property && dc != &rt_type_classmethod && dc != &rt_type_staticmethod) {
+        rt_val get_fn;
+        if (mro_method(dc, rt_wk(RT_WK_GET), &get_fn) &&
+            (!rt_val_is_func(get_fn) || rt_val_func_ptr(get_fn)->fn != descr_dunder_get)) {
+            rt_val args[2] = { has_inst ? inst : rt_val_none(), owner ? rt_val_class(owner) : rt_val_none() };
+            return call_self(get_fn, d, args, 2);
+        }
     }
-    case 2: return rt_bound_new(rt_val_class(owner), ((const rt_fnwrap *)rt_val_obj_ptr(d))->fn);
-    case 3: return ((const rt_fnwrap *)rt_val_obj_ptr(d))->fn;
-    default: return d;
-    }
+    return descr_get_builtin(d, inst, has_inst, owner);
 }
 
 /* `o.name = v` when the class holds a property of that name: calls fset (true), else false */
@@ -327,6 +342,13 @@ static bool descr_set(rt_obj *o, const rt_name *name, rt_val v)
 {
     rt_val d;
     if (!class_find(o->cls, name, &d) || descr_kind(d) != 1) return false;
+    rt_class *dc = rt_val_obj_ptr(d)->cls;
+    if (dc != &rt_type_property) {
+        rt_val set_fn;
+        if (mro_method(dc, rt_wk(RT_WK_SET), &set_fn) &&
+            (!rt_val_is_func(set_fn) || rt_val_func_ptr(set_fn)->fn != property_dunder_set))
+            return false;
+    }
     const rt_property *p = (const rt_property *)rt_val_obj_ptr(d);
     if (rt_val_is_none(p->fset)) property_fail(p, o->cls, "setter", name);
     rt_val args[2];
@@ -341,6 +363,13 @@ static bool descr_del(rt_obj *o, const rt_name *name)
 {
     rt_val d;
     if (!class_find(o->cls, name, &d) || descr_kind(d) != 1) return false;
+    rt_class *dc = rt_val_obj_ptr(d)->cls;
+    if (dc != &rt_type_property) {
+        rt_val del_fn;
+        if (mro_method(dc, rt_wk(RT_WK_DELETE), &del_fn) &&
+            (!rt_val_is_func(del_fn) || rt_val_func_ptr(del_fn)->fn != property_dunder_delete))
+            return false;
+    }
     const rt_property *p = (const rt_property *)rt_val_obj_ptr(d);
     if (rt_val_is_none(p->fdel)) property_fail(p, o->cls, "deleter", name);
     rt_val self = rt_val_obj(o);
