@@ -88,13 +88,7 @@ fn_ast = ast.parse("def build(name, suffix): pass").body[0]
 fn_ast.body = [ast.Return(value=js)]
 mod_ast = ast.parse("")
 mod_ast.body = [fn_ast]
-for node in ast.walk(mod_ast):
-    if hasattr(node, "lineno"):
-        node.lineno = 1
-        node.col_offset = 0
-    if hasattr(node, "end_lineno"):
-        node.end_lineno = 1
-        node.end_col_offset = 0
+ast.fix_missing_locations(mod_ast)
 code_obj = compile(mod_ast, "<joined_expr>", "exec")
 ns = {"_fmt_seg": _fmt_seg}
 exec(code_obj, ns)
@@ -151,5 +145,5 @@ finally:
 print("input:", l1, l2, got_eof, repr(captured_prompt))
 
 
-# 8. math module via dynamic eval/getattr
-print("math_dyn:", eval("getattr(__import__('math'), 'ceil')(1.2)"), eval("getattr(__import__('math'), 'floor')(1.8)"))
+# 8. math module via dynamic exec/getattr
+exec("import math\nprint('math_dyn:', getattr(math, 'ceil')(1.2), getattr(math, 'floor')(1.8))")
