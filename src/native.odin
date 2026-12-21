@@ -66,7 +66,7 @@ NATIVE_MODULES := [?]Native_Module {
 		exports = []string{
 			"abs", "len", "repr", "ord", "chr", "all", "any", "open", "int", "float", "bool", "str", "list", "dict", "tuple", "set", "frozenset", "range", "type", "bytes",
 			"object", "property", "classmethod", "staticmethod", "frozendict", "complex", "super", "slice", "sentinel",
-			"bytearray", "memoryview", "BaseException", "Ellipsis", "NotImplemented",
+			"bytearray", "memoryview", "BaseException", "Ellipsis", "NotImplemented", "input", "__debug__",
 			"eval", "exec", "compile", "__import__",
 		},
 	},
@@ -813,7 +813,7 @@ SYS_NATIVE_ATTRS := [?]string {
 	"settrace", "gettrace", "setprofile", "getprofile", "_settraceallthreads", "_setprofileallthreads",
 	"get_asyncgen_hooks", "set_asyncgen_hooks", "is_finalizing",
 	"meta_path", "path", "path_hooks", "path_importer_cache", "dont_write_bytecode", "pycache_prefix", "_stdlib_dir",
-	"_xoptions", "_framework", "_home", "platlibdir",
+	"_xoptions", "_framework", "_home", "platlibdir", "monitoring",
 }
 
 // The attribute names of the objects sys hands out (sys.implementation.name, sys._getframe().f_locals): known attribute names for a Value receiver.
@@ -825,6 +825,11 @@ SYS_VALUE_ATTRS := [?]string{
 	"fileno", "isatty", "readable", "writable", "seekable", "getvalue", "getbuffer",
 	"reconfigure", "closed", "closefd", "mode", "raw", "buffer", "encoding", "errors",
 	"newlines", "line_buffering", "write_through",
+	"events", "NO_EVENTS", "PY_START", "PY_RESUME", "PY_RETURN", "PY_YIELD", "CALL", "LINE", "INSTRUCTION",
+	"JUMP", "BRANCH_LEFT", "BRANCH_RIGHT", "STOP_ITERATION", "RAISE", "EXCEPTION_HANDLED", "PY_UNWIND",
+	"PY_THROW", "RERAISE", "C_RETURN", "C_RAISE", "BRANCH",
+	"DEBUGGER_ID", "COVERAGE_ID", "PROFILER_ID", "OPTIMIZER_ID", "DISABLE", "MISSING",
+	"get_tool", "use_tool_id", "clear_tool_id", "free_tool_id", "get_events", "set_events", "get_local_events", "set_local_events", "register_callback", "restart_events",
 }
 
 CODE_VALUE_ATTRS := [?]string{
