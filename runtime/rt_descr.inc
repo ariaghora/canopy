@@ -202,7 +202,11 @@ void descr_init(void)
     funcs[0] = rt_val_func(rt_func_new(property_getter, "property.getter", -1, 0, NULL));
     funcs[1] = rt_val_func(rt_func_new(property_setter, "property.setter", -1, 0, NULL));
     funcs[2] = rt_val_func(rt_func_new(property_deleter, "property.deleter", -1, 0, NULL));
-    funcs[3] = rt_val_func(rt_func_new(property_init, "property.__init__", -1, 0, NULL));
+    static const char *const prop_init_pnames[] = { "self", "fget", "fset", "fdel", "doc" };
+    static rt_val prop_init_defaults[4] = { RT_VAL_NONE_INIT, RT_VAL_NONE_INIT, RT_VAL_NONE_INIT, RT_VAL_NONE_INIT };
+    rt_func *prop_init_fn = rt_func_new(property_init, "property.__init__", 5, 4, prop_init_defaults);
+    prop_init_fn->pnames = prop_init_pnames;
+    funcs[3] = rt_val_func(prop_init_fn);
     funcs[4] = rt_val_func(rt_func_new(descr_dunder_get, "property.__get__", -1, 0, NULL));
     funcs[5] = rt_val_func(rt_func_new(property_dunder_set, "property.__set__", -1, 0, NULL));
     funcs[6] = rt_val_func(rt_func_new(property_dunder_delete, "property.__delete__", -1, 0, NULL));
@@ -249,6 +253,29 @@ static rt_val property_make(rt_val *a, int64_t n)
     if (n > 4) rt_fail_fmt("TypeError", "property expected at most 4 arguments, got %lld", (long long)n);
     rt_val v[4];
     for (int64_t i = 0; i < 4; i++) v[i] = i < n ? a[i] : rt_val_none();
+    return rt_property_new(v[0], v[1], v[2], v[3]);
+}
+
+static rt_val property_make_kw(rt_val *a, int64_t n, const char *const *kn, rt_val *kv, int64_t nkw)
+{
+    static const char *const names[4] = { "fget", "fset", "fdel", "doc" };
+    if (n > 4) rt_fail_fmt("TypeError", "property expected at most 4 arguments, got %lld", (long long)n);
+    rt_val v[4] = { rt_val_none(), rt_val_none(), rt_val_none(), rt_val_none() };
+    bool set[4] = { false, false, false, false };
+    for (int64_t i = 0; i < n; i++) {
+        v[i] = a[i];
+        set[i] = true;
+    }
+    for (int64_t j = 0; j < nkw; j++) {
+        int idx = -1;
+        for (int i = 0; i < 4; i++) {
+            if (strcmp(kn[j], names[i]) == 0) { idx = i; break; }
+        }
+        if (idx < 0) rt_fail_fmt("TypeError", "'%s' is an invalid keyword argument for property()", kn[j]);
+        if (set[idx]) rt_fail_fmt("TypeError", "argument for property() given by name ('%s') and position (%d)", kn[j], idx + 1);
+        v[idx] = kv[j];
+        set[idx] = true;
+    }
     return rt_property_new(v[0], v[1], v[2], v[3]);
 }
 

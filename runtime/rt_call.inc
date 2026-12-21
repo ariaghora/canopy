@@ -70,6 +70,7 @@ rt_val call_func_kw(const rt_func *fn, rt_val *pos, int64_t npos, const char *co
 
 static rt_val type_construct_dict(rt_val *a, int64_t n);
 static rt_val type_construct_sentinel_kw(rt_val *a, int64_t n, const char *const *kn, rt_val *kv, int64_t nkw);
+static rt_val property_make_kw(rt_val *a, int64_t n, const char *const *kn, rt_val *kv, int64_t nkw);
 
 rt_val rt_call_kw(rt_val f, rt_val *args, int64_t nargs, const char *const *kn, rt_val *kv, int64_t nkw)
 {
@@ -95,6 +96,7 @@ rt_val rt_call_kw(rt_val f, rt_val *args, int64_t nargs, const char *const *kn, 
         }
         if (c->is_exc && !rt_exc_inited) rt_exc_init();
         if (c == &rt_type_complex) return rt_complex_construct_kw(args, nargs, kn, kv, nkw);
+        if (c == &rt_type_property) return property_make_kw(args, nargs, kn, kv, nkw);
         if (c == &rt_type_sentinel) return type_construct_sentinel_kw(args, nargs, kn, kv, nkw);
         if (c == &rt_type_dict || c == &rt_type_frozendict) {
             rt_val dv = type_construct_dict(args, nargs);
