@@ -74,7 +74,7 @@ def _prepare_oracle(
         it.note = f"the python3 oracle run failed ({reason})"
         return False
     if oracle_key and not exp.limit:
-        hc.oracle_put(cache_root, oracle_key, exp.rc, exp.out, exp.err)
+        hc.oracle_put(cache_root, oracle_key, exp.rc, exp.out, exp.err, path=it.path)
     it.exp_out, it.exp_rc, it.exp_err = exp.out, exp.rc, exp.err
     it.dir = d
     return True

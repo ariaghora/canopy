@@ -411,14 +411,13 @@ def _prune_files_lru(
                 except OSError:
                     pass
                 continue
-            if predicate is not None and not predicate(p):
-                continue
             try:
                 st = p.stat()
             except OSError:
                 continue
             total += st.st_size
-            entries.append((st.st_mtime, st.st_size, p))
+            if predicate is None or predicate(p):
+                entries.append((st.st_mtime, st.st_size, p))
     if total <= max_bytes:
         return
     entries.sort(key=lambda x: x[0])
@@ -696,12 +695,11 @@ _ORACLE_NONDET_RE = re.compile(
 
 
 def is_oracle_cacheable(path: Path, *, is_multi: bool = False) -> bool:
+    if is_multi:
+        # Multi-file tests can emit sibling file paths in ImportError/tracebacks even without referencing
+        # __file__, and there are only ~50 of them (~0.25s wall at -j 8). Always run them live.
+        return False
     try:
-        if is_multi:
-            for p in sorted(path.parent.rglob("*.py")):
-                if _ORACLE_NONDET_RE.search(p.read_text(encoding="utf-8", errors="replace")):
-                    return False
-            return True
         return not bool(_ORACLE_NONDET_RE.search(path.read_text(encoding="utf-8", errors="replace")))
     except OSError:
         return False
@@ -744,8 +742,25 @@ def oracle_get(cache_root: Path | None, key: str) -> tuple[int, bytes, bytes] | 
         return None
 
 
-def oracle_put(cache_root: Path | None, key: str, rc: int, out: bytes, err: bytes) -> None:
+def _output_mentions_path(out: bytes, err: bytes, path: Path | None) -> bool:
+    if path is None:
+        return False
+    resolved = path.resolve()
+    markers = {
+        str(resolved).encode("utf-8", "surrogateescape"),
+        str(resolved.parent).encode("utf-8", "surrogateescape"),
+        str(resolved.parent.parent).encode("utf-8", "surrogateescape"),
+    }
+    for m in markers:
+        if len(m) > 1 and (m in out or m in err):
+            return True
+    return False
+
+
+def oracle_put(cache_root: Path | None, key: str, rc: int, out: bytes, err: bytes, *, path: Path | None = None) -> None:
     if cache_root is None or rc < 0:
+        return
+    if _output_mentions_path(out, err, path):
         return
     bucket = cache_root / "oracle" / key[:2]
     entry = bucket / f"{key}.json"

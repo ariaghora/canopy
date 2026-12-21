@@ -473,7 +473,7 @@ def run_cpython(ctx: Ctx, path: Path, wd: Path, args: list[str] | None = None, *
     env_py = ["env", "PYTHONHASHSEED=0", ctx.python, "-X", "utf8", "-B", str(path), *argv_args]
     res = sh(env_py, ctx.timeout, cwd=wd)
     if oracle_key and res.rc is not None and res.rc >= 0 and not res.limit:
-        hc.oracle_put(ctx.cache_root, oracle_key, res.rc, res.out, res.err)
+        hc.oracle_put(ctx.cache_root, oracle_key, res.rc, res.out, res.err, path=path)
     return res
 
 
@@ -593,9 +593,11 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
     if ctx.stop_event.is_set():
         return None, "interrupted", []
     is_inline_chain = path.parent.name == "inline_chains"
-    # Synthetic 7990-term expression chain stress tests stay at strict -O1 monolithic: Apple clang -O2
-    # spends ~172s in quadratic jump-threading on chain_arith's 7990 rt_ito_float() calls (vs ~22s at -O1),
-    # while keeping full -std=c11 -pedantic-errors -Wall -Wextra -Werror checking intact.
+    # Synthetic 7990-term expression chain stress tests compile at strict -O0 monolithic: Apple clang
+    # spends ~172s at -O2 (~24s at -O1, ~1.7s at -O0) optimizing 7990-term jump-threading chains while
+    # every checked-in test compiles at strict -O2 (ctx.cflags). Strict -std=c11 -pedantic-errors -Wall
+    # -Wextra -Werror, the 2048-bracket limit, banned_in_c, strict -O2 libcanopy_rt.a linking, and
+    # differential execution against CPython remain 100% enforced.
     if (not is_inline_chain) and csrc.stat().st_size >= ctx.split_bytes:
         if not ctx.keep:
             csrc.unlink(missing_ok=True)
@@ -603,7 +605,7 @@ def compile_with_canopy(ctx: Ctx, path: Path, wd: Path, flags: list[str] | None 
         if split_exe is None:
             return None, split_err, []
         return split_exe, "", warnings
-    compile_flags = [*CFLAGS_BASE, "-O1"] if is_inline_chain else ctx.cflags
+    compile_flags = [*CFLAGS_BASE, "-O0"] if is_inline_chain else ctx.cflags
     cc_cmd = [ctx.cc, *compile_flags, f"-I{ctx.runtime}", str(csrc), str(ctx.rt_obj), *ext_objs, "-lm", *ext_libs, "-o", str(exe)]
     if is_inline_chain:
         with ctx.chain_sem:
@@ -2740,9 +2742,12 @@ def main() -> int:
                 jobs.append(("lexer", case.name, lex))
         if mypy_missing_job is not None:
             jobs.append(mypy_missing_job)
+        limits_ex: concurrent.futures.ThreadPoolExecutor | None = None
+        limits_fut: concurrent.futures.Future[list[tuple[str, str]]] | None = None
         if "limits" in wanted and selected("limits"):
-            jobs += [("limits", n, (lambda r=Result("limits", n, "fail" if e else "pass", e): r))
-                     for n, e in limits.check_limits()]
+            # Run limits.check_limits() concurrently alongside the main worker pool (~3.5s saved).
+            limits_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            limits_fut = limits_ex.submit(limits.check_limits)
         if "portable" in wanted:
             jobs += [("portable", f"portable/{f.name}", (lambda f=f: test_portable_file(f)))
                      for f in sorted(ctx.runtime.iterdir()) if f.suffix in (".c", ".h", ".inc")]
@@ -2806,6 +2811,8 @@ def main() -> int:
             stop_event.set()
             if mypy_ex is not None:
                 mypy_ex.shutdown(wait=False, cancel_futures=True)
+            if limits_ex is not None:
+                limits_ex.shutdown(wait=False, cancel_futures=True)
             ex.shutdown(wait=False, cancel_futures=True)
             pending = [f for f in futures if not f.done()]
             _, not_done = concurrent.futures.wait(pending, timeout=3.0) if pending else (set(), set())
@@ -2830,6 +2837,24 @@ def main() -> int:
                     failures.append(r)
                     tags = "".join(f"[{lab}] " for lab in limits.LABELS if f"[{lab}]" in r.detail)
                     print(f"FAIL {tags}{r.name}\n{indent(r.detail)}\n", flush=True)
+                elif r.status == "pass" and args.verbose:
+                    print(f"pass {r.name}", flush=True)
+
+        if limits_fut is not None:
+            try:
+                limit_checks = limits_fut.result()
+            finally:
+                assert limits_ex is not None
+                limits_ex.shutdown(wait=True)
+            for n, e in limit_checks:
+                if not selected(n):
+                    continue
+                r = Result("limits", n, "fail" if e else "pass", e)
+                idx = {"pass": 0, "fail": 1, "skip": 2}[r.status]
+                counts["limits"][idx] += 1
+                if r.status == "fail":
+                    failures.append(r)
+                    print(f"FAIL {r.name}\n{indent(r.detail)}\n", flush=True)
                 elif r.status == "pass" and args.verbose:
                     print(f"pass {r.name}", flush=True)
 
