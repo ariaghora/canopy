@@ -140,8 +140,8 @@ print("sysmon_freed:", sys.monitoring.get_tool(tid))
 # 7. builtins.input with redirected sys.stdin / sys.stdout
 old_in, old_out = sys.stdin, sys.stdout
 try:
-    sys.stdin = io.StringIO("first\r\nsecond\n")
-    sys.stdout = io.StringIO()
+    setattr(sys, "stdin", io.StringIO("first\r\nsecond\n"))
+    setattr(sys, "stdout", io.StringIO())
     l1 = builtins.input("P1:")
     l2 = builtins.input()
     got_eof = False
@@ -151,7 +151,8 @@ try:
         got_eof = True
     captured_prompt = sys.stdout.getvalue()
 finally:
-    sys.stdin, sys.stdout = old_in, old_out
+    setattr(sys, "stdin", old_in)
+    setattr(sys, "stdout", old_out)
 print("input:", l1, l2, got_eof, repr(captured_prompt))
 
 
