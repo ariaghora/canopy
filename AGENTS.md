@@ -4,6 +4,7 @@ Canopy is an ahead-of-time Python-to-C11 compiler written in Odin targeting CPyt
 
 ## Repository layout
 
+<!-- dowel:claim key=agents-tests-layout kind=derived_fact supports=entity-18506a47bae79804,entity-0fe09c170b5697b0,entity-4037801553eca606 -->
 - `src/` — Odin compiler stages (lexer, parser, checker, emitter, module loader, C build driver, runtime unit cache).
 - `runtime/` — ISO C11 runtime library (`rt.h`, `rt.c`, split `rt_*.c`/`.inc` units, and native stdlib cores `rt_core_*.c`/`.inc`). Embedded into the `canopy` binary at build time via `#load_directory("../runtime")`.
 - `tests/` — Unified strict-C11 differential test harness (`run_tests.py`), standalone portability runner (`portable_native.py`), shared bounded persistent cache (`harness_cache.py`), and test suites (`run/`, `dynamic/`, `multi/`, `warnings/`, `codon_gap/`, `reject/`, `runtime_errors/`).
