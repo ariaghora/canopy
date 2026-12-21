@@ -16,6 +16,12 @@
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #if defined(__APPLE__)
 #define CT_RTLD_LOCAL  4
@@ -3216,6 +3222,170 @@ static rt_val ct_fn_buffer_info(rt_val *a, int64_t n)
     return rt_val_tuple(rt_tuple_from(3, res));
 }
 
+#ifdef PATH_MAX
+#define CT_PATH_CAP ((size_t)PATH_MAX + 1u)
+#else
+#define CT_PATH_CAP 4096u
+#endif
+
+static int ct_file_exists(const char *path)
+{
+    if (!path || path[0] == '\0') return 0;
+#if defined(__unix__) || defined(__APPLE__)
+    return access(path, F_OK) == 0;
+#else
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    fclose(fp);
+    return 1;
+#endif
+}
+
+static int ct_get_exe_dir(char *out, size_t out_cap)
+{
+    if (!out || out_cap < 2u) return 0;
+#if defined(__APPLE__)
+    char stack_raw[CT_PATH_CAP];
+    uint32_t sz = (uint32_t)sizeof(stack_raw);
+    char *heap_raw = NULL;
+    const char *raw = stack_raw;
+    if (_NSGetExecutablePath(stack_raw, &sz) != 0) {
+        if (sz == 0u) return 0;
+        heap_raw = (char *)malloc((size_t)sz + 1u);
+        if (!heap_raw) return 0;
+        if (_NSGetExecutablePath(heap_raw, &sz) != 0) {
+            free(heap_raw);
+            return 0;
+        }
+        heap_raw[sz] = '\0';
+        raw = heap_raw;
+    }
+    char resolved_buf[CT_PATH_CAP];
+    const char *use_path = realpath(raw, resolved_buf);
+    if (!use_path) use_path = raw;
+    const char *slash = strrchr(use_path, '/');
+    if (!slash) {
+        free(heap_raw);
+        return 0;
+    }
+    size_t dlen = (slash == use_path) ? 1u : (size_t)(slash - use_path);
+    if (dlen >= out_cap) {
+        free(heap_raw);
+        return 0;
+    }
+    memcpy(out, use_path, dlen);
+    out[dlen] = '\0';
+    free(heap_raw);
+    return 1;
+#elif defined(__linux__)
+    char buf[CT_PATH_CAP];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
+    if (n <= 0) return 0;
+    buf[(size_t)n] = '\0';
+    const char *slash = strrchr(buf, '/');
+    if (!slash) return 0;
+    size_t dlen = (slash == buf) ? 1u : (size_t)(slash - buf);
+    if (dlen >= out_cap) return 0;
+    memcpy(out, buf, dlen);
+    out[dlen] = '\0';
+    return 1;
+#else
+    (void)out;
+    (void)out_cap;
+    return 0;
+#endif
+}
+
+static char *ct_path_join(const char *dir, const char *rel)
+{
+    size_t dlen = strlen(dir);
+    while (dlen > 1u && dir[dlen - 1u] == '/') dlen--;
+    size_t rlen = strlen(rel);
+    int need_sep = (dlen == 1u && dir[0] == '/') ? 0 : 1;
+    char *out = (char *)rt_alloc_atomic(dlen + (size_t)need_sep + rlen + 1u);
+    memcpy(out, dir, dlen);
+    if (need_sep) out[dlen] = '/';
+    memcpy(out + dlen + (size_t)need_sep, rel, rlen + 1u);
+    return out;
+}
+
+static char *ct_path_parent(const char *dir)
+{
+    size_t dlen = strlen(dir);
+    while (dlen > 1u && dir[dlen - 1u] == '/') dlen--;
+    const char *slash = NULL;
+    for (size_t i = dlen; i > 0u; i--) {
+        if (dir[i - 1u] == '/') {
+            slash = dir + (i - 1u);
+            break;
+        }
+    }
+    if (!slash) return ct_path_join(dir, "..");
+    size_t plen = (slash == dir) ? 1u : (size_t)(slash - dir);
+    char *out = (char *)rt_alloc_atomic(plen + 1u);
+    memcpy(out, dir, plen);
+    out[plen] = '\0';
+    return out;
+}
+
+static void *ct_dlopen_with_fallback(const char *path, int mode, const char **out_err)
+{
+    void *h = dlopen(path, mode);
+    if (h) return h;
+    const char *raw_err = dlerror();
+    char *first_err = NULL;
+    if (raw_err) {
+        size_t elen = strlen(raw_err);
+        first_err = (char *)rt_alloc_atomic(elen + 1u);
+        memcpy(first_err, raw_err, elen + 1u);
+    }
+    if (path && path[0] != '\0' && strchr(path, '/') == NULL) {
+        const char *env = getenv("CANOPY_LIB_DIR");
+        if (env && env[0] != '\0') {
+            const char *p = env;
+            while (*p != '\0') {
+                const char *colon = strchr(p, ':');
+                size_t len = colon ? (size_t)(colon - p) : strlen(p);
+                if (len > 0u) {
+                    char *dir = (char *)rt_alloc_atomic(len + 1u);
+                    memcpy(dir, p, len);
+                    dir[len] = '\0';
+                    char *cand = ct_path_join(dir, path);
+                    if (ct_file_exists(cand)) {
+                        h = dlopen(cand, mode);
+                        if (h) return h;
+                        const char *cand_err = dlerror();
+                        if (out_err) *out_err = cand_err ? cand_err : "dlopen failed";
+                        return NULL;
+                    }
+                }
+                if (!colon) break;
+                p = colon + 1;
+            }
+        }
+        char exe_dir_buf[CT_PATH_CAP];
+        if (ct_get_exe_dir(exe_dir_buf, sizeof(exe_dir_buf))) {
+            char *parent = ct_path_parent(exe_dir_buf);
+            const char *exe_dirs[4];
+            exe_dirs[0] = exe_dir_buf;
+            exe_dirs[1] = ct_path_join(exe_dir_buf, "lib");
+            exe_dirs[2] = ct_path_join(parent, "lib");
+            exe_dirs[3] = ct_path_join(parent, "Frameworks");
+            for (size_t i = 0u; i < 4u; i++) {
+                char *cand = ct_path_join(exe_dirs[i], path);
+                if (!ct_file_exists(cand)) continue;
+                h = dlopen(cand, mode);
+                if (h) return h;
+                const char *cand_err = dlerror();
+                if (out_err) *out_err = cand_err ? cand_err : "dlopen failed";
+                return NULL;
+            }
+        }
+    }
+    if (out_err) *out_err = first_err ? first_err : "dlopen failed";
+    return NULL;
+}
+
 static rt_val ct_fn_dlopen(rt_val *a, int64_t n)
 {
     if (n < 1 || n > 2) rt_fail_fmt("TypeError", "dlopen() takes 1 or 2 arguments (%lld given)", (long long)n);
@@ -3225,9 +3395,9 @@ static rt_val ct_fn_dlopen(rt_val *a, int64_t n)
     if (!rt_val_is_none(a[0])) {
         path = ct_extract_cstr_name(a[0], "library name");
     }
-    void *h = dlopen(path, mode);
+    const char *err = NULL;
+    void *h = ct_dlopen_with_fallback(path, mode, &err);
     if (!h) {
-        const char *err = dlerror();
         rt_fail("OSError", err ? err : "dlopen failed");
     }
     return ct_u64_val((uint64_t)(uintptr_t)h);

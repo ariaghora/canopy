@@ -13,6 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 /* ---------- CFFI 1.0 binary ABI (cffi/parse_c_type.h, _cffi_include.h) ---------- */
 
@@ -3126,15 +3132,201 @@ static rt_val cffi_fn_release(rt_val *a, int64_t n)
     return rt_val_none();
 }
 
+/* ---------- Relocatable dynamic-library path resolution ---------- */
+
+#ifdef PATH_MAX
+#define CFFI_PATH_CAP ((size_t)PATH_MAX + 1u)
+#else
+#define CFFI_PATH_CAP 4096u
+#endif
+
+static int cffi_file_exists(const char *path)
+{
+    if (!path || path[0] == '\0') return 0;
+#if defined(__unix__) || defined(__APPLE__)
+    return access(path, F_OK) == 0;
+#else
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    fclose(fp);
+    return 1;
+#endif
+}
+
+static int cffi_get_exe_dir(char *out, size_t out_cap)
+{
+    if (!out || out_cap < 2u) return 0;
+#if defined(__APPLE__)
+    char stack_raw[CFFI_PATH_CAP];
+    uint32_t sz = (uint32_t)sizeof(stack_raw);
+    char *heap_raw = NULL;
+    const char *raw = stack_raw;
+    if (_NSGetExecutablePath(stack_raw, &sz) != 0) {
+        if (sz == 0u) return 0;
+        heap_raw = (char *)malloc((size_t)sz + 1u);
+        if (!heap_raw) return 0;
+        if (_NSGetExecutablePath(heap_raw, &sz) != 0) {
+            free(heap_raw);
+            return 0;
+        }
+        heap_raw[sz] = '\0';
+        raw = heap_raw;
+    }
+    char resolved_buf[CFFI_PATH_CAP];
+    const char *use_path = realpath(raw, resolved_buf);
+    if (!use_path) use_path = raw;
+    const char *slash = strrchr(use_path, '/');
+    if (!slash) {
+        free(heap_raw);
+        return 0;
+    }
+    size_t dlen = (slash == use_path) ? 1u : (size_t)(slash - use_path);
+    if (dlen >= out_cap) {
+        free(heap_raw);
+        return 0;
+    }
+    memcpy(out, use_path, dlen);
+    out[dlen] = '\0';
+    free(heap_raw);
+    return 1;
+#elif defined(__linux__)
+    char buf[CFFI_PATH_CAP];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
+    if (n <= 0) return 0;
+    buf[(size_t)n] = '\0';
+    const char *slash = strrchr(buf, '/');
+    if (!slash) return 0;
+    size_t dlen = (slash == buf) ? 1u : (size_t)(slash - buf);
+    if (dlen >= out_cap) return 0;
+    memcpy(out, buf, dlen);
+    out[dlen] = '\0';
+    return 1;
+#else
+    (void)out;
+    (void)out_cap;
+    return 0;
+#endif
+}
+
+static char *cffi_path_join(const char *dir, const char *rel)
+{
+    size_t dlen = strlen(dir);
+    while (dlen > 1u && dir[dlen - 1u] == '/') dlen--;
+    size_t rlen = strlen(rel);
+    int need_sep = (dlen == 1u && dir[0] == '/') ? 0 : 1;
+    char *out = (char *)rt_alloc_atomic(dlen + (size_t)need_sep + rlen + 1u);
+    memcpy(out, dir, dlen);
+    if (need_sep) out[dlen] = '/';
+    memcpy(out + dlen + (size_t)need_sep, rel, rlen + 1u);
+    return out;
+}
+
+static char *cffi_path_parent(const char *dir)
+{
+    size_t dlen = strlen(dir);
+    while (dlen > 1u && dir[dlen - 1u] == '/') dlen--;
+    const char *slash = NULL;
+    for (size_t i = dlen; i > 0u; i--) {
+        if (dir[i - 1u] == '/') {
+            slash = dir + (i - 1u);
+            break;
+        }
+    }
+    if (!slash) return cffi_path_join(dir, "..");
+    size_t plen = (slash == dir) ? 1u : (size_t)(slash - dir);
+    char *out = (char *)rt_alloc_atomic(plen + 1u);
+    memcpy(out, dir, plen);
+    out[plen] = '\0';
+    return out;
+}
+
+typedef struct cffi_str_list {
+    const char **items;
+    size_t len;
+    size_t cap;
+} cffi_str_list;
+
+static void cffi_str_list_push(cffi_str_list *lst, const char *s)
+{
+    if (!s || s[0] == '\0') return;
+    if (lst->len == lst->cap) {
+        size_t ncap = lst->cap ? lst->cap * 2u : 8u;
+        const char **nitems = (const char **)rt_alloc(ncap * sizeof(const char *));
+        if (lst->len > 0u) memcpy(nitems, lst->items, lst->len * sizeof(const char *));
+        lst->items = nitems;
+        lst->cap = ncap;
+    }
+    lst->items[lst->len++] = s;
+}
+
+static void cffi_collect_search_dirs(cffi_str_list *dirs)
+{
+    const char *env = getenv("CANOPY_LIB_DIR");
+    if (env && env[0] != '\0') {
+        const char *p = env;
+        while (*p != '\0') {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            if (len > 0u) {
+                char *copy = (char *)rt_alloc_atomic(len + 1u);
+                memcpy(copy, p, len);
+                copy[len] = '\0';
+                cffi_str_list_push(dirs, copy);
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    char exe_dir_buf[CFFI_PATH_CAP];
+    if (cffi_get_exe_dir(exe_dir_buf, sizeof(exe_dir_buf))) {
+        size_t elen = strlen(exe_dir_buf);
+        char *exe_dir = (char *)rt_alloc_atomic(elen + 1u);
+        memcpy(exe_dir, exe_dir_buf, elen + 1u);
+        char *parent = cffi_path_parent(exe_dir);
+        cffi_str_list_push(dirs, exe_dir);
+        cffi_str_list_push(dirs, cffi_path_join(exe_dir, "lib"));
+        cffi_str_list_push(dirs, cffi_path_join(parent, "lib"));
+        cffi_str_list_push(dirs, cffi_path_join(parent, "Frameworks"));
+    }
+}
+
+static void *cffi_dlopen_with_fallback(const char *path, int flags, const char **out_err)
+{
+    void *h = dlopen(path, flags);
+    if (h) return h;
+    const char *raw_err = dlerror();
+    char *first_err = NULL;
+    if (raw_err) {
+        size_t elen = strlen(raw_err);
+        first_err = (char *)rt_alloc_atomic(elen + 1u);
+        memcpy(first_err, raw_err, elen + 1u);
+    }
+    if (path && path[0] != '\0' && strchr(path, '/') == NULL) {
+        cffi_str_list dirs = { NULL, 0u, 0u };
+        cffi_collect_search_dirs(&dirs);
+        for (size_t i = 0u; i < dirs.len; i++) {
+            char *cand = cffi_path_join(dirs.items[i], path);
+            if (!cffi_file_exists(cand)) continue;
+            h = dlopen(cand, flags);
+            if (h) return h;
+            const char *cand_err = dlerror();
+            if (out_err) *out_err = cand_err ? cand_err : "dlopen failed";
+            return NULL;
+        }
+    }
+    if (out_err) *out_err = first_err ? first_err : "dlopen failed";
+    return NULL;
+}
+
 static rt_val cffi_fn_load_library(rt_val *a, int64_t n)
 {
     if (n < 1 || n > 2) rt_fail("TypeError", "load_library() takes 1 or 2 arguments");
     int flags = (n == 2) ? (int)cffi_to_i64(a[1]) : 0;
     if ((flags & (CFFI_RTLD_LAZY | CFFI_RTLD_NOW)) == 0) flags |= CFFI_RTLD_LAZY;
     const char *path = rt_val_is_none(a[0]) ? NULL : cffi_str_cstr(a[0], "library path");
-    void *h = dlopen(path, flags);
+    const char *err = NULL;
+    void *h = cffi_dlopen_with_fallback(path, flags, &err);
     if (!h) {
-        const char *err = dlerror();
         rt_fail_fmt("OSError", "cannot load library '%s': %s", path ? path : "<None>", err ? err : "dlopen failed");
     }
     cffi_clib_obj *lib = (cffi_clib_obj *)rt_obj_new(&cffi_clib_class, sizeof(cffi_clib_obj));
@@ -3394,22 +3586,125 @@ static rt_val cffi_fn_init_external_module(rt_val *a, int64_t n)
     return mod;
 }
 
+static void cffi_buf_append(char *buf, size_t cap, size_t *pos, const char *s)
+{
+    if (!s || *pos + 1u >= cap) return;
+    size_t slen = strlen(s);
+    size_t avail = cap - *pos - 1u;
+    if (slen > avail) slen = avail;
+    memcpy(buf + *pos, s, slen);
+    *pos += slen;
+    buf[*pos] = '\0';
+}
+
 rt_val rt_cffi_load_ext(rt_str mod_name, rt_str so_path, rt_str init_sym)
 {
     cffi_init_classes();
-    char *path_c = (char *)rt_alloc((size_t)so_path.len + 1u);
-    char *sym_c = (char *)rt_alloc((size_t)init_sym.len + 1u);
+    char *mod_c = (char *)rt_alloc_atomic((size_t)mod_name.len + 1u);
+    char *path_c = (char *)rt_alloc_atomic((size_t)so_path.len + 1u);
+    char *sym_c = (char *)rt_alloc_atomic((size_t)init_sym.len + 1u);
+    memcpy(mod_c, mod_name.p, (size_t)mod_name.len);
+    mod_c[mod_name.len] = '\0';
     memcpy(path_c, so_path.p, (size_t)so_path.len);
+    path_c[so_path.len] = '\0';
     memcpy(sym_c, init_sym.p, (size_t)init_sym.len);
-    void *h = dlopen(path_c, RTLD_NOW | RTLD_LOCAL);
+    sym_c[init_sym.len] = '\0';
+
+    const char *last_slash = strrchr(path_c, '/');
+    const char *basename = last_slash ? (last_slash + 1) : path_c;
+    const char *last_dot = strrchr(mod_c, '.');
+    const char *leaf = last_dot ? (last_dot + 1) : mod_c;
+
+    const char *cands[4];
+    size_t ncands = 0u;
+    if (last_dot && last_dot > mod_c && basename[0] != '\0') {
+        size_t pkg_len = (size_t)(last_dot - mod_c);
+        size_t blen = strlen(basename);
+        char *pkg_rel = (char *)rt_alloc_atomic(pkg_len + 1u + blen + 1u);
+        for (size_t i = 0u; i < pkg_len; i++) {
+            pkg_rel[i] = (mod_c[i] == '.') ? '/' : mod_c[i];
+        }
+        pkg_rel[pkg_len] = '/';
+        memcpy(pkg_rel + pkg_len + 1u, basename, blen + 1u);
+        cands[ncands++] = pkg_rel;
+    }
+    if (basename[0] != '\0') {
+        cands[ncands++] = basename;
+    }
+    {
+        size_t llen = strlen(leaf);
+        char *leaf_so = (char *)rt_alloc_atomic(llen + 4u);
+        memcpy(leaf_so, leaf, llen);
+        memcpy(leaf_so + llen, ".so", 4u);
+        if (strcmp(leaf_so, basename) != 0) {
+            cands[ncands++] = leaf_so;
+        }
+#if defined(__APPLE__)
+        char *leaf_dylib = (char *)rt_alloc_atomic(llen + 7u);
+        memcpy(leaf_dylib, leaf, llen);
+        memcpy(leaf_dylib + llen, ".dylib", 7u);
+        if (strcmp(leaf_dylib, basename) != 0) {
+            cands[ncands++] = leaf_dylib;
+        }
+#endif
+    }
+
+    cffi_str_list dirs = { NULL, 0u, 0u };
+    cffi_collect_search_dirs(&dirs);
+
+    void *h = NULL;
+    const char *resolved_path = NULL;
+    for (size_t di = 0u; di < dirs.len && !h; di++) {
+        for (size_t ci = 0u; ci < ncands; ci++) {
+            char *cand = cffi_path_join(dirs.items[di], cands[ci]);
+            if (!cffi_file_exists(cand)) continue;
+            h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+            if (!h) {
+                const char *err = dlerror();
+                rt_fail_fmt("ImportError", "cannot load CFFI extension '%s' from '%s': %s", mod_c, cand, err ? err : "dlopen failed");
+            }
+            resolved_path = cand;
+            break;
+        }
+    }
+    if (!h && path_c[0] != '\0' && cffi_file_exists(path_c)) {
+        h = dlopen(path_c, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            const char *err = dlerror();
+            rt_fail_fmt("ImportError", "cannot load CFFI extension '%s' from '%s': %s", mod_c, path_c, err ? err : "dlopen failed");
+        }
+        resolved_path = path_c;
+    }
     if (!h) {
-        const char *err = dlerror();
-        rt_fail_fmt("ImportError", "cannot load CFFI extension '%.*s' from '%s': %s", (int)mod_name.len, mod_name.p, path_c, err ? err : "dlopen failed");
+        const char *expected = (basename[0] != '\0') ? basename : ((ncands > 0u) ? cands[0] : mod_c);
+        size_t total = 128u + strlen(mod_c) + strlen(expected) + strlen(path_c);
+        for (size_t di = 0u; di < dirs.len; di++) total += strlen(dirs.items[di]) + 4u;
+        char *msg = (char *)rt_alloc_atomic(total);
+        msg[0] = '\0';
+        size_t pos = 0u;
+        cffi_buf_append(msg, total, &pos, "cannot find CFFI extension '");
+        cffi_buf_append(msg, total, &pos, mod_c);
+        cffi_buf_append(msg, total, &pos, "' (expected '");
+        cffi_buf_append(msg, total, &pos, expected);
+        cffi_buf_append(msg, total, &pos, "'); searched: ");
+        for (size_t di = 0u; di < dirs.len; di++) {
+            if (di > 0u) cffi_buf_append(msg, total, &pos, ", ");
+            cffi_buf_append(msg, total, &pos, "'");
+            cffi_buf_append(msg, total, &pos, dirs.items[di]);
+            cffi_buf_append(msg, total, &pos, "'");
+        }
+        if (path_c[0] != '\0') {
+            if (dirs.len > 0u) cffi_buf_append(msg, total, &pos, ", ");
+            cffi_buf_append(msg, total, &pos, "build-time '");
+            cffi_buf_append(msg, total, &pos, path_c);
+            cffi_buf_append(msg, total, &pos, "'");
+        }
+        rt_fail("ImportError", msg);
     }
     void *sym = dlsym(h, sym_c);
     if (!sym) {
         const char *err = dlerror();
-        rt_fail_fmt("ImportError", "CFFI extension '%s' does not export '%s': %s", path_c, sym_c, err ? err : "dlsym failed");
+        rt_fail_fmt("ImportError", "CFFI extension '%s' does not export '%s': %s", resolved_path, sym_c, err ? err : "dlsym failed");
     }
     rt_cffi_shim_clear_err();
     cffi_pyobj_shim *(*init_fn)(void) = NULL;
@@ -3418,10 +3713,18 @@ rt_val rt_cffi_load_ext(rt_str mod_name, rt_str so_path, rt_str init_sym)
     if (!res || rt_cffi_shim_has_err()) {
         cffi_shim_decref(res);
         cffi_shim_rethrow();
-        rt_fail_fmt("ImportError", "initialization of CFFI extension '%.*s' failed", (int)mod_name.len, mod_name.p);
+        rt_fail_fmt("ImportError", "initialization of CFFI extension '%s' failed", mod_c);
     }
     rt_val mod = cffi_shim_unbox(res);
     cffi_shim_decref(res);
+    if (rt_val_is_obj(mod)) {
+        rt_str fstr = { resolved_path, (int64_t)strlen(resolved_path) };
+        nm_set(rt_val_obj_ptr(mod), "__file__", rt_val_str(fstr));
+    }
+    {
+        rt_dict *mods = rt_sys_modules();
+        if (mods) rt_dict_set(mods, rt_val_str(mod_name), mod);
+    }
     return mod;
 }
 
