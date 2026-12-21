@@ -302,9 +302,9 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
     rt_val e = exc_blank(c);
     if (nargs > 0) ((struct rt_exc *)rt_val_obj_ptr(e))->args = rt_val_tuple(rt_tuple_from(nargs, args));
     if (rt_class_is_subclass(c, &rt_exc_ImportError)) {
-        rt_raw_setattr(e, rt_name_c("name"), rt_val_none());
-        rt_raw_setattr(e, rt_name_c("path"), rt_val_none());
-        rt_raw_setattr(e, rt_name_c("msg"), nargs == 1 ? args[0] : rt_val_none());
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("name"), rt_val_none());
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("path"), rt_val_none());
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("msg"), nargs == 1 ? args[0] : rt_val_none());
     }
     if (rt_class_is_subclass(c, &rt_exc_NameError)) {
         rt_val nm = rt_val_none();
@@ -318,7 +318,7 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
                 if (q2 && q2 > q1) nm = rt_val_str(make_str(q1, (size_t)(q2 - q1)));
             }
         }
-        rt_raw_setattr(e, rt_name_c("name"), nm);
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("name"), nm);
     }
     if (rt_class_is_subclass(c, &rt_exc_AttributeError)) {
         rt_val nm = rt_val_none();
@@ -345,8 +345,8 @@ rt_val exc_new_instance(rt_class *c, rt_val *args, int64_t nargs)      /* the al
                 }
             }
         }
-        rt_raw_setattr(e, rt_name_c("name"), nm);
-        rt_raw_setattr(e, rt_name_c("obj"), obj);
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("name"), nm);
+        rt_obj_extra_put(rt_val_obj_ptr(e), rt_name_c("obj"), obj);
     }
     return e;
 }
