@@ -745,14 +745,14 @@ def oracle_get(cache_root: Path | None, key: str) -> tuple[int, bytes, bytes] | 
 def _output_mentions_path(out: bytes, err: bytes, path: Path | None) -> bool:
     if path is None:
         return False
-    resolved = path.resolve()
-    markers = {
-        str(resolved).encode("utf-8", "surrogateescape"),
-        str(resolved.parent).encode("utf-8", "surrogateescape"),
-        str(resolved.parent.parent).encode("utf-8", "surrogateescape"),
-    }
+    markers: set[bytes] = set()
+    for p in (path, path.resolve()):
+        for anc in (p, p.parent, p.parent.parent):
+            s = str(anc)
+            if len(s) > 1:
+                markers.add(s.encode("utf-8", "surrogateescape"))
     for m in markers:
-        if len(m) > 1 and (m in out or m in err):
+        if m in out or m in err:
             return True
     return False
 
