@@ -6,7 +6,7 @@ Canopy is an ahead-of-time Python-to-C11 compiler written in Odin targeting CPyt
 
 - `src/` — Odin compiler stages (lexer, parser, checker, emitter, module loader, C build driver, runtime unit cache).
 - `runtime/` — ISO C11 runtime library (`rt.h`, `rt.c`, split `rt_*.c`/`.inc` units, and native stdlib cores `rt_core_*.c`/`.inc`). Embedded into the `canopy` binary at build time via `#load_directory("../runtime")`.
-- `tests/` — Differential test harness (`run_tests.py`), strict C11 portability checker (`portable_native.py`), and test suites (`run/`, `dynamic/`, `multi/`, `warnings/`, `codon_gap/`, `reject/`, `runtime_errors/`).
+- `tests/` — Unified strict-C11 differential test harness (`run_tests.py`), standalone portability runner (`portable_native.py`), shared bounded persistent cache (`harness_cache.py`), and test suites (`run/`, `dynamic/`, `multi/`, `warnings/`, `codon_gap/`, `reject/`, `runtime_errors/`).
 - `bench/` — Benchmark programs and comparison scripts (`compare.py`).
 - `tools/` — Runtime table generators (`gen_attr_names.py`, `gen_codec_tables.py`, `gen_dirnames.py`, `gen_opcode_tables.py`, `gen_unicode_tables.py`, `gen_unicodedata_tables.py`) and resource-limited runner (`run_limited.py`).
 - `docs/` — Architecture and compiler contract (`DESIGN.md`) and gap register (`GAPS.md`).
@@ -25,12 +25,14 @@ sh install.sh
 python3 tests/run_tests.py -k <substr>
 python3 tests/run_tests.py --only run -k <substr>
 
-# Run the full differential test suite against python3
-python3 tests/run_tests.py
+# Run the full strict-C11 (-O2 + per-TU rt_*.c) differential test suite against python3
+# Uses bounded persistent caches by default (<= 512 MiB); pass --no-cache for a cold run
+python3 tests/run_tests.py --require-mypy -j 8
+python3 tests/run_tests.py --require-mypy --no-cache -j 8
 
-# Run strict ISO C11 portability checks (-std=c11 -pedantic-errors -Wall -Wextra -Werror -O2)
-python3 tests/portable_native.py
-python3 tests/portable_native.py -k <substr>
+# Standalone portability runner (for alternate C compilers via --cc or cross-platform checks)
+python3 tests/portable_native.py -j 8
+python3 tests/portable_native.py --cc gcc -k <substr>
 ```
 
 Because `canopy` embeds `runtime/` at build time, rebuild `canopy` after editing files in `runtime/` (or set `CANOPY_RUNTIME=runtime` while iterating locally).
