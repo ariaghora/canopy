@@ -26,3 +26,14 @@ print(pr.ffi.sizeof("Color"), pr.ffi.sizeof("Vector2"), pr.ffi.sizeof("Matrix"))
 print(pr.ffi.typeof(c))
 print(vector2_add(Vector2(1.0, 1.0), Vector2(2.0, 2.0)).x)
 print(color_to_int(WHITE), get_color(0x00FF00FF).g)
+
+
+def check_breakout_helpers() -> None:
+    print(pr.KEY_LEFT, pr.KEY_RIGHT, pr.KEY_A, pr.KEY_D, pr.KEY_SPACE)
+    faded = pr.fade(pr.RED, 0.5)
+    print(faded.r, faded.g, faded.b, faded.a)
+    pr.set_random_seed(42)
+    print(pr.get_random_value(-200, 200), pr.get_random_value(-260, 60))
+
+
+check_breakout_helpers()
