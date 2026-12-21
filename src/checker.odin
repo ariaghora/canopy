@@ -8163,7 +8163,7 @@ ck_is_loadable_dunder :: proc(name: u32) -> bool {
 		text == "__forward_value__" || text == "__forward_is_argument__" || text == "__forward_is_class__" ||
 		text == "__forward_module__" || text == "__no_type_check__" || text == "__override__" ||
 		text == "__code__" || text == "__callback__" || text == "__await__" || text == "__aiter__" || text == "__anext__" ||
-		text == "__package__" || text == "__loader__" || text == "__spec__" ||
+		text == "__file__" || text == "__package__" || text == "__loader__" || text == "__spec__" ||
 		text == "__displayhook__" || text == "__excepthook__" || text == "__stdin__" || text == "__stdout__" || text == "__stderr__"
 }
 
