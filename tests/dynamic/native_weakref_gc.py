@@ -18,10 +18,10 @@ cb_events = []
 
 def make_pair():
     a = Box(10)
-    r_cb = weakref.ref(a, lambda w: cb_events.append((w() is None, getattr(w, "__callback__") is None)))
+    r_cb = weakref.ref(a, lambda w: cb_events.append((w() is None, w.__callback__ is None)))
     r_plain = weakref.ref(a)
     h = hash(r_cb)
-    alive_eq = (r_cb == r_plain, r_cb != r_plain, r_cb() is a, getattr(r_cb, "__callback__") is not None)
+    alive_eq = (r_cb == r_plain, r_cb != r_plain, r_cb() is a, r_cb.__callback__ is not None)
     return r_cb, r_plain, h, alive_eq
 
 
@@ -29,7 +29,7 @@ r_cb, r_plain, saved_h, alive_eq = make_pair()
 print("alive:", alive_eq)
 gc.collect()
 gc.collect()
-print("dead:", r_cb() is None, r_plain() is None, getattr(r_cb, "__callback__") is None, cb_events)
+print("dead:", r_cb() is None, r_plain() is None, r_cb.__callback__ is None, cb_events)
 print("dead_hash_cached:", hash(r_cb) == saved_h)
 try:
     hash(r_plain)
