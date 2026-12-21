@@ -28,15 +28,17 @@ print("buf:", repr(buf.getvalue()))
 
 # Test lost sys.stdout -> RuntimeError
 old_stdout = sys.stdout
+lost_err = ""
 try:
     setattr(sys_mod, "stdout", None)
     try:
         sys.displayhook(1)
-        print("lost_stdout: UNEXPECTED_OK")
+        lost_err = "UNEXPECTED_OK"
     except RuntimeError as e:
-        print("lost_stdout:", type(e).__name__, str(e))
+        lost_err = type(e).__name__ + " " + str(e)
 finally:
     setattr(sys_mod, "stdout", old_stdout)
+print("lost_stdout:", lost_err)
 
 # Test wrong argument counts
 for args in [(), (1, 2)]:
