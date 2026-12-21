@@ -1092,9 +1092,6 @@ CK_MIX_NUMERIC_JOIN :: true
 CK_POW_EXTENDED_NONNEG :: true
 // A `for` range variable that is provably >= 0 and not reassigned in the body counts as a proof.
 CK_POW_RANGE_VAR_NONNEG :: true
-// Accept every `**` that involves a float or Num operand (a negative base with a fractional exponent is
-// complex in Python and cannot be matched, so the default rejects what DESIGN.md rejects).
-CK_POW_FLOAT_ANY :: false
 
 // Rounds before the last one are lenient: a numeric value stored into an INFERRED variable is accepted whatever its
 // tags, because the types computed so far may be stale (a declared slot that a later statement widens still looks
@@ -5026,43 +5023,19 @@ ck_pow_type :: proc(lt, rt: Type_Id, lhs, rhs: u32, pos: u32) -> Type_Id {
 		}
 		return type_num(result)
 	}
-	if !CK_POW_FLOAT_ANY {
-		base_ok := false
-		if base_const, base_is_float, base_int, base_float := ck_pow_const(lhs); base_const {
-			base_ok = base_int >= 0 if !base_is_float else base_float >= 0
-		}
-		exponent_ok := false
-		if exp_const, exp_is_float, _, exp_float := ck_pow_const(rhs); exp_const {
-			exponent_ok = !exp_is_float || math.floor(exp_float) == exp_float
-		}
-		if !base_ok && !exponent_ok {
-			if ld_pos_is_lib_or_tp(pos) {
-				return TY_VALUE
-			}
-			return ck_unsupported(pos, "** with a float operand needs a non-negative literal base or a constant whole-number exponent (a negative base with a fractional exponent is a complex number in Python)")
-		}
+	base_ok := false
+	if base_const, base_is_float, base_int, base_float := ck_pow_const(lhs); base_const {
+		base_ok = base_int >= 0 if !base_is_float else base_float >= 0
+	}
+	exponent_ok := false
+	if exp_const, exp_is_float, _, exp_float := ck_pow_const(rhs); exp_const {
+		exponent_ok = !exp_is_float || math.floor(exp_float) == exp_float
+	}
+	if !base_ok && !exponent_ok {
+		// Negative real base with fractional float exponent promotes to complex at run time.
+		return TY_VALUE
 	}
 	return type_num(result)
-}
-// `a ** b` with a Value operand: the static types do not tell whether the run-time tags make a complex result (a
-// negative base with a fractional float exponent: Python returns a complex number, canopy has none). The proofs are the
-// ones of the static float `**` rule, plus an exponent that cannot be a float at all (int, bool or a Num without the
-// float tag: the result is then an int or a float, never complex), and a base that is `abs(...)` or `len(...)`.
-ck_dyn_pow_ok :: proc(rt: Type_Id, lhs, rhs: u32) -> bool {
-	if ck_is_index(rt) {
-		return true
-	}
-	if exp_const, exp_is_float, _, exp_float := ck_pow_const(rhs); exp_const && (!exp_is_float || math.floor(exp_float) == exp_float) {
-		return true
-	}
-	if base_const, base_is_float, base_int, base_float := ck_pow_const(lhs); base_const {
-		return base_int >= 0 if !base_is_float else base_float >= 0
-	}
-	base := nodes[lhs]
-	if base.kind == .Call && (base.builtin == .Abs || base.builtin == .Len) {
-		return true
-	}
-	return ck_nonneg_expr(lhs)
 }
 
 // A binary operation with a Value or container operand: dynamic at run time (rt_val_<op>).
@@ -5123,9 +5096,6 @@ ck_binary_type :: proc(op: Op, lt, rt: Type_Id, lhs, rhs: u32, pos: u32) -> Type
 		}
 	}
 	if ck_is_dyn(lt) || ck_is_dyn(rt) {
-		if op == .Pow && (lt == TY_VALUE || rt == TY_VALUE) && lt != TY_COMPLEX && rt != TY_COMPLEX && !ck_dyn_pow_ok(rt, lhs, rhs) && !ld_pos_is_lib_or_tp(pos) {
-			return ck_unsupported(pos, "** with a Value operand needs a non-negative literal base, an int exponent or a constant whole-number exponent (a negative base with a fractional float exponent is a complex number in Python)")
-		}
 		return ck_dyn_binary(op, lt, rt, pos)
 	}
 	am := ck_mask(lt)

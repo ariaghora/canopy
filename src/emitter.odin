@@ -3367,7 +3367,7 @@ em_dyn_binop :: proc(op: Op, l: string, lt: Type_Id, r: string, rt: Type_Id, res
 	case .Mat_Mul:
 		fn = "rt_val_matmul"
 	case .Pow:
-		fn = "rt_val_pow"
+		fn = "rt_val_pow_cx"
 	case .Shl:
 		fn = "rt_val_shl"
 	case .Shr:

@@ -575,3 +575,15 @@ static const rt_complex_ops_t cx_ops_table = {
     cx_repr_sb,
     cx_call_method,
 };
+
+rt_val rt_val_pow_cx(rt_val a, rt_val b)
+{
+    if (!rt_complex_ops) rt_complex_ops = &cx_ops_table;
+    return rt_val_pow(a, b);
+}
+
+rt_val rt_f3_pow_cx(rt_val *a, int64_t n)
+{
+    if (!rt_complex_ops) rt_complex_ops = &cx_ops_table;
+    return rt_f3_pow(a, n);
+}

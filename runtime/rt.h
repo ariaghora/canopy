@@ -1526,6 +1526,8 @@ rt_val rt_val_min2(rt_val a, rt_val b);  rt_val rt_val_max2(rt_val a, rt_val b);
 rt_val rt_val_to_list(rt_val iterable);  rt_val rt_val_to_tuple(rt_val iterable);   /* list(x), tuple(x): results are list / tuple values */
 rt_val rt_val_to_int(rt_val a);  rt_val rt_val_to_float(rt_val a);       /* int(x), float(x) for int/float/bool/ASCII str */
 rt_val rt_val_complex(double re, double im);                             /* complex(re, im) */
+rt_val rt_val_pow_cx(rt_val a, rt_val b);                                /* a ** b with real-to-complex promotion (links rt_complex) */
+rt_val rt_f3_pow_cx(rt_val *a, int64_t n);                               /* pow(a, b[, c]) with real-to-complex promotion */
 rt_float rt_complex_real(rt_val v);  rt_float rt_complex_imag(rt_val v); /* z.real, z.imag */
 rt_float rt_complex_abs(rt_val v);                                       /* abs(z) */
 rt_val rt_complex_construct(rt_val *a, int64_t n);                       /* complex(*args) */
