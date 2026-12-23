@@ -6327,7 +6327,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 					st.in_doc_copy_fn = true
 				} else if strings.has_suffix(fp, "typing.py") && strings.has_suffix(ft, "__init__") {
 					st.in_doc_copy_fn = true
-				} else if strings.has_suffix(fp, "reprlib.py") && (ft == "decorating_function" || ft == "recursive_repr") {
+				} else if strings.has_suffix(fp, "reprlib.py") && (strings.has_suffix(ft, "decorating_function") || ft == "recursive_repr") {
 					st.in_doc_copy_fn = true
 				}
 			} else if strings.contains(fp, "site-packages") && (strings.has_suffix(fp, "cffi/model.py") || strings.has_suffix(fp, "cffi\\model.py")) && ft == "global_cache" {
