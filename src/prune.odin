@@ -130,6 +130,7 @@ Prune_Log :: struct {
 	io_wrappers:            bool,
 	live_globals_all:       bool,
 	sys_modules_dyn:        bool,
+	warning_exports:        bool,
 }
 
 Prune_State :: struct {
@@ -190,6 +191,7 @@ Prune_State :: struct {
 	mod_opaque_propagated:  []bool,
 	rc_alias_syms:          map[u32]bool, // global aliases of `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable`)
 	gm_alias_syms:          map[u32]bool, // global aliases of `inspect.getmembers` / `getmembers_static`
+	warning_exports_marked: bool,
 	const_str_lists:        map[u32]u32,  // module-level constant list/tuple of Str_Lit global sym -> list_ref of items
 	const_str_globals:      map[u32]u32,  // module-level single-assigned `G = "lit"` (glob==0) sym -> Str_Lit interned id
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
@@ -2328,7 +2330,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				if pr_is_numeric_no_dunder(nd.a) && pr_is_numeric_no_dunder(nd.b) {
 					return true
 				}
-				if nd.op == .Add && nd.type != TY_INVALID && (types[nd.type].kind == .Str || types[nd.type].kind == .Tuple) {
+				if nd.op == .Add && nd.type != TY_INVALID && (types[nd.type].kind == .Str || types[nd.type].kind == .Tuple || types[nd.type].kind == .List) {
 					return true
 				}
 				return false
@@ -2372,7 +2374,24 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 			return true
 		case .Attribute:
-			return nd.d == ATTR_MODULE_CONST || nd.d == ATTR_SYS_ARGV
+			if nd.d == ATTR_MODULE_CONST || nd.d == ATTR_SYS_ARGV {
+				return true
+			}
+			// Reading an attribute on a native module inside CPython Lib (e.g. `_ast.AST`, `_operator.add`)
+			// or a bound method on a freshly constructed pure frozenset/set/dict/list/tuple (`frozenset(kwlist).__contains__`).
+			if source_is_combined && ld_in_lib(path_at(nd.pos)) {
+				if _, mkind := pr_resolve_mod_idx(st, nd.a, nd.pos); mkind == .Native_Mod {
+					return true
+				}
+			}
+			if nodes[nd.a].kind == .Call && (nodes[nd.a].builtin == .Frozenset || nodes[nd.a].builtin == .Set ||
+			   nodes[nd.a].builtin == .Dict || nodes[nd.a].builtin == .List || nodes[nd.a].builtin == .Tuple) &&
+			   pr_is_pure_top_expr(st, nd.a, enc_mi, is_nt) {
+				if intern_get(nd.b) == "__contains__" || intern_get(nd.b) == "get" {
+					return true
+				}
+			}
+			return false
 		case .Call:
 			args := list_get(nd.b)
 			#partial switch nd.builtin {
@@ -2472,6 +2491,12 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			case .Type:
 				return nd.c == 0 && len(args) == 1 && pr_is_pure_top_expr(st, args[0], enc_mi, is_nt)
 			case .None:
+				// Lazy module object handle (`__canopy_getmod_N()`) has no side effects when deferred.
+				if nd.c == 0 && len(args) == 0 && nodes[nd.a].kind == .Name {
+					if _, is_gm := pr_parse_getmod_idx(intern_get(nodes[nd.a].a)); is_gm {
+						return true
+					}
+				}
 				if lib_p, lib_n, is_lib := pr_call_lib_fn_info(st, nd); is_lib {
 					if (strings.has_suffix(lib_p, "re/__init__.py") || strings.has_suffix(lib_p, "re\\__init__.py")) && lib_n == "compile" {
 						if nd.c == 0 && (len(args) == 1 || len(args) == 2) && nodes[args[0]].kind == .Str_Lit {
@@ -2711,6 +2736,10 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			case .Pass, .Import, .Import_From, .Func_Def, .Class_Def:
 				continue
 			case .Expr_Stmt:
+				#partial switch nodes[nd.a].kind {
+				case .Str_Lit, .Int_Lit, .Float_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
+					continue
+				}
 				// `__canopy_mkmod(...)` registers module in sys.modules (pure unless sys.modules is observed).
 				cn := nodes[nd.a]
 				if cn.kind == .Call && (cn.builtin == .Mod_New || (nodes[cn.a].kind == .Name && intern_get(nodes[cn.a].a) == "__canopy_mkmod")) {
@@ -2728,6 +2757,49 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 					return false
 				}
 				if !pr_block_is_pure_init(st, list_get(nd.b), enc_mi) || !pr_block_is_pure_init(st, list_get(nd.c), enc_mi) {
+					return false
+				}
+				continue
+			case .Try:
+				// `try: <pure or ImportError-only> except ImportError: <pure>` (standard C-accelerator fallback).
+				catches_imp := false
+				handlers_pure := true
+				for h in list_get(nd.b) {
+					hn := nodes[h]
+					if hn.a == 0 {
+						catches_imp = true
+					} else if nodes[hn.a].kind == .Name {
+						et := pr_display_text(nodes[hn.a].a)
+						if et == "ImportError" || et == "ModuleNotFoundError" || et == "Exception" {
+							catches_imp = true
+						}
+					}
+					if !pr_block_is_pure_init(st, list_get(hn.c), enc_mi) {
+						handlers_pure = false
+						break
+					}
+				}
+				if !handlers_pure || !pr_block_is_pure_init(st, list_get(nd.c), enc_mi) || !pr_block_is_pure_init(st, list_get(nd.d), enc_mi) {
+					return false
+				}
+				try_ok := true
+				for ts in list_get(nd.a) {
+					if pr_block_is_pure_init(st, []u32{ts}, enc_mi) {
+						continue
+					}
+					// Allow `raise ImportError(...)` inside a try that catches ImportError.
+					tnd := nodes[ts]
+					if catches_imp && tnd.kind == .Raise && tnd.a != 0 && nodes[tnd.a].kind == .Call &&
+					   nodes[nodes[tnd.a].a].kind == .Name {
+						et := pr_display_text(nodes[nodes[tnd.a].a].a)
+						if et == "ImportError" || et == "ModuleNotFoundError" {
+							continue
+						}
+					}
+					try_ok = false
+					break
+				}
+				if !try_ok {
 					return false
 				}
 				continue
@@ -2989,6 +3061,30 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 
 	// Index single-assigned module-level globals with exact module target (`mod_sym_to_mi`)
 	// and native CFFI ext/lib/ffi objects (`native_opaque_syms`) for sound receiver scoping.
+	name_to_glob_sym := make(map[u32]u32, 256, context.temp_allocator)
+	for sym, sid in symbols {
+		if sym.kind == .Global {
+			name_to_glob_sym[sym.name] = u32(sid)
+		}
+	}
+	mod_only_cffi_dyn :: proc(mi: int) -> bool {
+		if mi < 0 || mi >= len(ld_modules) {
+			return false
+		}
+		rec := ld_modules[mi]
+		if !rec.has_dyn_attrs {
+			return true
+		}
+		if mi in ld_globals_mods || rec.self_replaced || len(rec.dyn_star_from) == 0 {
+			return false
+		}
+		for ds in rec.dyn_star_from {
+			if ds < 0 || ds >= len(ld_modules) || !strings.has_suffix(ld_modules[ds].path, "#lib") {
+				return false
+			}
+		}
+		return true
+	}
 	assign_cnt_mod := make(map[u32]int, 128, context.temp_allocator)
 	for ni in 1 ..< len(nodes) {
 		nd := nodes[ni]
@@ -3012,22 +3108,22 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		return rn.kind == .Call && nodes[rn.a].kind == .Attribute && intern_get(nodes[rn.a].b) == "_load_ext" &&
 		       nodes[nodes[rn.a].a].kind == .Name && strings.contains(intern_get(nodes[nodes[rn.a].a].a), "_cffi_cb")
 	}
-	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, block: []u32) -> bool {
+	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, n2g: map[u32]u32, block: []u32) -> bool {
 		changed := false
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .If {
-				if scan_scoped_sym_defs(st, acnt, list_get(nd.b)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, list_get(nd.c)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.b)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.c)) { changed = true }
 				continue
 			}
 			if nd.kind == .Try {
-				if scan_scoped_sym_defs(st, acnt, list_get(nd.a)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.a)) { changed = true }
 				for h in list_get(nd.b) {
-					if scan_scoped_sym_defs(st, acnt, list_get(nodes[h].c)) { changed = true }
+					if scan_scoped_sym_defs(st, acnt, n2g, list_get(nodes[h].c)) { changed = true }
 				}
-				if scan_scoped_sym_defs(st, acnt, list_get(nd.c)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, list_get(nd.d)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.c)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.d)) { changed = true }
 				continue
 			}
 			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
@@ -3056,20 +3152,30 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				} else if rhs.kind == .Name && rhs.b != 0 && st.native_opaque_syms[rhs.b] {
 					st.native_opaque_syms[gsym] = true
 					changed = true
+				} else if rhs.kind == .Attribute {
+					// Re-export `from mod import rl` lowered to `sys.modules["mod"].rl` where `mod.rl` is a native CFFI object.
+					if r_mi, r_kind := pr_resolve_mod_idx(st, rhs.a, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi) {
+						if ren, has_ren := ld_modules[r_mi].rename[rhs.b]; has_ren {
+							if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
+								st.native_opaque_syms[gsym] = true
+								changed = true
+							}
+						}
+					}
 				}
 			}
 		}
 		return changed
 	}
 	for _ in 0 ..< 6 {
-		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, stmts)
+		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, stmts)
 		for ii in 0 ..< len(ck_insts) {
 			if !st.inst_orig_used[ii] {
 				continue
 			}
 			fn := nodes[ck_insts[ii].node]
 			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-				if scan_scoped_sym_defs(st, assign_cnt_mod, list_get(fn.c)) {
+				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, list_get(fn.c)) {
 					any_c = true
 				}
 			}
@@ -3242,6 +3348,34 @@ pr_mark_mod_opaque :: proc(st: ^Prune_State, mi: int) {
 	}
 }
 
+// Marks Warning-subclass exports in loaded modules for `_py_warnings._getcategory(category)`
+// without marking unrelated stdlib/third-party modules opaque.
+pr_mark_warning_exports :: proc(st: ^Prune_State) {
+	if st.warning_exports_marked {
+		return
+	}
+	if st.log != nil {
+		st.log.warning_exports = true
+		return
+	}
+	st.warning_exports_marked = true
+	for &mo in st.mod_objs {
+		if mo.opaque {
+			continue
+		}
+		for &e in mo.entries {
+			if e.live {
+				continue
+			}
+			kn := intern_get(e.key_name)
+			if strings.contains(kn, "Warning") {
+				pr_mark_global_attr(st, e.key_name)
+			}
+		}
+	}
+	st.changed = true
+}
+
 pr_mark_mod_prefix_opaque :: proc(st: ^Prune_State, pfx: string) {
 	if st.log != nil {
 		append(&st.log.mod_prefix_opaque, pfx)
@@ -3345,6 +3479,10 @@ pr_note_mod_reflection :: proc(st: ^Prune_State, obj: u32, pos: u32) {
 			}
 			if strings.has_suffix(p, "enum.py") {
 				pr_mark_enum_mods_opaque(st)
+				return
+			}
+			if strings.has_suffix(p, "_py_warnings.py") {
+				pr_mark_warning_exports(st)
 				return
 			}
 			if strings.has_suffix(p, "encodings/__init__.py") || strings.has_suffix(p, "encodings\\__init__.py") {
@@ -5501,6 +5639,9 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		}
 		if lg.sys_modules_dyn {
 			pr_mark_sys_modules_dyn(st)
+		}
+		if lg.warning_exports {
+			pr_mark_warning_exports(st)
 		}
 		for ii in lg.insts {
 			pr_mark_inst(st, ii)
