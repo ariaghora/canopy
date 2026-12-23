@@ -7286,6 +7286,16 @@ ld_emit_mod_objs :: proc(out: ^[dynamic]u32) {
 				if nm == u32(Name_Id.Dunder_Name) || (nm in rec.native_absent && !rec.defined[nm]) || nm in rec.non_value_exports {
 					continue
 				}
+				nm_txt := intern_get(nm)
+				if strings.has_prefix(nm_txt, "__canopy_fn") ||
+				   strings.has_prefix(nm_txt, "__canopy_cbody") ||
+				   strings.has_prefix(nm_txt, "__canopy_cdef") ||
+				   strings.has_prefix(nm_txt, "__canopy_deco") ||
+				   strings.has_prefix(nm_txt, "__canopy_bases") ||
+				   strings.has_prefix(nm_txt, "__canopy_prep") ||
+				   strings.has_prefix(nm_txt, "__canopy_dc") {
+					continue
+				}
 				exp, found := rec.exports[nm]
 				if !found || exp.mangled == 0 {
 					continue
