@@ -3152,13 +3152,28 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				} else if rhs.kind == .Name && rhs.b != 0 && st.native_opaque_syms[rhs.b] {
 					st.native_opaque_syms[gsym] = true
 					changed = true
-				} else if rhs.kind == .Attribute {
-					// Re-export `from mod import rl` lowered to `sys.modules["mod"].rl` where `mod.rl` is a native CFFI object.
-					if r_mi, r_kind := pr_resolve_mod_idx(st, rhs.a, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi) {
-						if ren, has_ren := ld_modules[r_mi].rename[rhs.b]; has_ren {
-							if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
-								st.native_opaque_syms[gsym] = true
-								changed = true
+				} else {
+					// Re-export `from mod import rl` lowered to `sys.modules["mod"].rl` or `getattr(sys.modules["mod"], "rl")`
+					// where `mod.rl` is a native CFFI object.
+					recv_n: u32 = 0
+					attr_id: u32 = 0
+					if rhs.kind == .Attribute {
+						recv_n = rhs.a
+						attr_id = rhs.b
+					} else if rhs.kind == .Call && rhs.builtin == .Getattr {
+						gargs := list_get(rhs.b)
+						if len(gargs) >= 2 && nodes[gargs[1]].kind == .Str_Lit {
+							recv_n = gargs[0]
+							attr_id = nodes[gargs[1]].a
+						}
+					}
+					if recv_n != 0 && attr_id != 0 {
+						if r_mi, r_kind := pr_resolve_mod_idx(st, recv_n, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi) {
+							if ren, has_ren := ld_modules[r_mi].rename[attr_id]; has_ren {
+								if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
+									st.native_opaque_syms[gsym] = true
+									changed = true
+								}
 							}
 						}
 					}
