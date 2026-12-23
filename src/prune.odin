@@ -87,6 +87,7 @@ Prune_Mod_Obj :: struct {
 	mod_idx:    int,
 	if_node:    u32,
 	opaque:     bool,
+	escaped:    bool, // true if module object itself escapes to an arbitrary reader (beyond write-only __dict__ / sync_mod_obj / targeted mod.attr)
 	entries:    [dynamic]Prune_Mod_Entry,
 	skip_stmts: map[int]bool,
 }
@@ -117,6 +118,8 @@ Prune_Log :: struct {
 	deferred_syms:          [dynamic]u32,
 	slot_tmpls:             [dynamic]int,
 	mod_opaque:             [dynamic]int,
+	mod_escaped:            [dynamic]int,
+	mod_attrs:              [dynamic]Prune_Cls_Attr,
 	mod_init_demanded:      [dynamic]int,
 	mod_prefix_opaque:      [dynamic]string,
 	all_reflection:         bool,
@@ -144,6 +147,7 @@ Prune_State :: struct {
 	cls_escapes:            []bool,
 	cls_all_slots:          []bool,
 	cls_dyn_attrs:          map[u64]bool,
+	mod_dyn_attrs:          map[u64]bool,
 	global_dyn_attrs:       map[u32]bool,
 	global_attr_prefixes:   map[string]bool,
 	rt_hier_marked:         []bool,
@@ -1382,11 +1386,13 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 					if r2.kind == .Name && r2.a == vname {
 						matched = true
 					} else if r2.kind == .Call && r2.c == 0 &&
-					          (r2.builtin == .Classmethod || r2.builtin == .Staticmethod || r2.builtin == .Property) {
+					          (r2.builtin == .Classmethod || r2.builtin == .Staticmethod || r2.builtin == .Property ||
+					           (source_is_combined && ld_in_lib(p) && strings.has_suffix(p, "enum.py") &&
+					            nodes[r2.a].kind == .Name && pr_display_text(nodes[r2.a].a) == "property")) {
 						r2args := list_get(r2.b)
 						if len(r2args) == 1 && nodes[r2args[0]].kind == .Name && nodes[r2args[0]].a == vname {
 							matched = true
-							is_prop = r2.builtin == .Property
+							is_prop = r2.builtin == .Property || (r2.builtin == .None && pr_display_text(nodes[r2.a].a) == "property")
 						}
 					}
 					if matched && nodes[cargs[0]].kind == .Name && nodes[cargs[0]].b != 0 &&
@@ -3657,6 +3663,40 @@ pr_mark_sys_modules_dyn :: proc(st: ^Prune_State) {
 	}
 }
 
+pr_mark_mod_escaped :: proc(st: ^Prune_State, mi: int) {
+	pr_mark_mod_init_demanded(st, mi)
+	if mo_idx, ok := st.mod_obj_by_mi[mi]; ok {
+		pr_mark_inst(st, st.mod_objs[mo_idx].inst_idx)
+		if !st.mod_objs[mo_idx].escaped {
+			if st.log != nil {
+				append(&st.log.mod_escaped, mi)
+				return
+			}
+			st.mod_objs[mo_idx].escaped = true
+			st.changed = true
+		}
+	}
+}
+
+pr_mark_mod_attr :: proc(st: ^Prune_State, mi: int, attr: u32) {
+	pr_mark_mod_init_demanded(st, mi)
+	if mo_idx, ok := st.mod_obj_by_mi[mi]; ok {
+		pr_mark_inst(st, st.mod_objs[mo_idx].inst_idx)
+	}
+	if mi < 0 || attr == 0 {
+		return
+	}
+	key := ck_ckey(mi, attr)
+	if !st.mod_dyn_attrs[key] {
+		if st.log != nil {
+			append(&st.log.mod_attrs, Prune_Cls_Attr{cid = mi, attr = attr})
+			return
+		}
+		st.mod_dyn_attrs[key] = true
+		st.changed = true
+	}
+}
+
 pr_mark_mod_opaque :: proc(st: ^Prune_State, mi: int) {
 	pr_mark_mod_init_demanded(st, mi)
 	if mo_idx, ok := st.mod_obj_by_mi[mi]; ok {
@@ -3666,6 +3706,7 @@ pr_mark_mod_opaque :: proc(st: ^Prune_State, mi: int) {
 				return
 			}
 			st.mod_objs[mo_idx].opaque = true
+			st.mod_objs[mo_idx].escaped = true
 			st.changed = true
 		}
 	} else if mi >= 0 && mi < len(st.mod_opaque_propagated) && !st.mod_opaque_propagated[mi] {
@@ -4630,9 +4671,9 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 		if _, is_alias := st.rt_alias_stmt[s]; is_alias {
 			return
 		}
-		// Write-only `d = mod.__dict__`: keep `mod` alive without marking `mod` opaque.
+		// Write-only `d = mod.__dict__`: keep `mod` alive without marking `mod` opaque or escaped.
 		if st.write_only_mod_dict[s] {
-			pr_scan_expr(st, nodes[nd.b].a, false)
+			pr_scan_expr(st, nodes[nd.b].a, true)
 			return
 		}
 		// Aliasing `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable = typing.runtime_checkable`)
@@ -5011,7 +5052,11 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 		if pr_is_sys_modules_expr(nd.a) {
 			if mname, ok := pr_resolve_const_mod_name(st, nd.b, nd.pos); ok {
 				if mi, kind := pr_lookup_mod_by_name(st, mname); kind == .Py_Mod {
-					pr_mark_mod_init_demanded(st, mi)
+					if allow_non_escaping {
+						pr_mark_mod_init_demanded(st, mi)
+					} else {
+						pr_mark_mod_escaped(st, mi)
+					}
 				}
 				pr_scan_expr(st, nd.b, false)
 				return
@@ -5244,20 +5289,28 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 			} else {
 				if cid, ok := pr_node_static_cls_cid(nd.a); ok {
 					pr_mark_cls_attr(st, cid, nd.b)
-				} else if pr_may_be_user_obj(ot) {
-					pr_mark_global_attr(st, nd.b)
+					pr_scan_expr(st, nd.a, false)
+				} else if mi, kind := pr_resolve_mod_idx(st, nd.a, nd.pos); kind == .Py_Mod {
+					pr_mark_mod_attr(st, mi, nd.b)
+					pr_scan_expr(st, nd.a, true)
+				} else if kind == .Native_Mod {
+					pr_scan_expr(st, nd.a, true)
+				} else {
+					if pr_may_be_user_obj(ot) {
+						pr_mark_global_attr(st, nd.b)
+					}
+					pr_scan_expr(st, nd.a, false)
 				}
-				pr_scan_expr(st, nd.a, false)
 			}
 		case:
 			pr_scan_expr(st, nd.a, false)
 		}
 	case .Call:
-		pr_scan_call(st, nd)
+		pr_scan_call(st, nd, allow_non_escaping)
 	}
 }
 
-pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
+pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 	// 1. Direct static constructor: C(args)
 	if nd.builtin == .None && Method(nd.d) == .Construct {
 		cid := int(nd.e)
@@ -5315,7 +5368,11 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				if len(cargs) >= 1 {
 					if mname, ok := pr_resolve_const_mod_name(st, cargs[0], nd.pos); ok {
 						if mi, kind := pr_lookup_mod_by_name(st, mname); kind == .Py_Mod {
-							pr_mark_mod_init_demanded(st, mi)
+							if allow_non_escaping {
+								pr_mark_mod_init_demanded(st, mi)
+							} else {
+								pr_mark_mod_escaped(st, mi)
+							}
 						}
 						pr_scan_call_args_typed(st, nd, nil, 0)
 						return
@@ -5339,7 +5396,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					return
 				}
 				if pr_is_module_obj_expr(st, recv) {
-					pr_scan_expr(st, recv, false)
+					pr_scan_expr(st, recv, true)
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
 				}
@@ -5405,10 +5462,18 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 			}
 			if cid, ok := pr_node_static_cls_cid(callee.a); ok {
 				pr_mark_cls_attr(st, cid, callee.b)
-			} else if pr_may_be_user_obj(nodes[callee.a].type) {
-				pr_mark_global_attr(st, callee.b)
+				pr_scan_expr(st, callee.a, false)
+			} else if mi, kind := pr_resolve_mod_idx(st, callee.a, nd.pos); kind == .Py_Mod {
+				pr_mark_mod_attr(st, mi, callee.b)
+				pr_scan_expr(st, callee.a, true)
+			} else if kind == .Native_Mod {
+				pr_scan_expr(st, callee.a, true)
+			} else {
+				if pr_may_be_user_obj(nodes[callee.a].type) {
+					pr_mark_global_attr(st, callee.b)
+				}
+				pr_scan_expr(st, callee.a, false)
 			}
-			pr_scan_expr(st, callee.a, false)
 		} else {
 			pr_scan_expr(st, nd.a, false)
 		}
@@ -5627,6 +5692,14 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
 				}
+				if mo_idx, is_mo := st.mod_obj_of_inst[ii]; is_mo {
+					if allow_non_escaping {
+						pr_mark_inst(st, ii)
+					} else {
+						pr_mark_mod_escaped(st, st.mod_objs[mo_idx].mod_idx)
+					}
+					return
+				}
 				pr_mark_inst(st, ii)
 				ft := types[symbols[callee.b].type]
 				pr_scan_call_args_typed(st, nd, list_get(ft.b), 0)
@@ -5664,6 +5737,23 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					if cid, ok := pr_node_inst_cid(args[0]); ok {
 						pr_mark_cls_live(st, cid)
 					}
+				} else if mi, kind := pr_resolve_mod_idx(st, args[0], nd.pos); kind == .Py_Mod {
+					if nd.builtin == .Setattr {
+						pr_mark_mod_init_demanded(st, mi)
+					} else {
+						pr_mark_mod_attr(st, mi, cname)
+					}
+					pr_scan_expr(st, args[0], true)
+					for extra_arg in args[2:] {
+						pr_scan_expr(st, extra_arg, false)
+					}
+					return
+				} else if kind == .Native_Mod {
+					pr_scan_expr(st, args[0], true)
+					for extra_arg in args[2:] {
+						pr_scan_expr(st, extra_arg, false)
+					}
+					return
 				} else {
 					if cid, ok := pr_node_static_cls_cid(args[0]); ok {
 						pr_mark_cls_attr(st, cid, cname)
@@ -6190,6 +6280,12 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		for mi in lg.mod_opaque {
 			pr_mark_mod_opaque(st, mi)
 		}
+		for mi in lg.mod_escaped {
+			pr_mark_mod_escaped(st, mi)
+		}
+		for ma in lg.mod_attrs {
+			pr_mark_mod_attr(st, ma.cid, ma.attr)
+		}
 		for mi in lg.mod_init_demanded {
 			pr_mark_mod_init_demanded(st, mi)
 		}
@@ -6226,6 +6322,7 @@ prune_program :: proc() {
 		cls_escapes       = make([]bool, n_classes, context.temp_allocator),
 		cls_all_slots     = make([]bool, n_classes, context.temp_allocator),
 		cls_dyn_attrs     = make(map[u64]bool, 64, context.temp_allocator),
+		mod_dyn_attrs     = make(map[u64]bool, 64, context.temp_allocator),
 		global_dyn_attrs  = make(map[u32]bool, 128, context.temp_allocator),
 		global_attr_prefixes = make(map[string]bool, 32, context.temp_allocator),
 		mod_obj_of_inst   = make(map[int]int, 32, context.temp_allocator),
@@ -6391,6 +6488,9 @@ prune_program :: proc() {
 				if st.mod_init_pure[mi] {
 					pr_mark_mod_init_demanded(&st, mi)
 				}
+				if mo_idx, ok := st.mod_obj_by_mi[mi]; ok {
+					st.mod_objs[mo_idx].escaped = true
+				}
 			}
 			st.changed = true
 		}
@@ -6493,7 +6593,7 @@ prune_program :: proc() {
 			if mo.mod_idx > 0 && mo.mod_idx < len(st.mod_init_demanded) {
 				pr_mark_mod_init_demanded(&st, mo.mod_idx)
 			}
-			keep_all := st.all_mods_opaque || st.all_reflection || st.computed_read_refl || mo.opaque
+			keep_all := st.all_mods_opaque || st.all_reflection || (st.computed_read_refl && mo.escaped) || mo.opaque
 			if keep_all && mo.mod_idx >= 0 && mo.mod_idx < len(st.mod_opaque_propagated) && !st.mod_opaque_propagated[mo.mod_idx] {
 				st.mod_opaque_propagated[mo.mod_idx] = true
 				for gsym in st.deferred_by_mod[mo.mod_idx] {
@@ -6507,7 +6607,8 @@ prune_program :: proc() {
 				if e.live {
 					continue
 				}
-				if keep_all || st.global_dyn_attrs[e.key_name] || pr_matches_global_prefix(&st, e.key_name) {
+				if keep_all || st.mod_dyn_attrs[ck_ckey(mo.mod_idx, e.key_name)] ||
+				   (mo.escaped && (st.global_dyn_attrs[e.key_name] || pr_matches_global_prefix(&st, e.key_name))) {
 					e.live = true
 					pr_scan_stmt(&st, mo_stmts[e.stmt_idx])
 					st.changed = true
