@@ -3949,6 +3949,12 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 		if ld_modules[mi].defined[dn.a] {
 			return !is_factory && ld_is_local_safe_meth_wrapper(mi, dn.a)
 		}
+		if !is_factory {
+			bt := intern_get(dn.a)
+			if bt == "classmethod" || bt == "staticmethod" || bt == "property" {
+				return true
+			}
+		}
 		for st in ld_modules[mi].sites {
 			if site, known := ld_sites[st]; known {
 				for b in site.binds {
@@ -5030,6 +5036,18 @@ ld_block_binds_name :: proc(ref: u32, nm: u32) -> bool {
 // Extracts `(var_id, prefixes)` from `var.startswith("pfx")`, `var.startswith(("p1", "p2"))`,
 // `var[:N] == "pfx"`, or an `and`-conjunction containing one.
 ld_extract_if_str_prefixes :: proc(cond: u32) -> (u32, []string) {
+	is_specific_prefix :: proc(s: string) -> bool {
+		if len(s) < 2 {
+			return false
+		}
+		for i := 0; i < len(s); i += 1 {
+			c := s[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+				return true
+			}
+		}
+		return false
+	}
 	if cond == 0 {
 		return 0, nil
 	}
@@ -5045,7 +5063,7 @@ ld_extract_if_str_prefixes :: proc(cond: u32) -> (u32, []string) {
 		args := list_get(c.b)
 		if len(args) == 1 {
 			sa := nodes[args[0]]
-			if sa.kind == .Str_Lit && intern_get(sa.a) != "" {
+			if sa.kind == .Str_Lit && is_specific_prefix(intern_get(sa.a)) {
 				res := make([]string, 1, context.temp_allocator)
 				res[0] = intern_get(sa.a)
 				return nodes[c.a].a, res
@@ -5056,7 +5074,7 @@ ld_extract_if_str_prefixes :: proc(cond: u32) -> (u32, []string) {
 					res := make([]string, len(items), context.temp_allocator)
 					all_ok := true
 					for it, idx in items {
-						if nodes[it].kind != .Str_Lit || intern_get(nodes[it].a) == "" {
+						if nodes[it].kind != .Str_Lit || !is_specific_prefix(intern_get(nodes[it].a)) {
 							all_ok = false
 							break
 						}
@@ -5073,7 +5091,7 @@ ld_extract_if_str_prefixes :: proc(cond: u32) -> (u32, []string) {
 		words := list_get(c.b)
 		if len(words) == 2 && Op(words[0]) == .Eq && nodes[words[1]].kind == .Str_Lit {
 			pfx := intern_get(nodes[words[1]].a)
-			if len(pfx) > 0 && nodes[c.a].kind == .Subscript && nodes[nodes[c.a].a].kind == .Name {
+			if is_specific_prefix(pfx) && nodes[c.a].kind == .Subscript && nodes[nodes[c.a].a].kind == .Name {
 				sl := nodes[nodes[c.a].b]
 				if sl.kind == .Slice && sl.a == 0 && sl.c == 0 && sl.b != 0 && nodes[sl.b].kind == .Int_Lit &&
 				   .Big_Lit not_in nodes[sl.b].flags && nodes[sl.b].b == 0 && int(nodes[sl.b].a) == len(pfx) {
