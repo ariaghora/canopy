@@ -4135,6 +4135,15 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 		// Native CFFI extension / lib / ffi object: reflection cannot reach Python classes or modules.
 		return true
 	}
+	// Freshly constructed empty `types.ModuleType(name)` (e.g. `types.ModuleType('x').__dict__`):
+	// its empty namespace cannot reflect on any existing class or module.
+	if obj != 0 && nodes[obj].kind == .Call {
+		cn := nodes[nodes[obj].a]
+		if (cn.kind == .Attribute && intern_get(cn.b) == "ModuleType") ||
+		   (cn.kind == .Name && pr_display_text(cn.a) == "ModuleType") {
+			return true
+		}
+	}
 	// Inside CPython Lib's `inspect.getmembers`/`_getmembers`, reflection on `object`/`base`
 	// is scoped at each `getmembers(obj, ...)` call site.
 	if st.in_inspect_getmembers && nodes[obj].kind == .Name && (intern_get(nodes[obj].a) == "object" || intern_get(nodes[obj].a) == "base") {
@@ -4216,6 +4225,15 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// on `spec.loader_state` (a `SimpleNamespace`, never a user class or module).
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "importlib/_bootstrap.py") {
 		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "state" {
+			return true
+		}
+	}
+	// Inside CPython Lib's `importlib/_bootstrap_external.py`:
+	// `SourceLoader.exec_module(self, module)` executes newly loaded module code in `module.__dict__`
+	// (a freshly constructed module namespace, never reflecting on unrelated compiled classes/modules).
+	if source_is_combined && ld_in_lib(path_at(pos)) &&
+	   (strings.has_suffix(path_at(pos), "importlib/_bootstrap_external.py") || strings.has_suffix(path_at(pos), "importlib\\_bootstrap_external.py")) {
+		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "module" {
 			return true
 		}
 	}
