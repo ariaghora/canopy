@@ -198,6 +198,7 @@ ld_has_dyn_attr_mods: bool // true if any loaded module dynamically adds/mutates
 ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name in __canopy_nsN["m"]
 ld_rt_meth_cls:   map[u64]u32  // (mi, lifted_fn_name) -> owning runtime class name_id
 ld_cls_deferrable: map[u64]bool // (mi, cls_name) -> class has pure creation (no custom meta/unsafe deco/user base __init_subclass__)
+ld_cls_def_pos:    map[u64]u32  // (mi, cls_name) -> source pos of deferrable class definition
 ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getattr__ closure
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
@@ -217,6 +218,7 @@ ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as
 ld_deferred_lazy:        [dynamic]Ld_Lazy_Site
 ld_dead_lazy_stmts:      map[u32][]u32 // unscanned dead PEP 810 lazy import stmt -> placeholder bound names
 ld_const_str_loop:       map[u32][]u32 // active `for v in ["a", "b"]:` loop var -> string literal ids
+ld_var_str_prefixes:     map[u32][]string // active `if v.startswith("pfx"):` var -> constant string prefixes
 ld_has_unsafe_eval_exec: bool // reachable non-safe eval/exec reference
 ld_has_dyn_import:       bool // reachable runtime __import__ / import_module (excluding folded __import__(__name__))
 
@@ -3232,6 +3234,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		for k in drop_cdef {
 			delete_key(&ld_cls_deferrable, k)
+			delete_key(&ld_cls_def_pos, k)
 		}
 		drop_mga := make([dynamic]u64, 0, 4, context.temp_allocator)
 		for k in ld_mod_getattr_fn {
@@ -3880,7 +3883,9 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 			}
 		}
 		if bases_pure {
-			ld_cls_deferrable[ld_ref_key(ctx.mi, cls_name)] = true
+			ck := ld_ref_key(ctx.mi, cls_name)
+			ld_cls_deferrable[ck] = true
+			ld_cls_def_pos[ck] = nd.pos
 		}
 	}
 	params := list_get(nd.b)
@@ -4429,9 +4434,12 @@ ld_cls_reachable :: proc(mi: int, cls_name: u32) -> bool {
 	if cls_name == 0 || !ld_cls_deferrable[ld_ref_key(mi, cls_name)] {
 		return true
 	}
-	if ld_all_reachable || ld_globals_mods[mi] || ld_mod_escaped(mi) ||
+	if ld_all_reachable || ld_globals_mods[mi] ||
 	   (ld_user_eval_exec && !ld_allows_c_fallback(mi)) ||
 	   ld_attr_refs[intern("__subclasses__")] {
+		return true
+	}
+	if ld_mod_escaped(mi) && (ld_mod_computed_refl[mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[mi].name_text)]) {
 		return true
 	}
 	return ld_mod_ref(mi, cls_name, 0)
@@ -4754,9 +4762,130 @@ ld_scan_target :: proc(n: u32) {
 		for item in list_get(nd.a) {
 			ld_scan_target(item)
 		}
+	case .Subscript:
+		if !ld_shadows_globals && ld_is_globals_call(nd.a) {
+			ld_scan_expr(nd.b)
+			return
+		}
+		ld_scan_expr(n, false)
 	case:
 		ld_scan_expr(n, false)
 	}
+}
+
+// Returns true if any statement in `ref` may bind/rebind/delete `nm` (conservatively).
+ld_block_binds_name :: proc(ref: u32, nm: u32) -> bool {
+	target_binds :: proc(t: u32, nm: u32) -> bool {
+		if t == 0 {
+			return false
+		}
+		tn := nodes[t]
+		#partial switch tn.kind {
+		case .Name:
+			return tn.a == nm
+		case .Starred:
+			return target_binds(tn.a, nm)
+		case .Tuple_Display, .List_Display:
+			for it in list_get(tn.a) {
+				if target_binds(it, nm) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for s in list_get(ref) {
+		sn := nodes[s]
+		#partial switch sn.kind {
+		case .Assign:
+			if target_binds(sn.a, nm) { return true }
+			for t in list_get(sn.c) {
+				if target_binds(t, nm) { return true }
+			}
+		case .Aug_Assign, .Ann_Assign:
+			if target_binds(sn.a, nm) { return true }
+		case .Del:
+			for t in list_get(sn.a) {
+				if target_binds(t, nm) { return true }
+			}
+		case .For:
+			if target_binds(sn.a, nm) || ld_block_binds_name(sn.c, nm) { return true }
+		case .If:
+			if ld_block_binds_name(sn.b, nm) || ld_block_binds_name(sn.c, nm) { return true }
+		case .While:
+			if ld_block_binds_name(sn.b, nm) { return true }
+		case .Try:
+			if ld_block_binds_name(sn.a, nm) || ld_block_binds_name(sn.c, nm) || ld_block_binds_name(sn.d, nm) { return true }
+			for h in list_get(sn.b) {
+				if nodes[h].b == nm || ld_block_binds_name(nodes[h].c, nm) { return true }
+			}
+		case .Func_Def, .Class_Def:
+			if sn.a == nm { return true }
+		case .Import, .Import_From:
+			return true
+		}
+	}
+	return false
+}
+
+// Extracts `(var_id, prefixes)` from `var.startswith("pfx")`, `var.startswith(("p1", "p2"))`,
+// `var[:N] == "pfx"`, or an `and`-conjunction containing one.
+ld_extract_if_str_prefixes :: proc(cond: u32) -> (u32, []string) {
+	if cond == 0 {
+		return 0, nil
+	}
+	c := nodes[cond]
+	if c.kind == .Bool_Op && c.op == .And {
+		if v, p := ld_extract_if_str_prefixes(c.a); v != 0 {
+			return v, p
+		}
+		return ld_extract_if_str_prefixes(c.b)
+	}
+	if c.kind == .Call && c.c == 0 && nodes[c.a].kind == .Attribute &&
+	   nodes[nodes[c.a].a].kind == .Name && intern_get(nodes[c.a].b) == "startswith" {
+		args := list_get(c.b)
+		if len(args) == 1 {
+			sa := nodes[args[0]]
+			if sa.kind == .Str_Lit && intern_get(sa.a) != "" {
+				res := make([]string, 1, context.temp_allocator)
+				res[0] = intern_get(sa.a)
+				return nodes[c.a].a, res
+			}
+			if sa.kind == .Tuple_Display {
+				items := list_get(sa.a)
+				if len(items) > 0 {
+					res := make([]string, len(items), context.temp_allocator)
+					all_ok := true
+					for it, idx in items {
+						if nodes[it].kind != .Str_Lit || intern_get(nodes[it].a) == "" {
+							all_ok = false
+							break
+						}
+						res[idx] = intern_get(nodes[it].a)
+					}
+					if all_ok {
+						return nodes[c.a].a, res
+					}
+				}
+			}
+		}
+	}
+	if c.kind == .Compare {
+		words := list_get(c.b)
+		if len(words) == 2 && Op(words[0]) == .Eq && nodes[words[1]].kind == .Str_Lit {
+			pfx := intern_get(nodes[words[1]].a)
+			if len(pfx) > 0 && nodes[c.a].kind == .Subscript && nodes[nodes[c.a].a].kind == .Name {
+				sl := nodes[nodes[c.a].b]
+				if sl.kind == .Slice && sl.a == 0 && sl.c == 0 && sl.b != 0 && nodes[sl.b].kind == .Int_Lit &&
+				   .Big_Lit not_in nodes[sl.b].flags && nodes[sl.b].b == 0 && int(nodes[sl.b].a) == len(pfx) {
+					res := make([]string, 1, context.temp_allocator)
+					res[0] = pfx
+					return nodes[nodes[c.a].a].a, res
+				}
+			}
+		}
+	}
+	return 0, nil
 }
 
 ld_mark_refl_target_mod :: proc(cur: int, target: u32) {
@@ -4860,12 +4989,28 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			}
 			ld_scan_expr(nodes[nd.a].a, false)
 			return
+		} else if !ld_shadows_globals && ld_is_globals_call(nd.a) && nodes[nd.b].kind == .Str_Lit {
+			cur := max(ld_cur, 0)
+			key := nodes[nd.b].a
+			ld_refs[key] = true
+			ld_mod_refs[ld_ref_key(cur, key)] = true
+			ld_val_names[ld_ref_key(cur, key)] = true
+			return
 		}
 		ld_scan_expr(nd.a)
 		ld_scan_expr(nd.b)
 	case .Compare:
-		ld_scan_expr(nd.a)
 		words := list_get(nd.b)
+		if len(words) == 2 && (Op(words[0]) == .In || Op(words[0]) == .Not_In) &&
+		   !ld_shadows_globals && ld_is_globals_call(words[1]) {
+			cur := max(ld_cur, 0)
+			if nodes[nd.a].kind == .Str_Lit {
+				ld_mod_refs[ld_ref_key(cur, nodes[nd.a].a)] = true
+			}
+			ld_scan_expr(nd.a)
+			return
+		}
+		ld_scan_expr(nd.a)
 		for i := 1; i < len(words); i += 2 {
 			ld_scan_expr(words[i])
 		}
@@ -4911,6 +5056,18 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			ld_scan_expr(args[0])
 			return
 		}
+		if callee.kind == .Attribute && !ld_shadows_globals && ld_is_globals_call(callee.a) &&
+		   (cn == "get" || cn == "pop" || cn == "setdefault") && nd.c == 0 && len(args) >= 1 &&
+		   nodes[args[0]].kind == .Str_Lit {
+			key := nodes[args[0]].a
+			ld_refs[key] = true
+			ld_mod_refs[ld_ref_key(cur, key)] = true
+			ld_val_names[ld_ref_key(cur, key)] = true
+			for ai in 1 ..< len(args) {
+				ld_scan_expr(args[ai])
+			}
+			return
+		}
 		if callee.kind == .Attribute && cn == "get" &&
 		   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "modules" &&
 		   len(args) >= 1 && nodes[args[0]].kind == .Str_Lit {
@@ -4939,6 +5096,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					} else if nodes[args[1]].kind == .Name && (nodes[args[1]].a in ld_const_str_loop) {
 						for s_id in ld_const_str_loop[nodes[args[1]].a] {
 							ld_attr_refs[s_id] = true
+						}
+					} else if nodes[args[1]].kind == .Name && (nodes[args[1]].a in ld_var_str_prefixes) {
+						for pfx in ld_var_str_prefixes[nodes[args[1]].a] {
+							ld_attr_prefixes[pfx] = true
 						}
 					} else if cn == "getattr" || cn == "hasattr" {
 						ld_mark_refl_target_mod(cur, args[0])
@@ -5009,6 +5170,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			} else if nodes[args[0]].kind == .Name && (nodes[args[0]].a in ld_const_str_loop) {
 				for s_id in ld_const_str_loop[nodes[args[0]].a] {
 					ld_attr_refs[s_id] = true
+				}
+			} else if nodes[args[0]].kind == .Name && (nodes[args[0]].a in ld_var_str_prefixes) {
+				for pfx in ld_var_str_prefixes[nodes[args[0]].a] {
+					ld_attr_prefixes[pfx] = true
 				}
 			} else {
 				ld_mark_refl_target_mod(cur, nodes[callee.a].a)
@@ -5225,6 +5390,9 @@ ld_is_pure_container_expr :: proc(mi: int, e: u32, pos: u32) -> bool {
 				return true
 			}
 		}
+		if cls_pos, ok := ld_cls_def_pos[ld_ref_key(mi, nd.a)]; ok && cls_pos < pos {
+			return true
+		}
 		return false
 	case .Tuple_Display, .List_Display:
 		for item in list_get(nd.a) {
@@ -5355,7 +5523,15 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			   strings.has_prefix(intern_get(nodes[rargs[0]].a), "__canopy_deco") {
 				ct := intern_get(nodes[rhs_c.a].a)
 				if (ct == "classmethod" || ct == "staticmethod" || ct == "property") && !ld_modules[ctx.mi].defined[nodes[rhs_c.a].a] {
-					ld_scan_expr(nodes[nd.a].a, false)
+					if nodes[nd.a].a != 0 && nodes[nodes[nd.a].a].kind == .Name {
+						cls_nm := nodes[nodes[nd.a].a].a
+						ld_rt_meth_cls[ld_ref_key(ctx.mi, nodes[rargs[0]].a)] = cls_nm
+						if !ld_cls_deferrable[ld_ref_key(ctx.mi, cls_nm)] {
+							ld_scan_expr(nodes[nd.a].a, false)
+						}
+					} else {
+						ld_scan_expr(nodes[nd.a].a, false)
+					}
 					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[rargs[0]].a)] = nodes[nd.a].b
 					return
 				}
@@ -5379,7 +5555,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		if ctx.func == 0 && ctx.mi > 0 && nd.c == 0 && !ld_globals_mods[ctx.mi] && !ld_modules[ctx.mi].self_replaced {
 			if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) != "__all__" && !ck_is_dunder(nodes[nd.a].a) {
 				rhs_k := nodes[nd.b].kind
-				if (rhs_k == .Dict_Display || rhs_k == .List_Display || rhs_k == .Tuple_Display) &&
+				if (rhs_k == .Dict_Display || rhs_k == .List_Display || rhs_k == .Tuple_Display || rhs_k == .Name) &&
 				   ld_is_pure_container_expr(ctx.mi, nd.b, nd.pos) {
 					gname := nodes[nd.a].a
 					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = gname, expr = nd.b})
@@ -5433,7 +5609,23 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			ld_scan_stmts(ctx, nd.b)
 		case:
 			ld_scan_expr(nd.a)
+			pfx_var, pfxs := ld_extract_if_str_prefixes(nd.a)
+			had_prev_pfx := false
+			prev_pfxs: []string
+			if pfx_var != 0 && len(pfxs) > 0 && !ld_block_binds_name(nd.b, pfx_var) {
+				prev_pfxs, had_prev_pfx = ld_var_str_prefixes[pfx_var]
+				ld_var_str_prefixes[pfx_var] = pfxs
+			} else {
+				pfx_var = 0
+			}
 			ld_scan_stmts(inner, nd.b)
+			if pfx_var != 0 {
+				if had_prev_pfx {
+					ld_var_str_prefixes[pfx_var] = prev_pfxs
+				} else {
+					delete_key(&ld_var_str_prefixes, pfx_var)
+				}
+			}
 			ld_scan_stmts(inner, nd.c)
 		}
 	case .While:
@@ -5574,7 +5766,9 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				}
 			}
 			if all_pure_bases {
-				ld_cls_deferrable[ld_ref_key(ctx.mi, nd.a)] = true
+				ck := ld_ref_key(ctx.mi, nd.a)
+				ld_cls_deferrable[ck] = true
+				ld_cls_def_pos[ck] = nd.pos
 			}
 		}
 		class_ctx := inner
@@ -9049,6 +9243,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_rt_meth_name)
 	clear(&ld_rt_meth_cls)
 	clear(&ld_cls_deferrable)
+	clear(&ld_cls_def_pos)
 	clear(&ld_mod_getattr_fn)
 	clear(&ld_attr_prefixes)
 	clear(&ld_deferred_globals)
@@ -9056,6 +9251,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_deferred_lazy)
 	clear(&ld_dead_lazy_stmts)
 	clear(&ld_const_str_loop)
+	clear(&ld_var_str_prefixes)
 	clear(&ld_mod_computed_refl)
 	clear(&ld_pkg_computed_refl)
 	clear(&ld_mod_all_attrs)

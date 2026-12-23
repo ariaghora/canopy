@@ -797,50 +797,179 @@ wave_relative_target :: proc(pkg: string, level: int, mod_name: string) -> strin
 	return strings.concatenate({base, ".", mod_name}, context.temp_allocator)
 }
 
-wave_is_skip_guard :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32) -> bool {
+// Returns 0 = unknown, 1 = always false, 2 = always true for static prefetch branch pruning.
+wave_guard_eval :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32, is_main: bool) -> int {
 	if cond == 0 || int(cond) >= len(nds) {
-		return false
+		return 0
 	}
 	c := nds[cond]
+	if c.kind == .Bool_Lit {
+		return 2 if c.a != 0 else 1
+	}
+	if c.kind == .Int_Lit && .Big_Lit not_in c.flags && c.a == 0 && c.b == 0 {
+		return 1
+	}
+	if c.kind == .Unary && c.op == .Not {
+		sub := wave_guard_eval(nds, ex, strs, c.a, is_main)
+		if sub == 1 { return 2 }
+		if sub == 2 { return 1 }
+		return 0
+	}
 	if c.kind == .Name && int(c.a) < len(strs) && strs[c.a] == "TYPE_CHECKING" {
-		return true
+		return 1
 	}
 	if c.kind == .Attribute && int(c.b) < len(strs) && strs[c.b] == "TYPE_CHECKING" {
-		return true
+		return 1
+	}
+	plat := "linux"
+	when ODIN_OS == .Darwin { plat = "darwin" } else when ODIN_OS == .Windows { plat = "win32" }
+	os_nm := "posix"
+	when ODIN_OS == .Windows { os_nm = "nt" }
+	if c.kind == .Call && c.c == 0 && int(c.a) < len(nds) && nds[c.a].kind == .Attribute &&
+	   int(nds[c.a].b) < len(strs) && strs[nds[c.a].b] == "startswith" {
+		recv := nds[nds[c.a].a]
+		if recv.kind == .Attribute && int(recv.a) < len(nds) && nds[recv.a].kind == .Name &&
+		   int(recv.a) < len(nds) && int(nds[recv.a].a) < len(strs) && int(recv.b) < len(strs) {
+			base := strs[nds[recv.a].a]
+			attr := strs[recv.b]
+			if (base == "sys" || base == "_sys") && attr == "platform" {
+				args := wave_list_get(ex, c.b)
+				if len(args) == 1 && int(args[0]) < len(nds) {
+					sa := nds[args[0]]
+					if sa.kind == .Str_Lit && int(sa.a) < len(strs) {
+						return 2 if strings.has_prefix(plat, strs[sa.a]) else 1
+					}
+					if sa.kind == .Tuple_Display {
+						items := wave_list_get(ex, sa.a)
+						all_str := len(items) > 0
+						matched := false
+						for it in items {
+							if int(it) >= len(nds) || nds[it].kind != .Str_Lit || int(nds[it].a) >= len(strs) {
+								all_str = false
+								break
+							}
+							if strings.has_prefix(plat, strs[nds[it].a]) {
+								matched = true
+							}
+						}
+						if all_str {
+							return 2 if matched else 1
+						}
+					}
+				}
+			}
+		}
 	}
 	if c.kind == .Compare {
 		lhs := nds[c.a]
 		ops := wave_list_get(ex, c.b)
-		if len(ops) == 2 && Op(ops[0]) == .Eq && lhs.kind == .Attribute && int(lhs.a) < len(nds) && nds[lhs.a].kind == .Name && int(nds[lhs.a].a) < len(strs) && int(lhs.b) < len(strs) {
+		if len(ops) == 2 && int(ops[1]) < len(nds) && lhs.kind == .Attribute && int(lhs.a) < len(nds) &&
+		   nds[lhs.a].kind == .Name && int(nds[lhs.a].a) < len(strs) && int(lhs.b) < len(strs) {
 			base := strs[nds[lhs.a].a]
 			attr := strs[lhs.b]
 			rhs := nds[ops[1]]
-			if rhs.kind == .Str_Lit && int(rhs.a) < len(strs) {
-				rval := strs[rhs.a]
-				if (base == "sys" || base == "_sys") && attr == "platform" {
-					plat := "linux"
-					when ODIN_OS == .Darwin { plat = "darwin" } else when ODIN_OS == .Windows { plat = "win32" }
-					if rval != plat { return true }
+			op := Op(ops[0])
+			cur_val := ""
+			if (base == "sys" || base == "_sys") && attr == "platform" {
+				cur_val = plat
+			} else if (base == "os" || base == "_os") && attr == "name" {
+				cur_val = os_nm
+			}
+			if cur_val != "" {
+				if (op == .Eq || op == .Ne) && rhs.kind == .Str_Lit && int(rhs.a) < len(strs) {
+					eq := cur_val == strs[rhs.a]
+					res := eq if op == .Eq else !eq
+					return 2 if res else 1
 				}
-				if (base == "os" || base == "_os") && attr == "name" {
-					os_nm := "posix"
-					when ODIN_OS == .Windows { os_nm = "nt" }
-					if rval != os_nm { return true }
+				if (op == .In || op == .Not_In) && (rhs.kind == .Tuple_Display || rhs.kind == .List_Display || rhs.kind == .Set_Display) {
+					items := wave_list_get(ex, rhs.a)
+					all_str := len(items) > 0
+					found := false
+					for it in items {
+						if int(it) >= len(nds) || nds[it].kind != .Str_Lit || int(nds[it].a) >= len(strs) {
+							all_str = false
+							break
+						}
+						if cur_val == strs[nds[it].a] {
+							found = true
+						}
+					}
+					if all_str {
+						res := found if op == .In else !found
+						return 2 if res else 1
+					}
 				}
 			}
 		}
-	}
-	if c.kind == .Compare {
-		lhs := nds[c.a]
-		ops := wave_list_get(ex, c.b)
-		if lhs.kind == .Name && int(lhs.a) < len(strs) && strs[lhs.a] == "__name__" && len(ops) == 2 && Op(ops[0]) == .Eq {
+		if lhs.kind == .Name && int(lhs.a) < len(strs) && strs[lhs.a] == "__name__" && len(ops) == 2 &&
+		   (Op(ops[0]) == .Eq || Op(ops[0]) == .Ne) && int(ops[1]) < len(nds) {
 			rhs := nds[ops[1]]
 			if rhs.kind == .Str_Lit && int(rhs.a) < len(strs) && strs[rhs.a] == "__main__" {
-				return true
+				eq := is_main
+				res := eq if Op(ops[0]) == .Eq else !eq
+				return 2 if res else 1
 			}
 		}
 	}
-	return false
+	return 0
+}
+
+// True when a `try:` body only imports native modules whose requested names are all known
+// exports of NATIVE_MODULES, so the `except ImportError:` fallback will not run during prefetch.
+wave_try_body_known_native :: proc(nds: []Node, ex: []u32, strs: []string, ref: u32) -> bool {
+	stmts := wave_list_get(ex, ref)
+	if len(stmts) == 0 {
+		return false
+	}
+	for s in stmts {
+		if s == 0 || int(s) >= len(nds) {
+			return false
+		}
+		nd := nds[s]
+		if nd.kind == .Import {
+			words := wave_list_get(ex, nd.a)
+			if len(words) < 2 {
+				return false
+			}
+			for i := 0; i + 1 < len(words); i += 2 {
+				if int(words[i]) >= len(strs) || native_find(strs[words[i]]) < 0 {
+					return false
+				}
+			}
+		} else if nd.kind == .Import_From {
+			if nd.b != 0 || nd.a == 0 || int(nd.a) >= len(strs) {
+				return false
+			}
+			idx := native_find(strs[nd.a])
+			if idx < 0 {
+				return false
+			}
+			if nd.d == 0 {
+				words := wave_list_get(ex, nd.c)
+				for i := 0; i + 1 < len(words); i += 2 {
+					if int(words[i]) >= len(strs) {
+						return false
+					}
+					aname := strs[words[i]]
+					found := false
+					for e in NATIVE_MODULES[idx].exports {
+						if e == aname { found = true; break }
+					}
+					if !found {
+						for h in NATIVE_MODULES[idx].hidden {
+							if h == aname { found = true; break }
+						}
+					}
+					if !found {
+						return false
+					}
+				}
+			}
+		} else {
+			return false
+		}
+	}
+	return true
 }
 
 wave_extract_stmts :: proc(
@@ -852,6 +981,7 @@ wave_extract_stmts :: proc(
 	pkgs: ^map[string]Wave_Pkg_Info,
 	seen_paths: ^map[string]struct{},
 	next_wave: ^[dynamic]Wave_Task,
+	is_main := false,
 ) {
 	for s in wave_list_get(ex, ref) {
 		if s == 0 || int(s) >= len(nds) {
@@ -889,23 +1019,30 @@ wave_extract_stmts :: proc(
 				}
 			}
 		case .If:
-			if !wave_is_skip_guard(nds, ex, strs, nd.a) {
-				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave)
+			switch wave_guard_eval(nds, ex, strs, nd.a, is_main) {
+			case 1:
+				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
+			case 2:
+				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
+			case:
+				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
+				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
 			}
-			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave)
 		case .While:
-			wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave)
+			wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
 		case .For:
-			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave)
+			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
 		case .Try:
-			wave_extract_stmts(nds, ex, strs, nd.a, pkg, pkgs, seen_paths, next_wave)
-			for h in wave_list_get(ex, nd.b) {
-				if h != 0 && int(h) < len(nds) {
-					wave_extract_stmts(nds, ex, strs, nds[h].c, pkg, pkgs, seen_paths, next_wave)
+			wave_extract_stmts(nds, ex, strs, nd.a, pkg, pkgs, seen_paths, next_wave, is_main)
+			if !wave_try_body_known_native(nds, ex, strs, nd.a) {
+				for h in wave_list_get(ex, nd.b) {
+					if h != 0 && int(h) < len(nds) {
+						wave_extract_stmts(nds, ex, strs, nds[h].c, pkg, pkgs, seen_paths, next_wave, is_main)
+					}
 				}
 			}
-			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave)
-			wave_extract_stmts(nds, ex, strs, nd.d, pkg, pkgs, seen_paths, next_wave)
+			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
+			wave_extract_stmts(nds, ex, strs, nd.d, pkg, pkgs, seen_paths, next_wave, is_main)
 		}
 	}
 }
@@ -924,7 +1061,7 @@ ld_prefetch_waves :: proc(main_root: u32, main_path: string) {
 		ld_wave_seen_paths[main_path] = {}
 	}
 	wave := make([dynamic]Wave_Task, 0, 32)
-	wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[main_root].a, "", &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+	wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[main_root].a, "", &ld_wave_pkgs, &ld_wave_seen_paths, &wave, true)
 	ld_run_prefetch_waves(&wave)
 }
 
