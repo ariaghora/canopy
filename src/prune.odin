@@ -5827,12 +5827,18 @@ pr_scan_mod_obj :: proc(st: ^Prune_State, mo_idx: int) {
 
 pr_apply_mod_obj_pruning :: proc(st: ^Prune_State) {
 	for mo in st.mod_objs {
-		if !st.inst_live[mo.inst_idx] || len(mo.entries) == 0 {
+		if !st.inst_live[mo.inst_idx] || len(mo.skip_stmts) == 0 {
 			continue
 		}
-		any_pruned := false
+		live_stmt := make(map[int]bool, len(mo.entries), context.temp_allocator)
 		for e in mo.entries {
-			if !e.live {
+			if e.live {
+				live_stmt[e.stmt_idx] = true
+			}
+		}
+		any_pruned := false
+		for si in mo.skip_stmts {
+			if !live_stmt[si] {
 				any_pruned = true
 				break
 			}
@@ -5843,9 +5849,9 @@ pr_apply_mod_obj_pruning :: proc(st: ^Prune_State) {
 		stmts := list_get(nodes[mo.if_node].b)
 		new_stmts := make([dynamic]u32, len(stmts), context.temp_allocator)
 		copy(new_stmts[:], stmts)
-		for e in mo.entries {
-			if !e.live {
-				new_stmts[e.stmt_idx] = node_add(Node{kind = .Pass, pos = nodes[stmts[e.stmt_idx]].pos})
+		for si in mo.skip_stmts {
+			if !live_stmt[si] {
+				new_stmts[si] = node_add(Node{kind = .Pass, pos = nodes[stmts[si]].pos})
 			}
 		}
 		nodes[mo.if_node].b = list_add(new_stmts[:])
