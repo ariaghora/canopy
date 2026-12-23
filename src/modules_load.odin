@@ -199,6 +199,7 @@ ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name 
 ld_rt_meth_cls:   map[u64]u32  // (mi, lifted_fn_name) -> owning runtime class name_id
 ld_cls_deferrable: map[u64]bool // (mi, cls_name) -> class has pure creation (no custom meta/unsafe deco/user base __init_subclass__)
 ld_cls_def_pos:    map[u64]u32  // (mi, cls_name) -> source pos of deferrable class definition
+ld_cls_has_init_subclass: map[u64]bool // (mi, cls_name) -> class defines __init_subclass__
 ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getattr__ closure
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
@@ -2281,12 +2282,14 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			// Connection.iterdump() in runtime/rt_core_sqlite3.inc dynamically imports `sqlite3.dump._iterdump`.
 			// Preload it statically so standalone binaries work on any host without CPython's Lib/ on disk.
 			stmts := list_get(nodes[module_root].a)
-			out := make([dynamic]u32, 0, len(stmts) + 2, context.temp_allocator)
+			out := make([dynamic]u32, 0, len(stmts) + 3, context.temp_allocator)
 			for s in stmts {
 				append(&out, s)
 			}
 			dump_alias := intern("__canopy_sqlite3_dump")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("sqlite3.dump"), dump_alias})}))
+			iterdump_fn := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = dump_alias}), b = intern("_iterdump")})
+			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_fn}))
 			iterdump_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = dump_alias}), b = intern("__dict__")})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_ref}))
 			nodes[module_root].a = list_add(out[:])
@@ -2295,12 +2298,14 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			// encodings.search_function("utf-8") dynamically imports `encodings.utf_8`.
 			// Preload it statically so standalone binaries resolve UTF-8 codecs without CPython's Lib/ on disk.
 			stmts := list_get(nodes[module_root].a)
-			out := make([dynamic]u32, 0, len(stmts) + 2, context.temp_allocator)
+			out := make([dynamic]u32, 0, len(stmts) + 3, context.temp_allocator)
 			for s in stmts {
 				append(&out, s)
 			}
 			u8_alias := intern("__canopy_enc_utf_8")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("encodings.utf_8"), u8_alias})}))
+			getreg_fn := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = u8_alias}), b = intern("getregentry")})
+			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = getreg_fn}))
 			getreg_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = u8_alias}), b = intern("__dict__")})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = getreg_ref}))
 			nodes[module_root].a = list_add(out[:])
@@ -3238,6 +3243,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_cdef {
 			delete_key(&ld_cls_deferrable, k)
 			delete_key(&ld_cls_def_pos, k)
+			delete_key(&ld_cls_has_init_subclass, k)
 		}
 		drop_mga := make([dynamic]u64, 0, 4, context.temp_allocator)
 		for k in ld_mod_getattr_fn {
@@ -3567,6 +3573,9 @@ ld_is_pure_base_name :: proc(mi: int, id: u32) -> bool {
 	if id != 0 && ld_in_lib(ld_modules[mi].path) && intern_get(id) == "GenericAlias" {
 		return true
 	}
+	if id != 0 && ld_cls_deferrable[ld_ref_key(mi, id)] && !ld_cls_has_init_subclass[ld_ref_key(mi, id)] {
+		return true
+	}
 	if id == 0 || ld_modules[mi].defined[id] {
 		return false
 	}
@@ -3584,6 +3593,32 @@ ld_is_pure_base_name :: proc(mi: int, id: u32) -> bool {
 	     "ResourceWarning", "dict", "list", "tuple", "set", "frozenset", "int", "float", "str",
 	     "bytes", "bytearray":
 		return true
+	}
+	return false
+}
+
+ld_cbody_defines_init_subclass :: proc(fn_node: u32) -> bool {
+	init_sub_id := intern("__init_subclass__")
+	for s in list_get(nodes[fn_node].c) {
+		sn := nodes[s]
+		if sn.kind == .Assign && nodes[sn.a].kind == .Subscript &&
+		   nodes[nodes[sn.a].b].kind == .Str_Lit && nodes[nodes[sn.a].b].a == init_sub_id {
+			return true
+		}
+	}
+	return false
+}
+
+ld_classdef_defines_init_subclass :: proc(body_ref: u32) -> bool {
+	init_sub_id := intern("__init_subclass__")
+	for s in list_get(body_ref) {
+		sn := nodes[s]
+		if sn.kind == .Func_Def && sn.a == init_sub_id {
+			return true
+		}
+		if sn.kind == .Assign && nodes[sn.a].kind == .Name && nodes[sn.a].a == init_sub_id {
+			return true
+		}
 	}
 	return false
 }
@@ -4044,6 +4079,9 @@ ld_register_cbody_deferrable :: proc(mi: int, cbody_name: u32, pos: u32) {
 		ck := ld_ref_key(mi, cls_name)
 		ld_cls_deferrable[ck] = true
 		ld_cls_def_pos[ck] = pos
+		if ld_cbody_defines_init_subclass(fn_node) {
+			ld_cls_has_init_subclass[ck] = true
+		}
 	}
 }
 
@@ -4074,6 +4112,9 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 			ck := ld_ref_key(ctx.mi, cls_name)
 			ld_cls_deferrable[ck] = true
 			ld_cls_def_pos[ck] = nd.pos
+			if ld_cbody_defines_init_subclass(fn_node) {
+				ld_cls_has_init_subclass[ck] = true
+			}
 		}
 	}
 	params := list_get(nd.b)
@@ -6078,6 +6119,9 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				ck := ld_ref_key(ctx.mi, nd.a)
 				ld_cls_deferrable[ck] = true
 				ld_cls_def_pos[ck] = nd.pos
+				if ld_classdef_defines_init_subclass(nd.b) {
+					ld_cls_has_init_subclass[ck] = true
+				}
 			}
 		}
 		class_ctx := inner
@@ -9553,6 +9597,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_rt_meth_cls)
 	clear(&ld_cls_deferrable)
 	clear(&ld_cls_def_pos)
+	clear(&ld_cls_has_init_subclass)
 	clear(&ld_mod_getattr_fn)
 	clear(&ld_attr_prefixes)
 	clear(&ld_deferred_globals)
