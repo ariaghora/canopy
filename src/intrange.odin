@@ -1207,6 +1207,9 @@ ir_analyze_stmt :: proc(st: ^IR_State, env: ^IR_Env, id: u32) {
 	if !env.reachable {
 		return
 	}
+	if pr_skip_stmts[id] {
+		return
+	}
 	n := nodes[id]
 	if .Rt_Error in n.flags {
 		return

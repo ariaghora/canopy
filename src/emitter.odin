@@ -172,6 +172,9 @@ emit_c :: proc() -> string {
 	emf_init()
 	emf_globals_register()
 	for s, si in stmts {
+		if pr_skip_stmts[s] {
+			continue
+		}
 		if (si & 63) == 0 && progress_stage_due() {
 			progress_stage_update("module init (%d/%d statements)", si + 1, len(stmts))
 		}
@@ -5157,6 +5160,10 @@ em_block :: proc(ref: u32) {
 	stmts := list_get(ref)
 	i := 0
 	for i < len(stmts) {
+		if pr_skip_stmts[stmts[i]] {
+			i += 1
+			continue
+		}
 		if batch_end := em_try_mod_set_batch(stmts, i); batch_end > i {
 			i = batch_end
 			continue
@@ -5181,6 +5188,9 @@ em_try_mod_set_batch :: proc(stmts: []u32, start: int) -> int {
 	exps := make([dynamic]Mod_Exp, 0, 16, context.temp_allocator)
 	j := start
 	for j < len(stmts) {
+		if pr_skip_stmts[stmts[j]] {
+			break
+		}
 		st := nodes[stmts[j]]
 		if st.kind != .Expr_Stmt {
 			break
