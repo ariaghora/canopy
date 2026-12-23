@@ -2283,10 +2283,7 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			}
 			dump_alias := intern("__canopy_sqlite3_dump")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("sqlite3.dump"), dump_alias})}))
-			iterdump_ref := node_add(Node{kind = .Call, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = intern("getattr")}), b = list_add([]u32{
-				node_add(Node{kind = .Name, pos = 0, a = dump_alias}),
-				node_add(Node{kind = .Str_Lit, pos = 0, a = intern("_iterdump")}),
-			})})
+			iterdump_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = dump_alias}), b = intern("__dict__")})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_ref}))
 			nodes[module_root].a = list_add(out[:])
 		}
@@ -2300,10 +2297,7 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			}
 			u8_alias := intern("__canopy_enc_utf_8")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("encodings.utf_8"), u8_alias})}))
-			getreg_ref := node_add(Node{kind = .Call, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = intern("getattr")}), b = list_add([]u32{
-				node_add(Node{kind = .Name, pos = 0, a = u8_alias}),
-				node_add(Node{kind = .Str_Lit, pos = 0, a = intern("getregentry")}),
-			})})
+			getreg_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = u8_alias}), b = intern("__dict__")})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = getreg_ref}))
 			nodes[module_root].a = list_add(out[:])
 		}
