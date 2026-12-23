@@ -302,6 +302,20 @@ pr_is_meta_key :: proc(name: u32) -> bool {
 	return false
 }
 
+// True for dunder methods that may be invoked implicitly by Python runtime operations.
+// Serialization/copy/introspection dunders (`__reduce__`, `__copy__`, `__signature__`, etc.)
+// are only observed via explicit attribute access or reflection.
+pr_is_implicit_dunder :: proc(id: u32) -> bool {
+	if !ld_is_implicit_dunder(id) {
+		return false
+	}
+	switch intern_get(id) {
+	case "__signature__", "__text_signature__", "__annotate__", "__annotate_func__":
+		return false
+	}
+	return true
+}
+
 pr_is_pure_expr :: proc(n: u32) -> bool {
 	if n == 0 {
 		return true
@@ -1390,7 +1404,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 								dict_pair   = -1,
 								key_name    = kname,
 								target_inst = target_inst,
-								is_dunder   = ck_is_dunder(kname),
+								is_dunder   = pr_is_implicit_dunder(kname),
 								is_property = is_prop,
 							})
 							defined_ns_keys[kname] = true
@@ -1570,7 +1584,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 			dict_pair   = pair,
 			key_name    = kname,
 			target_inst = target_inst,
-			is_dunder   = ck_is_dunder(kname),
+			is_dunder   = pr_is_implicit_dunder(kname),
 		})
 		rc.skip_stmts[assign_idx] = true
 		rc.skip_pairs[pair] = true
@@ -6513,7 +6527,7 @@ prune_program :: proc() {
 				need = true
 			} else if st.cls_dyn_attrs[ck_ckey(cid, cm.name)] {
 				need = true
-			} else if st.cls_escapes[cid] && (st.global_dyn_attrs[cm.name] || ck_is_dunder(cm.name) || pr_matches_global_prefix(&st, cm.name)) {
+			} else if st.cls_escapes[cid] && (st.global_dyn_attrs[cm.name] || pr_is_implicit_dunder(cm.name) || pr_matches_global_prefix(&st, cm.name)) {
 				need = true
 			}
 			if need {
