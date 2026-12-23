@@ -2291,17 +2291,28 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
 			return true
 		case .Name:
-			if .Maybe_Unbound in nd.flags || nd.b == 0 {
+			if nd.b == 0 {
 				return false
 			}
 			sk := symbols[nd.b].kind
-			if sk == .Func || sk == .Class || sk == .Builtin {
-				return true
+			if !(.Maybe_Unbound in nd.flags) {
+				return sk == .Func || sk == .Class || sk == .Builtin || sk == .Global
 			}
-			if sk == .Global {
-				if enc_mi > 0 && ld_in_cycle(enc_mi) {
-					return false
+			// Inside cyclic dynamic init functions (where `unbound_opt` conservatively keeps
+			// `.Maybe_Unbound`), a `from non_cyclic_mod import X` read of an unconditionally
+			// defined symbol in a non-cyclic module cannot raise NameError once its init runs.
+			if sk == .Global && source_is_combined && enc_mi > 0 && ld_in_cycle(enc_mi) {
+				sym_node := symbols[nd.b].node
+				if sym_node != 0 && int(sym_node) < len(nodes) {
+					src_mi := pr_mod_of_pos(st, nodes[sym_node].pos)
+					if src_mi > 0 && src_mi != enc_mi && !ld_in_cycle(src_mi) && !ld_modules[src_mi].has_dyn_attrs {
+						if orig, has_orig := ld_display_names[symbols[nd.b].name]; has_orig && ld_modules[src_mi].uncond_defs[orig] {
+							return true
+						}
+					}
 				}
+			}
+			if sk == .Func || sk == .Class || sk == .Builtin {
 				return true
 			}
 			return false
@@ -2584,7 +2595,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	// re.compile, operator.*getter, stdlib namedtuple, etc.), including inside top-level `if`/`try`.
 	index_pure_top_stmts :: proc(st: ^Prune_State, block: []u32, enc_init: int, enc_mi: int) -> bool {
 		added := false
-		for s in block {
+		for idx := 0; idx < len(block); idx += 1 {
+			s := block[idx]
 			if _, is_rt_s := st.rt_deferred_stmt[s]; is_rt_s {
 				continue
 			}
@@ -2661,6 +2673,21 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				lst.allocator = context.temp_allocator
 			}
 			append(&lst, s)
+			// In cyclic dynamic modules, `ld_expand_dynamic` emits `__canopy_bound_m<TAG>_<name> = True`
+			// immediately after the assignment; pair it with `gsym` so both survive or prune together.
+			if idx + 1 < len(block) {
+				ns := block[idx + 1]
+				nnd := nodes[ns]
+				if nnd.kind == .Assign && nnd.c == 0 && nodes[nnd.a].kind == .Name && nodes[nnd.b].kind == .Bool_Lit {
+					bname := intern_get(nodes[nnd.a].a)
+					if strings.has_prefix(bname, "__canopy_bound_m") &&
+					   strings.has_suffix(bname, pr_display_text(symbols[gsym].name)) {
+						st.deferred_closure_stmt[ns] = gsym
+						st.stmt_enclosing_init[ns] = enc_init
+						append(&lst, ns)
+					}
+				}
+			}
 			st.deferred_by_sym[gsym] = lst
 			if is_nt {
 				st.deferred_namedtuple_syms[gsym] = true
