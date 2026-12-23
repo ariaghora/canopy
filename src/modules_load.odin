@@ -3710,6 +3710,12 @@ ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, 
 						safe := false
 						cname: u32 = 0
 						bnode: u32 = pargs[2] if len(pargs) >= 3 else 0
+						if bnode != 0 && nodes[bnode].kind == .Name && i >= 2 {
+							prev2 := nodes[stmts[i - 2]]
+							if prev2.kind == .Assign && prev2.c == 0 && nodes[prev2.a].kind == .Name && nodes[prev2.a].a == nodes[bnode].a {
+								bnode = prev2.b
+							}
+						}
 						if i + 1 < len(stmts) {
 							next1 := nodes[stmts[i + 1]]
 							if next1.kind == .Assign && nodes[next1.a].kind == .Name {
@@ -4409,7 +4415,7 @@ ld_fixpoint :: proc() {
 			}
 		}
 		if len(ld_deferred_lazy) > 0 {
-			ready_lazy := make([dynamic]int, 0, 8, context.temp_allocator)
+			ready_lazy := make([dynamic]int, 0, 8)
 			for i := 0; i < len(ld_deferred_lazy); i += 1 {
 				ls := &ld_deferred_lazy[i]
 				if ls.scanned {
@@ -4442,6 +4448,7 @@ ld_fixpoint :: proc() {
 					changed = true
 				}
 			}
+			delete(ready_lazy)
 		}
 		if par_worker_count() > 1 {
 			batch := make([dynamic]int, 0, 32, context.temp_allocator)
