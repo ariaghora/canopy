@@ -3560,6 +3560,9 @@ ld_all_class_decos_safe :: proc(rhs: u32, stmts: []u32, prep_var: u32, cls_var: 
 
 // Pure Python builtin base classes that have no user `__init_subclass__` side effects at class creation time.
 ld_is_pure_base_name :: proc(mi: int, id: u32) -> bool {
+	if id != 0 && ld_in_lib(ld_modules[mi].path) && intern_get(id) == "GenericAlias" {
+		return true
+	}
 	if id == 0 || ld_modules[mi].defined[id] {
 		return false
 	}
@@ -3793,6 +3796,134 @@ ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
 	return true
 }
 
+// Returns true if `fn_name` is a single top-level 1-arg decorator in module `mi` that wraps its
+// parameter without calling it at decoration time (e.g. `importlib._bootstrap_external._check_name`).
+ld_is_local_safe_meth_wrapper :: proc(mi: int, fn_name: u32) -> bool {
+	fn_node: u32 = 0
+	fn_count := 0
+	for s in list_get(nodes[ld_modules[mi].root].a) {
+		sn := nodes[s]
+		if sn.kind == .Func_Def && sn.a == fn_name {
+			fn_node = s
+			fn_count += 1
+		} else if sn.kind == .Assign && nodes[sn.a].kind == .Name && nodes[sn.a].a == fn_name {
+			return false
+		}
+	}
+	if fn_count != 1 || fn_node == 0 || .Decorated in nodes[fn_node].flags {
+		return false
+	}
+	params := list_get(nodes[fn_node].b)
+	if len(params) != 3 {
+		return false
+	}
+	param_nm := params[0]
+	if param_nm == 0 || strings.has_prefix(intern_get(param_nm), "*") {
+		return false
+	}
+	expr_safe :: proc(mi: int, e: u32, p: u32) -> bool {
+		if e == 0 {
+			return true
+		}
+		en := nodes[e]
+		#partial switch en.kind {
+		case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit, .Lambda:
+			return true
+		case .Name:
+			return en.a != p
+		case .Attribute:
+			if nodes[en.a].kind == .Name && nodes[en.a].a == p {
+				return true
+			}
+			return expr_safe(mi, en.a, p)
+		case .Unary, .Starred:
+			return expr_safe(mi, en.a, p)
+		case .Binary, .Bool_Op, .Subscript:
+			return expr_safe(mi, en.a, p) && expr_safe(mi, en.b, p)
+		case .Compare:
+			if !expr_safe(mi, en.a, p) { return false }
+			words := list_get(en.b)
+			for i := 1; i < len(words); i += 2 {
+				if !expr_safe(mi, words[i], p) { return false }
+			}
+			return true
+		case .If_Exp, .Slice:
+			return expr_safe(mi, en.a, p) && expr_safe(mi, en.b, p) && expr_safe(mi, en.c, p)
+		case .Tuple_Display, .List_Display, .Set_Display:
+			for it in list_get(en.a) {
+				if !expr_safe(mi, it, p) { return false }
+			}
+			return true
+		case .Dict_Display:
+			words := list_get(en.a)
+			for i := 0; i + 1 < len(words); i += 2 {
+				if !expr_safe(mi, words[i], p) || !expr_safe(mi, words[i + 1], p) { return false }
+			}
+			return true
+		case .Call:
+			// Never allow calling `p(...)` directly.
+			if nodes[en.a].kind == .Name && nodes[en.a].a == p {
+				return false
+			}
+			if !expr_safe(mi, en.a, p) {
+				return false
+			}
+			cn := ""
+			if nodes[en.a].kind == .Name {
+				cn = intern_get(nodes[en.a].a)
+			} else if nodes[en.a].kind == .Attribute {
+				cn = intern_get(nodes[en.a].b)
+			}
+			// Capturing `p` into a wrapper closure env or copying metadata never invokes `p`.
+			if cn == "__canopy_closure" || cn == "getattr" || cn == "hasattr" || cn == "setattr" ||
+			   cn == "wraps" || cn == "update_wrapper" ||
+			   (cn == "_wrap" && ld_in_lib(ld_modules[mi].path)) {
+				return true
+			}
+			for a in list_get(en.b) {
+				if !expr_safe(mi, a, p) { return false }
+			}
+			kw := list_get(en.c)
+			for k := 0; k + 1 < len(kw); k += 2 {
+				if !expr_safe(mi, kw[k + 1], p) { return false }
+			}
+			return true
+		}
+		return false
+	}
+	stmts_safe :: proc(mi: int, ref: u32, p: u32) -> bool {
+		for s in list_get(ref) {
+			sn := nodes[s]
+			#partial switch sn.kind {
+			case .Pass, .Break, .Continue, .Func_Def, .Class_Def:
+				continue
+			case .Expr_Stmt, .Return:
+				if !expr_safe(mi, sn.a, p) { return false }
+			case .Assign:
+				if !expr_safe(mi, sn.a, p) || !expr_safe(mi, sn.b, p) { return false }
+				for t in list_get(sn.c) {
+					if !expr_safe(mi, t, p) { return false }
+				}
+			case .If:
+				if !expr_safe(mi, sn.a, p) || !stmts_safe(mi, sn.b, p) || !stmts_safe(mi, sn.c, p) { return false }
+			case .While:
+				if !expr_safe(mi, sn.a, p) || !stmts_safe(mi, sn.b, p) { return false }
+			case .For:
+				if !expr_safe(mi, sn.b, p) || !stmts_safe(mi, sn.c, p) { return false }
+			case .Try:
+				if !stmts_safe(mi, sn.a, p) || !stmts_safe(mi, sn.c, p) || !stmts_safe(mi, sn.d, p) { return false }
+				for h in list_get(sn.b) {
+					if !stmts_safe(mi, nodes[h].c, p) { return false }
+				}
+			case:
+				return false
+			}
+		}
+		return true
+	}
+	return stmts_safe(mi, nodes[fn_node].c, param_nm)
+}
+
 // Returns true if `deco` is a known side-effect-free stdlib method wrapper decorator
 // (`contextlib.contextmanager`/`asynccontextmanager`, `functools.lru_cache`/`cache`/`cached_property`)
 // that wraps a function at class creation time without calling its body.
@@ -3809,12 +3940,14 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 		}
 	}
 	// Handle decorator factory calls like `@lru_cache(maxsize=128)` -> inspect callee `dn.a`.
+	is_factory := false
 	if dn.kind == .Call {
+		is_factory = true
 		dn = nodes[dn.a]
 	}
 	if dn.kind == .Name {
 		if ld_modules[mi].defined[dn.a] {
-			return false
+			return !is_factory && ld_is_local_safe_meth_wrapper(mi, dn.a)
 		}
 		for st in ld_modules[mi].sites {
 			if site, known := ld_sites[st]; known {
@@ -3826,6 +3959,9 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 							return true
 						}
 						if mt == "functools" && (at == "lru_cache" || at == "cache" || at == "cached_property") {
+							return true
+						}
+						if mt == "warnings" && at == "deprecated" {
 							return true
 						}
 					}
@@ -3851,12 +3987,54 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 						if mt == "functools" && (at == "lru_cache" || at == "cache" || at == "cached_property") {
 							return true
 						}
+						if mt == "warnings" && at == "deprecated" {
+							return true
+						}
 					}
 				}
 			}
 		}
 	}
 	return false
+}
+
+// Eagerly records `ld_cls_deferrable` and `ld_cls_def_pos` when scanning a module-level
+// `__canopy_cbodyN_Cls(__canopy_nsN, ...)` call, before subsequent aliases like `_Cls = Cls`
+// are scanned in the same module.
+ld_register_cbody_deferrable :: proc(mi: int, cbody_name: u32, pos: u32) {
+	fn_node: u32 = 0
+	for f in ld_funcs {
+		if f.mi == mi && f.cls == 0 && f.name == cbody_name {
+			fn_node = f.node
+			break
+		}
+	}
+	if fn_node == 0 || ld_cbody_is_opaque(mi, fn_node) {
+		return
+	}
+	_, _, _, cls_name, bases_node := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), cbody_name)
+	if cls_name == 0 || .Decorated in nodes[fn_node].flags {
+		return
+	}
+	bases_pure := true
+	if bases_node != 0 {
+		bn := nodes[bases_node]
+		if bn.kind != .Tuple_Display {
+			bases_pure = false
+		} else {
+			for it in list_get(bn.a) {
+				if nodes[it].kind != .Name || !ld_is_pure_base_name(mi, nodes[it].a) {
+					bases_pure = false
+					break
+				}
+			}
+		}
+	}
+	if bases_pure {
+		ck := ld_ref_key(mi, cls_name)
+		ld_cls_deferrable[ck] = true
+		ld_cls_def_pos[ck] = pos
+	}
 }
 
 // Scans a non-opaque runtime class body (`__canopy_cbodyN_K(__canopy_nsN)`), deferring lifted method bodies
@@ -3963,6 +4141,25 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 						ld_rt_meth_cls[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = cls_name
 					}
 					si += 1
+					continue
+				}
+			}
+		}
+		// Defer pure descriptor bindings like `__canopy_nsN["__class_getitem__"] = classmethod(_CallableGenericAlias)`
+		// on a deferrable class until the owning class is reachable.
+		if cls_name != 0 && ld_cls_deferrable[ld_ref_key(ctx.mi, cls_name)] {
+			sn := nodes[s]
+			if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Subscript &&
+			   nodes[nodes[sn.a].a].kind == .Name && nodes[nodes[sn.a].a].a == ns_param &&
+			   nodes[sn.b].kind == .Call && nodes[sn.b].c == 0 && nodes[nodes[sn.b].a].kind == .Name {
+				ct := intern_get(nodes[nodes[sn.b].a].a)
+				cargs := list_get(nodes[sn.b].b)
+				if (ct == "classmethod" || ct == "staticmethod" || ct == "property") &&
+				   !ld_modules[ctx.mi].defined[nodes[nodes[sn.b].a].a] &&
+				   len(cargs) == 1 && nodes[cargs[0]].kind == .Name &&
+				   ld_is_pure_container_expr(ctx.mi, cargs[0], sn.pos) {
+					ld_scan_expr(nodes[sn.a].b)
+					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = cls_name, expr = cargs[0]})
 					continue
 				}
 			}
@@ -4484,7 +4681,9 @@ ld_fixpoint :: proc() {
 			if dg.scanned {
 				continue
 			}
-			if ld_all_reachable || ld_globals_mods[dg.mi] || ld_mod_escaped(dg.mi) || ld_mod_ref(dg.mi, dg.name, 0) {
+			if ld_all_reachable || ld_globals_mods[dg.mi] || ld_mod_ref(dg.mi, dg.name, 0) ||
+			   (ld_mod_escaped(dg.mi) && (ld_mod_computed_refl[dg.mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[dg.mi].name_text)])) ||
+			   (ld_cls_deferrable[ld_ref_key(dg.mi, dg.name)] && ld_cls_reachable(dg.mi, dg.name)) {
 				dg.scanned = true
 				saved_source, saved_path, saved_cur := ld_enter(dg.mi)
 				ld_scan_expr(dg.expr)
@@ -5192,11 +5391,14 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			}
 		}
 		// 1-arg `dir(obj)` / `vars(obj)` inspects `obj`, never the enclosing module's globals.
-		// If `obj` resolves to a module, mark all of that module's attributes reachable.
+		// `vars(mod)` exposes the module's `__dict__` values, so mark all of its attributes reachable;
+		// `dir(mod)` only lists attribute names without invoking functions or reading values.
 		is_dir_or_vars_1arg := callee.kind == .Name && (cn == "dir" || cn == "vars") &&
 			nd.c == 0 && len(list_get(nd.b)) == 1 && nodes[list_get(nd.b)[0]].kind != .Starred
 		if is_dir_or_vars_1arg {
-			ld_mark_refl_target_mod(cur, args[0])
+			if cn == "vars" {
+				ld_mark_refl_target_mod(cur, args[0])
+			}
 			ld_scan_expr(nd.a, false)
 		} else {
 			ld_scan_expr(nd.a)
@@ -5465,6 +5667,10 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 	case .Expr_Stmt, .Return:
 		if nd.kind == .Expr_Stmt && ld_globals_helper_call(ctx, s) {
 			return
+		}
+		if ctx.func == 0 && nd.kind == .Expr_Stmt && nodes[nd.a].kind == .Call &&
+		   nodes[nodes[nd.a].a].kind == .Name && rtc_body_name(nodes[nodes[nd.a].a].a) {
+			ld_register_cbody_deferrable(ctx.mi, nodes[nodes[nd.a].a].a, nd.pos)
 		}
 		ld_scan_expr(nd.a)
 	case .Assign:
