@@ -197,6 +197,7 @@ Prune_State :: struct {
 	mod_global_syms:        map[u32]bool, // module-level globals exclusively holding a ModuleType object
 	mod_sym_to_mi:          map[u32]int,  // global sym -> exact ld_modules idx (>=0) or -2 (native module)
 	native_opaque_syms:     map[u32]bool, // global syms exclusively holding native CFFI ext/lib/ffi objects
+	write_only_mod_dict:    map[u32]bool, // `d = mod.__dict__` Assign nodes where `d` is only ever subscript-stored or deleted (never read/escaped)
 	mod_obj_vars:           [16]u32,      // stack-local names known to hold a ModuleType in current function
 	mod_obj_var_n:          int,
 	self_inst_vars:         [4]u32,       // stack-local names assigned `self.__class__(...)` / `self.__class__.__new__(...)`
@@ -3213,6 +3214,85 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			break
 		}
 	}
+
+	// Detect write-only module `__dict__` aliases (`d = mod.__dict__` followed only by `d[k] = v`
+	// and optional `del d`, e.g. `inspect.py` populating `CO_*` constants) so writing into a module's
+	// own namespace does not mark the entire module opaque and keep unrelated exports alive.
+	dict_cand_stmts := make(map[u32]u32, 16, context.temp_allocator) // sym -> Assign stmt node
+	dict_cand_bad := make(map[u32]bool, 16, context.temp_allocator)
+	for ni in 1 ..< len(nodes) {
+		nd := nodes[ni]
+		if nd.kind == .Assign && nd.c == 0 && nd.a != 0 && nd.b != 0 &&
+		   nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) &&
+		   symbols[nodes[nd.a].b].kind == .Global && symbols[nodes[nd.a].b].glob == 0 {
+			gsym := nodes[nd.a].b
+			rhs := nodes[nd.b]
+			if rhs.kind == .None_Lit {
+				continue
+			}
+			if rhs.kind == .Attribute && rhs.b == st.dict_id && pr_is_module_obj_expr(st, rhs.a) {
+				if prev, dup := dict_cand_stmts[gsym]; dup && prev != u32(ni) {
+					dict_cand_bad[gsym] = true
+				} else {
+					dict_cand_stmts[gsym] = u32(ni)
+				}
+			} else {
+				dict_cand_bad[gsym] = true
+			}
+		}
+	}
+	for gsym in dict_cand_bad {
+		delete_key(&dict_cand_stmts, gsym)
+	}
+	if len(dict_cand_stmts) > 0 {
+		// Mark every Name node ID that appears in a provably write-only position for a candidate sym.
+		allowed_name_nodes := make(map[u32]bool, 64, context.temp_allocator)
+		for ni in 1 ..< len(nodes) {
+			nd := nodes[ni]
+			#partial switch nd.kind {
+			case .Assign:
+				if nd.c == 0 && nd.a != 0 {
+					an := nodes[nd.a]
+					if an.kind == .Name && an.b != 0 && (an.b in dict_cand_stmts) {
+						if dict_cand_stmts[an.b] == u32(ni) || (nd.b != 0 && nodes[nd.b].kind == .None_Lit) {
+							allowed_name_nodes[nd.a] = true
+						}
+					} else if an.kind == .Subscript && an.a != 0 && nodes[an.a].kind == .Name &&
+					          nodes[an.a].b != 0 && (nodes[an.a].b in dict_cand_stmts) {
+						allowed_name_nodes[an.a] = true
+					}
+				}
+			case .Del:
+				for t in list_get(nd.a) {
+					if nodes[t].kind == .Name && nodes[t].b != 0 && (nodes[t].b in dict_cand_stmts) {
+						allowed_name_nodes[t] = true
+					}
+				}
+			case .Call:
+				// Ignore synthetic `__canopy_mod_set(m, "d", d)` if `d` is deleted before module finishes.
+				if nd.builtin == .Mod_Set {
+					args := list_get(nd.b)
+					if len(args) == 3 && nodes[args[2]].kind == .Name && nodes[args[2]].b != 0 && (nodes[args[2]].b in dict_cand_stmts) {
+						allowed_name_nodes[args[2]] = true
+					}
+				}
+			}
+		}
+		// Any occurrence of a candidate sym outside `allowed_name_nodes` disqualifies it.
+		for ni in 1 ..< len(nodes) {
+			nd := nodes[ni]
+			if nd.kind == .Name && nd.b != 0 && (nd.b in dict_cand_stmts) {
+				if !allowed_name_nodes[u32(ni)] {
+					dict_cand_bad[nd.b] = true
+				}
+			}
+		}
+		for gsym, stmt_id in dict_cand_stmts {
+			if !dict_cand_bad[gsym] {
+				st.write_only_mod_dict[stmt_id] = true
+			}
+		}
+	}
 }
 
 pr_parse_getmod_idx :: proc(name: string) -> (int, bool) {
@@ -4291,6 +4371,11 @@ pr_scan_stmt :: proc(st: ^Prune_State, s: u32) {
 		if _, is_alias := st.rt_alias_stmt[s]; is_alias {
 			return
 		}
+		// Write-only `d = mod.__dict__`: keep `mod` alive without marking `mod` opaque.
+		if st.write_only_mod_dict[s] {
+			pr_scan_expr(st, nodes[nd.b].a, false)
+			return
+		}
 		// Aliasing `typing.runtime_checkable` (e.g. `typing_extensions.runtime_checkable = typing.runtime_checkable`)
 		// preserves call-site scoping without marking `runtime_checkable` as an unconstrained escaping value.
 		if nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && st.rc_alias_syms[nodes[nd.a].b] &&
@@ -5277,6 +5362,17 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				}
 			} else if cid, ok := pr_node_static_cls_cid(args[0]); ok {
 				pr_mark_cls_all_slots(st, cid)
+			} else if nd.builtin == .Setattr {
+				if r_mi, r_kind := pr_resolve_mod_idx(st, args[0], nd.pos); r_kind == .Py_Mod {
+					// `setattr(mod, k, v)` only writes into `mod`'s namespace; it does not read existing exports.
+					pr_mark_mod_init_demanded(st, r_mi)
+				} else if r_kind == .Native_Mod {
+					// Native module setattr
+				} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
+					// Scoped receiver
+				} else if pr_may_be_user_obj(ot) {
+					pr_mark_computed_set_refl(st)
+				}
 			} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 				// Scoped to known module, runtime class, or self/cls hierarchy.
 			} else if pr_may_be_user_obj(ot) {
@@ -5317,6 +5413,11 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 		pr_mark_global_attr(st, st.send_id)
 		pr_mark_global_attr(st, st.throw_id)
 		pr_mark_global_attr(st, st.close_id)
+	case .Mod_Star:
+		args := list_get(nd.b)
+		if len(args) >= 2 {
+			pr_note_mod_reflection(st, args[1], nd.pos)
+		}
 	case .Eval, .Exec:
 		if !pr_is_safe_lib_eval_exec(nd.pos) {
 			pr_mark_all_reflection(st)
@@ -5795,6 +5896,7 @@ prune_program :: proc() {
 		mod_global_syms   = make(map[u32]bool, 64, context.temp_allocator),
 		mod_sym_to_mi     = make(map[u32]int, 64, context.temp_allocator),
 		native_opaque_syms = make(map[u32]bool, 16, context.temp_allocator),
+		write_only_mod_dict = make(map[u32]bool, 16, context.temp_allocator),
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
 		mro_loop_rc       = -1,
