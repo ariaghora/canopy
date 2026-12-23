@@ -6855,9 +6855,9 @@ prune_program :: proc() {
 				if m.live {
 					continue
 				}
-				if keep_all || (m.doc_trigger && rc.used && st.doc_attr_read) ||
-				   (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
-				   (rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
+				if keep_all || (m.doc_trigger && ((rc.used && st.doc_attr_read) || rc.has_cls_attr_read)) ||
+				   (!m.doc_trigger && rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
+				   (!m.doc_trigger && rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
 					m.live = true
 					pr_mark_inst(&st, m.target_inst)
 					// Scan closure capture/default args now that this method is live.
