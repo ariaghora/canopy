@@ -255,6 +255,9 @@ split_non_main_untagged :: proc() -> map[string]struct{} {
 		if (s.kind != .Global && s.kind != .Func && s.kind != .Class) || s.node == 0 || int(s.node) >= len(nodes) {
 			continue
 		}
+		if s.kind == .Global && len(em_sym_live) == len(symbols) && !em_sym_live[sid] {
+			continue
+		}
 		if unit_of_pos(nodes[s.node].pos) == 0 {
 			continue
 		}
@@ -736,12 +739,14 @@ split_program :: proc(c_text: string) -> (units: []Split_Unit, ok: bool) {
 			append(b, idx)
 		}
 	}
-	owners := make([]int, len(owner_map))
-	oi_k := 0
-	for o in owner_map {
-		owners[oi_k] = o
-		oi_k += 1
+	owners_dyn := make([dynamic]int, 0, len(owner_map))
+	for o, b in owner_map {
+		if o != 0 && len(b) == 0 {
+			continue
+		}
+		append(&owners_dyn, o)
 	}
+	owners := owners_dyn[:]
 	slice_sort_ints(owners)
 
 	owner_buckets := make([][]int, len(owners))

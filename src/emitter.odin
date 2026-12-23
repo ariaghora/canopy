@@ -48,6 +48,15 @@ em_id_anext: u32
 em_use_mod_frames: bool // program calls sys._getframe / sys._getframemodulename: track active module name per call frame
 em_progress_done: int
 em_progress_total: int
+em_cls_live: []bool // post-prune live static classes (classes[cid])
+em_sym_live: []bool // post-prune live Global symbols (symbols[gid])
+em_stmt_skip: map[u32]bool // post-prune dead top-level pure-constant placeholder Assign statements
+em_live_mods: map[int]bool // post-prune Python modules with surviving code/data/references
+em_sys_mod_live: map[int]bool // post-prune non-dyn Python modules live in sys.modules
+em_rt_units_extra: map[string]bool // extra on-demand RT_UNITS required directly by emitted C (e.g. map/filter/input)
+em_post_native_mods: map[string]bool // post-prune native core modules referenced by surviving code
+em_has_globals_call: bool // post-prune surviving globals()[...] access
+em_mod_obj_used: bool // post-prune surviving __canopy_mkmod / ATTR_MOD_GLOBAL reference
 
 em_emit_mod_dirty :: proc(owner: int, val_expr := "", val_type := TY_INVALID) {
 	em_mod_roots_owners[owner] = {}
@@ -85,6 +94,733 @@ static rt_num em_check_num(rt_val v, unsigned mask) {
 
 `
 
+em_post_mark_native :: proc(name: string) {
+	em_post_native_mods[name] = true
+	if name == "annotationlib" || name == "_typing" {
+		em_post_native_mods["_eval"] = true
+	}
+}
+
+em_post_mark_type :: proc(t: Type_Id) {
+	if t == TY_INVALID || int(t) >= len(types) {
+		return
+	}
+	#partial switch types[t].kind {
+	case .Instance, .Class_Obj:
+		cid := int(types[t].a)
+		if cid >= 0 && cid < len(em_cls_live) {
+			em_cls_live[cid] = true
+		}
+	}
+}
+
+em_post_mark_isinstance_classes :: proc(t: u32) {
+	if t == 0 {
+		return
+	}
+	nd := nodes[t]
+	if nd.kind == .Binary && nd.op == .Bit_Or {
+		em_post_mark_isinstance_classes(nd.a)
+		em_post_mark_isinstance_classes(nd.b)
+		return
+	}
+	members := []u32{t}
+	if nd.kind == .Tuple_Display {
+		members = list_get(nd.a)
+	}
+	for m in members {
+		if nodes[m].c > 0 {
+			cid := int(nodes[m].c - 1)
+			if cid >= 0 && cid < len(em_cls_live) {
+				em_cls_live[cid] = true
+			}
+		}
+	}
+}
+
+em_post_is_pure_const_lit :: proc(i: u32) -> bool {
+	if i == 0 || .Rt_Error in nodes[i].flags {
+		return false
+	}
+	#partial switch nodes[i].kind {
+	case .None_Lit, .Bool_Lit, .Float_Lit, .Str_Lit, .Ellipsis_Lit:
+		return true
+	case .Int_Lit:
+		return !(.Big_Lit in nodes[i].flags)
+	}
+	return false
+}
+
+em_post_is_dead_placeholder_assign :: proc(s: u32) -> (gsym: u32, ok: bool) {
+	n := nodes[s]
+	if n.kind != .Assign || n.c != 0 || emf_flagged(s) || emf_flagged(n.a) || emf_flagged(n.b) {
+		return 0, false
+	}
+	tn := nodes[n.a]
+	if tn.kind != .Name || tn.b == 0 || tn.a == u32(Name_Id.Dunder_Name) {
+		return 0, false
+	}
+	sym := symbols[tn.b]
+	if sym.kind != .Global {
+		return 0, false
+	}
+	if !em_post_is_pure_const_lit(n.b) {
+		return 0, false
+	}
+	vt := nodes[n.b].type
+	nt := em_name_type(n.a)
+	if vt == TY_INVALID || nt == TY_INVALID {
+		return 0, false
+	}
+	tk := types[nt].kind
+	vk := types[vt].kind
+	if tk != vk && tk != .Value && tk != .Num {
+		return 0, false
+	}
+	return tn.b, true
+}
+
+em_post_tmpl_has_name_default :: proc(tm: Func_Template) -> bool {
+	if !emf_needs_record(tm) {
+		return false
+	}
+	inst := ck_insts[tm.dyn_inst]
+	params := list_get(nodes[inst.node].b)
+	npos := param_npos(params)
+	first := npos - emf_param_defaults(inst.node)
+	for k in first ..< npos {
+		_, def := param_split(params[3 * k + 1])
+		if nodes[def].kind == .Name {
+			return true
+		}
+	}
+	return false
+}
+
+em_post_stmt_is_noop :: proc(s: u32) -> bool {
+	if pr_skip_stmts[s] || em_stmt_skip[s] {
+		return true
+	}
+	n := nodes[s]
+	#partial switch n.kind {
+	case .Pass, .Import, .Import_From:
+		return true
+	case .Expr_Stmt:
+		if !emf_flagged(s) {
+			#partial switch nodes[n.a].kind {
+			case .Str_Lit, .Int_Lit, .Float_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
+				return true
+			}
+		}
+	case .Func_Def:
+		if len(ck_insts) == 0 {
+			return true
+		}
+		t := emf_tmpl_of_def(s)
+		if t < 0 || !emf_needs_record(ck_tmpls[t]) {
+			return true
+		}
+		if !ck_tmpls[t].slot && !em_post_tmpl_has_name_default(ck_tmpls[t]) {
+			return true
+		}
+	case .Class_Def:
+		cid := int(n.c)
+		if cid < 0 || cid >= len(em_cls_live) || !em_cls_live[cid] {
+			return true
+		}
+		ci := classes[cid]
+		has_slot := false
+		for m in ci.methods {
+			if cmethods[m].needs_slot {
+				has_slot = true
+				break
+			}
+		}
+		reg_glob := (symbols[ci.sym].glob & GLOB_READ != 0) && (em_has_globals_call || em_post_native_mods["_eval"])
+		if !ci.dyn && !has_slot && !reg_glob {
+			return true
+		}
+	}
+	return false
+}
+
+Em_Post_Ctx :: struct {
+	gf_id:       u32,
+	gfm_id:      u32,
+	cls_of_sym:  map[u32]int,
+	mod_by_name: map[string]int,
+	dir0_mods:   map[int]bool,
+	in_func:     bool,
+}
+
+em_post_scan_node :: proc(ctx: ^Em_Post_Ctx, id: u32) {
+	if id == 0 || int(id) >= len(nodes) || pr_skip_stmts[id] {
+		return
+	}
+	n := nodes[id]
+	em_post_mark_type(n.type)
+	#partial switch n.kind {
+	case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit, .Pass, .Break, .Continue, .Import, .Import_From:
+		return
+	case .Name:
+		if n.a == ctx.gf_id || n.a == ctx.gfm_id {
+			em_use_mod_frames = true
+		}
+		if n.d == ATTR_NATIVE && n.b == 0 {
+			mod_name := intern_get(n.c)
+			em_post_mark_native(mod_name)
+			if mod_name == "sys" || mod_name == "builtins" {
+				em_post_mark_native("_io")
+			}
+			if mod_name == "builtins" {
+				em_post_mark_native("_eval")
+			}
+			return
+		}
+		if n.d == ATTR_MOD_GLOBAL && n.b == 0 {
+			em_mod_obj_used = true
+			if mi, ok := ctx.mod_by_name[intern_get(n.c)]; ok {
+				em_live_mods[mi] = true
+			}
+			return
+		}
+		if n.b != 0 && int(n.b) < len(symbols) {
+			sym := symbols[n.b]
+			em_post_mark_type(sym.type)
+			#partial switch sym.kind {
+			case .Global:
+				em_sym_live[n.b] = true
+			case .Class:
+				if cid, ok := ctx.cls_of_sym[n.b]; ok {
+					em_cls_live[cid] = true
+				}
+			case .Builtin:
+				#partial switch sym.builtin {
+				case .Open:
+					em_post_mark_native("_io")
+				case .Eval, .Exec, .Compile, .Dunder_Import:
+					em_post_mark_native("_eval")
+				case .Misc_Fn:
+					if intern_get(n.a) == "input" {
+						em_rt_units_extra["rt_core_builtins"] = true
+					}
+				case:
+					tcn := ck_type_class_name(n.a)
+					if tcn == "map" || tcn == "filter" {
+						em_rt_units_extra["rt_core_itertools"] = true
+					}
+				}
+			}
+		}
+	case .Unary, .Starred, .Expr_Stmt, .Return:
+		em_post_scan_node(ctx, n.a)
+	case .Binary, .Bool_Op, .Walrus:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+	case .If_Exp, .Slice:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+		em_post_scan_node(ctx, n.c)
+	case .Compare:
+		em_post_scan_node(ctx, n.a)
+		pairs := list_get(n.b)
+		for k := 1; k < len(pairs); k += 2 {
+			em_post_scan_node(ctx, pairs[k])
+		}
+	case .Attribute:
+		if n.b == ctx.gf_id || n.b == ctx.gfm_id {
+			em_use_mod_frames = true
+		}
+		switch n.d {
+		case ATTR_NATIVE:
+			mod_name := intern_get(n.c)
+			attr_name := intern_get(n.b)
+			em_post_mark_native(mod_name)
+			if (mod_name == "sys" && (attr_name == "stdin" || attr_name == "stdout" || attr_name == "stderr")) ||
+				(mod_name == "builtins" && attr_name == "open") {
+				em_post_mark_native("_io")
+			}
+			if mod_name == "builtins" && (attr_name == "eval" || attr_name == "exec" || attr_name == "compile") {
+				em_post_mark_native("_eval")
+			}
+		case ATTR_FIELD:
+			em_post_scan_node(ctx, n.a)
+			if n.a != 0 && nodes[n.a].type != TY_INVALID && types[nodes[n.a].type].kind == .Instance {
+				cid := int(types[nodes[n.a].type].a)
+				if cid >= 0 && cid < len(em_cls_live) {
+					em_cls_live[cid] = true
+				}
+			}
+		case ATTR_CLASS_ATTR, ATTR_CLASS_SLOT:
+			cid := int(n.c)
+			if cid >= 0 && cid < len(em_cls_live) {
+				em_cls_live[cid] = true
+			}
+		case ATTR_SUPER:
+			em_post_scan_node(ctx, n.a)
+			if n.a != 0 && nodes[n.a].c != 0 {
+				cid := int(n.c)
+				if cid >= 0 && cid < len(em_cls_live) {
+					em_cls_live[cid] = true
+				}
+			}
+		case:
+			em_post_scan_node(ctx, n.a)
+		}
+	case .Subscript:
+		if n.c == GLOBALS_ACCESS {
+			em_has_globals_call = true
+		}
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+	case .Call:
+		if n.builtin == .None {
+			#partial switch Method(n.d) {
+			case .Construct, .Construct_Dyn:
+				cid := int(n.e)
+				if cid >= 0 && cid < len(em_cls_live) {
+					em_cls_live[cid] = true
+				}
+			case .User_Direct:
+				if n.e > 0 && int(n.e) < len(cmethods) {
+					cid := int(cmethods[n.e].cls)
+					if cid >= 0 && cid < len(em_cls_live) {
+						em_cls_live[cid] = true
+					}
+				}
+			case .Super_Call:
+				if n.a != 0 && nodes[n.a].a != 0 && nodes[nodes[n.a].a].c != 0 {
+					cid := int(n.e)
+					if cid >= 0 && cid < len(em_cls_live) {
+						em_cls_live[cid] = true
+					}
+				}
+			}
+			em_post_scan_node(ctx, n.a)
+		} else {
+			#partial switch n.builtin {
+			case .Open:
+				em_post_mark_native("_io")
+			case .Eval, .Exec, .Compile, .Dunder_Import:
+				em_post_mark_native("_eval")
+			case .Globals:
+				em_has_globals_call = true
+			case .Map, .Filter:
+				em_rt_units_extra["rt_core_itertools"] = true
+			case .Misc_Fn:
+				if n.a != 0 && nodes[n.a].kind == .Name {
+					mname := intern_get(nodes[n.a].a)
+					if mname == "input" {
+						em_rt_units_extra["rt_core_builtins"] = true
+					} else if mname == "dir" && len(list_get(n.b)) == 0 && !ctx.in_func {
+						mi, _ := ld_module_of_pos(n.pos)
+						ctx.dir0_mods[mi] = true
+					}
+				}
+			case .Isinstance:
+				args := list_get(n.b)
+				if n.d & ISA_CLASS != 0 && len(args) >= 2 {
+					em_post_mark_isinstance_classes(args[1])
+				}
+			case .Mod_New:
+				em_mod_obj_used = true
+				args := list_get(n.b)
+				if len(args) >= 1 && nodes[args[0]].kind == .Str_Lit {
+					if mi, ok := ctx.mod_by_name[intern_get(nodes[args[0]].a)]; ok {
+						em_live_mods[mi] = true
+					}
+				}
+			}
+		}
+		for arg in list_get(n.b) {
+			em_post_scan_node(ctx, arg)
+		}
+		kws := list_get(n.c)
+		for k := 0; k + 1 < len(kws); k += 2 {
+			em_post_scan_node(ctx, kws[k + 1])
+		}
+	case .List_Display, .Tuple_Display, .Set_Display:
+		for item in list_get(n.a) {
+			em_post_scan_node(ctx, item)
+		}
+	case .Dict_Display:
+		words := list_get(n.a)
+		for k := 0; k + 1 < len(words); k += 2 {
+			if !is_dict_unpack_key(words[k]) {
+				em_post_scan_node(ctx, words[k])
+			}
+			em_post_scan_node(ctx, words[k + 1])
+		}
+	case .List_Comp, .Gen_Exp:
+		em_post_scan_node(ctx, n.a)
+		for cl in list_get(n.b) {
+			cn := nodes[cl]
+			em_post_scan_node(ctx, cn.a)
+			em_post_scan_node(ctx, cn.b)
+			for flt in list_get(cn.c) {
+				em_post_scan_node(ctx, flt)
+			}
+		}
+	case .Super:
+		if n.c != 0 {
+			cid := int(n.c - 1)
+			if cid >= 0 && cid < len(em_cls_live) {
+				em_cls_live[cid] = true
+			}
+		} else {
+			em_post_scan_node(ctx, n.a)
+		}
+		em_post_scan_node(ctx, n.b)
+	case .Lambda:
+		// Lambda body is scanned via ck_insts[k].used
+	case .Assign:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+		for t in list_get(n.c) {
+			em_post_scan_node(ctx, t)
+		}
+	case .Ann_Assign:
+		if n.c != 0 {
+			em_post_scan_node(ctx, n.a)
+			em_post_scan_node(ctx, n.c)
+		}
+	case .Aug_Assign:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+	case .Del:
+		for t in list_get(n.a) {
+			em_post_scan_node(ctx, t)
+		}
+	case .Assert:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+	case .Raise:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+	case .If:
+		em_post_scan_node(ctx, n.a)
+		for s in list_get(n.b) {
+			em_post_scan_node(ctx, s)
+		}
+		for s in list_get(n.c) {
+			em_post_scan_node(ctx, s)
+		}
+	case .While:
+		em_post_scan_node(ctx, n.a)
+		for s in list_get(n.b) {
+			em_post_scan_node(ctx, s)
+		}
+		for s in list_get(n.c) {
+			em_post_scan_node(ctx, s)
+		}
+	case .For:
+		em_post_scan_node(ctx, n.a)
+		em_post_scan_node(ctx, n.b)
+		for s in list_get(n.c) {
+			em_post_scan_node(ctx, s)
+		}
+		for s in list_get(n.d) {
+			em_post_scan_node(ctx, s)
+		}
+	case .Try:
+		for s in list_get(n.a) {
+			em_post_scan_node(ctx, s)
+		}
+		for h in list_get(n.b) {
+			hn := nodes[h]
+			em_post_scan_node(ctx, hn.a)
+			for s in list_get(hn.c) {
+				em_post_scan_node(ctx, s)
+			}
+		}
+		for s in list_get(n.c) {
+			em_post_scan_node(ctx, s)
+		}
+		for s in list_get(n.d) {
+			em_post_scan_node(ctx, s)
+		}
+	}
+}
+
+em_post_scan_func_defaults :: proc(ctx: ^Em_Post_Ctx, fn: u32) {
+	params := list_get(nodes[fn].b)
+	count := len(params) / 3
+	for k in 0 ..< count {
+		_, def := param_split(params[3 * k + 1])
+		if def != 0 {
+			em_post_scan_node(ctx, def)
+		}
+	}
+}
+
+em_post_prune_analyze :: proc(stmts: []u32) {
+	em_cls_live = make([]bool, len(classes), vmem.arena_allocator(&c_arena))
+	em_sym_live = make([]bool, len(symbols), vmem.arena_allocator(&c_arena))
+	clear(&em_stmt_skip)
+	clear(&em_live_mods)
+	clear(&em_sys_mod_live)
+	clear(&em_rt_units_extra)
+	clear(&em_post_native_mods)
+	em_has_globals_call = false
+	em_mod_obj_used = false
+	em_use_mod_frames = false
+
+	ctx := Em_Post_Ctx {
+		gf_id       = intern("_getframe"),
+		gfm_id      = intern("_getframemodulename"),
+		cls_of_sym  = make(map[u32]int, len(classes), context.temp_allocator),
+		mod_by_name = make(map[string]int, len(ld_modules), context.temp_allocator),
+		dir0_mods   = make(map[int]bool, 4, context.temp_allocator),
+	}
+	for ci, cid in classes {
+		ctx.cls_of_sym[ci.sym] = cid
+	}
+	for mi in 1 ..< len(ld_modules) {
+		mn := ld_modules[mi].shown_name if ld_modules[mi].shown_name != "" else ld_modules[mi].name_text
+		if mn != "" {
+			ctx.mod_by_name[mn] = mi
+		}
+		if ld_modules[mi].name_text != "" {
+			ctx.mod_by_name[ld_modules[mi].name_text] = mi
+		}
+	}
+
+	// 1. Scan surviving function instances, their signatures/locals/defaults, and surviving templates.
+	live_func_nodes := make(map[u32]bool, len(ck_insts) + len(cmethods), context.temp_allocator)
+	ctx.in_func = true
+	for inst in ck_insts {
+		if !inst.used {
+			continue
+		}
+		live_func_nodes[inst.node] = true
+		ft := types[nodes[inst.node].type]
+		em_post_mark_type(ft.a)
+		for pt in list_get(ft.b) {
+			em_post_mark_type(pt)
+		}
+		if locals, ok := em_func_locals[inst.node]; ok {
+			for lid in locals {
+				em_post_mark_type(symbols[lid].type)
+			}
+		}
+		em_post_scan_func_defaults(&ctx, inst.node)
+		for s in list_get(nodes[inst.node].c) {
+			em_post_scan_node(&ctx, s)
+		}
+	}
+	for tm in ck_tmpls {
+		if !emf_needs_record(tm) {
+			continue
+		}
+		if tm.slot && tm.slot_sym != 0 {
+			em_sym_live[tm.slot_sym] = true
+		}
+		em_post_scan_func_defaults(&ctx, ck_insts[tm.dyn_inst].node)
+	}
+
+	// 2. Scan surviving static class methods and mark their owning classes live.
+	for ci, cid in classes {
+		for m in ci.methods {
+			cm := cmethods[m]
+			if !cm.live && !cm.needs_slot {
+				continue
+			}
+			em_cls_live[cid] = true
+			if cm.live {
+				live_func_nodes[cm.node] = true
+				ft := types[nodes[cm.node].type]
+				em_post_mark_type(ft.a)
+				for pt in list_get(ft.b) {
+					em_post_mark_type(pt)
+				}
+				if locals, ok := em_func_locals[cm.node]; ok {
+					for lid in locals {
+						em_post_mark_type(symbols[lid].type)
+					}
+				}
+				for s in list_get(nodes[cm.node].c) {
+					em_post_scan_node(&ctx, s)
+				}
+			}
+			if cm.needs_slot {
+				em_post_scan_func_defaults(&ctx, cm.node)
+			}
+		}
+	}
+
+	// 3. Scan surviving top-level statements, deferring pure-constant placeholder assigns to dead globals.
+	ctx.in_func = false
+	Deferred_Assign :: struct {
+		stmt: u32,
+		gsym: u32,
+	}
+	deferred := make([dynamic]Deferred_Assign, 0, 128, context.temp_allocator)
+	for s in stmts {
+		if pr_skip_stmts[s] {
+			continue
+		}
+		n := nodes[s]
+		#partial switch n.kind {
+		case .Pass, .Import, .Import_From, .Func_Def, .Class_Def:
+			continue
+		case .Expr_Stmt:
+			if !emf_flagged(s) {
+				#partial switch nodes[n.a].kind {
+				case .Str_Lit, .Int_Lit, .Float_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit:
+					continue
+				}
+			}
+		}
+		if gsym, is_ph := em_post_is_dead_placeholder_assign(s); is_ph {
+			append(&deferred, Deferred_Assign{stmt = s, gsym = gsym})
+			continue
+		}
+		em_post_scan_node(&ctx, s)
+	}
+
+	// 4. Mark globals/classes exposed to surviving globals() / eval() / 0-arg dir().
+	if em_has_globals_call || em_post_native_mods["_eval"] {
+		for gsym, gid in symbols {
+			if gsym.kind == .Global && gsym.glob != 0 && types[gsym.type].kind == .Value {
+				em_sym_live[gid] = true
+			}
+		}
+		for ci, cid in classes {
+			if symbols[ci.sym].glob & GLOB_READ != 0 {
+				em_cls_live[cid] = true
+			}
+		}
+	}
+	if len(ctx.dir0_mods) > 0 {
+		for gsym, gid in symbols {
+			if gsym.kind != .Global {
+				continue
+			}
+			owner := split_tag_owner(fmt.tprintf("py_%s", intern_get(gsym.name)))
+			if ctx.dir0_mods[owner] {
+				em_sym_live[gid] = true
+			}
+		}
+	}
+
+	// 5. Propagate live static classes to all base classes and record live native base modules.
+	for {
+		changed := false
+		for cid in 0 ..< len(classes) {
+			if !em_cls_live[cid] {
+				continue
+			}
+			for b in classes[cid].bases {
+				if b.cid >= 0 && b.cid < len(classes) && !em_cls_live[b.cid] {
+					em_cls_live[b.cid] = true
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for cid in 0 ..< len(classes) {
+		if !em_cls_live[cid] {
+			continue
+		}
+		for b in classes[cid].bases {
+			if b.native {
+				for nb in NATIVE_BASES {
+					if intern(nb.c_class) == b.name {
+						em_post_mark_native(nb.module)
+					}
+				}
+			}
+		}
+	}
+
+	// 6. Finalize skipped pure-constant placeholder assigns whose target global is completely dead.
+	for d in deferred {
+		if !em_sym_live[d.gsym] {
+			em_stmt_skip[d.stmt] = true
+		}
+	}
+
+	// 7. Recompute post-prune live Python modules and sys.modules reachability.
+	em_live_mods[0] = true
+	dyn_init_live := make(map[int]bool, len(ld_modules), context.temp_allocator)
+	for inst in ck_insts {
+		if !inst.used {
+			continue
+		}
+		em_live_mods[split_tag_owner(inst.cname)] = true
+	}
+	for mi in 1 ..< len(ld_modules) {
+		if ld_modules[mi].dyn && ld_modules[mi].dyn_name != 0 {
+			for inst in ck_insts {
+				if inst.used && nodes[inst.node].a == ld_modules[mi].dyn_name && len(list_get(nodes[inst.node].b)) == 0 && types[types[nodes[inst.node].type].a].kind == .None {
+					dyn_init_live[mi] = true
+					em_live_mods[mi] = true
+					break
+				}
+			}
+		}
+	}
+	for cid in 0 ..< len(classes) {
+		if em_cls_live[cid] {
+			em_live_mods[split_tag_owner(fmt.tprintf("cls_%s_desc", intern_get(classes[cid].name)))] = true
+		}
+	}
+	for gsym, gid in symbols {
+		if gsym.kind == .Global && em_sym_live[gid] {
+			em_live_mods[split_tag_owner(fmt.tprintf("py_%s", intern_get(gsym.name)))] = true
+		}
+	}
+	for s in stmts {
+		if !em_post_stmt_is_noop(s) {
+			em_live_mods[em_stmt_owner(s)] = true
+		}
+	}
+	for mi in em_live_mods {
+		em_sys_mod_live[mi] = true
+	}
+	for {
+		changed := false
+		for mi in 0 ..< len(ld_modules) {
+			if !em_sys_mod_live[mi] {
+				continue
+			}
+			if mi > 0 {
+				p := ld_modules[mi].parent
+				if p > 0 && p < len(ld_modules) && !ld_modules[p].dyn && !em_sys_mod_live[p] {
+					em_sys_mod_live[p] = true
+					changed = true
+				}
+			}
+			for stmt in ld_modules[mi].sites {
+				site := ld_sites[stmt]
+				if site == nil {
+					continue
+				}
+				site_live := (site.func == 0 && (mi == 0 || !ld_modules[mi].dyn || dyn_init_live[mi])) || live_func_nodes[site.func]
+				if !site_live {
+					continue
+				}
+				for target in site.chain {
+					if target > 0 && target < len(ld_modules) && !ld_modules[target].dyn && !em_sys_mod_live[target] {
+						em_sys_mod_live[target] = true
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Keep native_thread_used in sync with post-prune live native cores (used by em_is_leaf_node).
+	native_thread_used = em_post_native_mods["_thread"]
+	free_all(context.temp_allocator)
+}
+
 emit_c :: proc() -> string {
 	strings.builder_init(&em_out, vmem.arena_allocator(&c_arena))
 	em_ind = 0
@@ -102,23 +838,14 @@ emit_c :: proc() -> string {
 	clear(&em_mod_roots_owners)
 	clear(&em_dflt_links)
 	stmts := list_get(nodes[module_root].a)
-	em_use_mod_frames = false
-	gf_id := intern("_getframe")
-	gfm_id := intern("_getframemodulename")
-	for nd in nodes {
-		if (nd.kind == .Attribute && (nd.b == gf_id || nd.b == gfm_id)) ||
-		   (nd.kind == .Name && (nd.a == gf_id || nd.a == gfm_id)) {
-			em_use_mod_frames = true
-			break
-		}
-	}
 	emf_index_tmpls()
 	prune_program()
 	emf_prepare()
 	emc_prepare()
+	em_post_prune_analyze(stmts)
 	ir_analyze(stmts)
 
-	if !native_thread_used && !ck_eval_globals {
+	if !em_post_native_mods["_thread"] && !em_post_native_mods["_eval"] {
 		em_ln("#define RT_SINGLE_THREADED 1")
 	}
 	em_ln("#include \"rt.h\"")
@@ -133,7 +860,7 @@ emit_c :: proc() -> string {
 	emc_prototypes()
 	em_ln()
 	for gsym, gid in symbols {
-		if gsym.kind == .Global {
+		if gsym.kind == .Global && em_sym_live[gid] {
 			em_ln(em_cdecl(em_c_type(gsym.type), fmt.tprintf("py_%s", intern_get(gsym.name))), ";")
 			if gsym.needs_set_flag {
 				em_ln("rt_bool ", em_flag_name(u32(gid)), ";")
@@ -172,7 +899,7 @@ emit_c :: proc() -> string {
 	emf_init()
 	emf_globals_register()
 	for s, si in stmts {
-		if pr_skip_stmts[s] {
+		if pr_skip_stmts[s] || em_post_stmt_is_noop(s) {
 			continue
 		}
 		if (si & 63) == 0 && progress_stage_due() {
@@ -195,6 +922,9 @@ emit_c :: proc() -> string {
 		em_ln("canopy_sbox_init();")
 	}
 	for cid in 0 ..< len(classes) {
+		if !em_cls_live[cid] {
+			continue
+		}
 		for b in classes[cid].bases {
 			if b.native {
 				for nb in NATIVE_BASES {
@@ -215,7 +945,7 @@ emit_c :: proc() -> string {
 			em_ln(fmt.tprintf("rt_reg_mod_%s();", m))
 		}
 	}
-	if native_sys_used && len(ld_modules) > 1 {
+	if (("sys" in em_native_mods) || ("_eval" in em_native_mods) || em_mod_obj_used) && len(ld_modules) > 1 {
 		Mod_Reg :: struct {
 			name:    string,
 			init_fn: string,
@@ -238,6 +968,9 @@ emit_c :: proc() -> string {
 				}
 				continue
 			}
+			if !em_sys_mod_live[mi] {
+				continue
+			}
 			append(&mregs, Mod_Reg{name = mn, init_fn = "NULL"})
 		}
 		em_ln(fmt.tprintf("static const rt_mod_reg_desc canopy_mregs[%d] = {{", len(mregs)))
@@ -250,7 +983,7 @@ emit_c :: proc() -> string {
 		em_ln(fmt.tprintf("rt_mod_register_batch(canopy_mregs, %d);", len(mregs)))
 		has_tp := false
 		for mi in 1 ..< len(ld_modules) {
-			if ld_modules[mi].is_third_party {
+			if ld_modules[mi].is_third_party && (em_sys_mod_live[mi] || em_live_mods[mi]) {
 				has_tp = true
 				break
 			}
@@ -409,8 +1142,8 @@ em_gc_emit_roots :: proc() -> []string {
 		list := &m[owner]
 		append(list, entry)
 	}
-	for gsym in symbols {
-		if gsym.kind != .Global {
+	for gsym, gid in symbols {
+		if gsym.kind != .Global || !em_sym_live[gid] {
 			continue
 		}
 		#partial switch types[gsym.type].kind {
@@ -432,6 +1165,9 @@ em_gc_emit_roots :: proc() -> []string {
 		}
 	}
 	for cid in 0 ..< len(classes) {
+		if !em_cls_live[cid] {
+			continue
+		}
 		ci := classes[cid]
 		cls := emc_cls(u32(cid))
 		dname := fmt.tprintf("cls_%s_desc", cls)
@@ -1031,8 +1767,11 @@ emf_def_stmt :: proc(s: u32) {
 
 // Module-level names that `globals()[...]` can address are registered with their address (type Value only).
 emf_globals_register :: proc() {
+	if !em_has_globals_call && !em_post_native_mods["_eval"] {
+		return
+	}
 	for gsym, gid in symbols {
-		if gsym.kind != .Global || gsym.glob == 0 || types[gsym.type].kind != .Value {
+		if gsym.kind != .Global || !em_sym_live[gid] || gsym.glob == 0 || types[gsym.type].kind != .Value {
 			continue
 		}
 		name := intern_get(gsym.name)
@@ -5304,7 +6043,7 @@ em_stmt :: proc(i: u32) {
 		// `from typing import Union, Optional`: the names live only in annotations, no code
 	case .Class_Def:
 		emc_class_stmt(n)
-		if symbols[classes[n.c].sym].glob & GLOB_READ != 0 {
+		if (symbols[classes[n.c].sym].glob & GLOB_READ != 0) && (em_has_globals_call || em_post_native_mods["_eval"]) {
 			em_ln("rt_globals_register_class(", emf_c_lit(intern_get(classes[n.c].name)), ", &cls_", emc_cls(n.c), "_desc);")
 		}
 	case .If:
@@ -5829,6 +6568,9 @@ emc_dummy :: proc(t: Type_Id) -> string {
 
 emc_decls :: proc() {
 	for cid in 0 ..< len(classes) {
+		if !em_cls_live[cid] {
+			continue
+		}
 		emc_decl_class(u32(cid))
 		free_all(context.temp_allocator)
 	}

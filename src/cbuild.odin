@@ -321,6 +321,7 @@ Rt_Prep_Result :: struct {
 }
 
 Rt_Prep_Ctx :: struct {
+	units:       []Rt_Unit,
 	opt_mode:    Opt_Mode,
 	flags_speed: []string,
 	flags_size:  []string,
@@ -341,7 +342,7 @@ rt_prep_worker :: proc(worker_id: int, start: int, end: int, user_data: rawptr) 
 	_ = worker_id
 	ctx := (^Rt_Prep_Ctx)(user_data)
 	for i in start ..< end {
-		u := RT_UNITS[i]
+		u := ctx.units[i]
 		flags := ctx.flags_size if rt_unit_for_size(ctx.opt_mode, rt_unit_is_cold(u.name)) else ctx.flags_speed
 		obj := fmt.aprintf("%s/%s.o", ctx.tmp, u.name)
 		res := Rt_Prep_Result{obj = obj}
@@ -437,6 +438,7 @@ queue_runtime_jobs :: proc(
 	jobs: ^[dynamic]Cc_Job,
 	allow_parallel := true,
 ) -> (rt_objects: [dynamic]string, rt_keys: [dynamic]string, ext_libs: [dynamic]string, rt_cached: int, rt_total: int) {
+	cffi_shim_active = false
 	rt_flags_speed := cc_compile_flags(caps, false, true)
 	rt_flags_size := cc_compile_flags(caps, true, true)
 	active_ext := ext_active_units()
@@ -488,11 +490,13 @@ queue_runtime_jobs :: proc(
 		}
 		return rt_objects, rt_keys, ext_libs, 0, 1
 	}
-	rt_total = len(RT_UNITS)
+	active_rt := rt_active_units()
+	rt_total = len(active_rt)
 	rt_h, h_ok := rt_file_bytes("rt.h", rt_dir, embedded)
 	rt_ih, ih_ok := rt_file_bytes("rt_internal.h", rt_dir, embedded)
 	results := make([]Rt_Prep_Result, rt_total)
 	prep_ctx := Rt_Prep_Ctx {
+		units       = active_rt[:],
 		opt_mode    = opts.opt_mode,
 		flags_speed = rt_flags_speed,
 		flags_size  = rt_flags_size,
@@ -511,7 +515,7 @@ queue_runtime_jobs :: proc(
 	min_par := 2 if allow_parallel else (rt_total + 1)
 	par_for(rt_total, min_par, 2, .Persist, &prep_ctx, rt_prep_worker)
 
-	for u, i in RT_UNITS {
+	for u, i in active_rt {
 		res := results[i]
 		append(&rt_objects, res.obj)
 		append(&rt_keys, res.key)

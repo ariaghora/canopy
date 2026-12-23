@@ -132,77 +132,81 @@ RT_CC_ENV := [?]string {
 
 // One standalone plain-C11 translation unit of runtime/. Every unit also depends on rt.h and rt_internal.h, which
 // rt_unit_cache_key always hashes in addition to `deps`.
+// Units with empty `native_mods` are always-linked core VM units; units with non-empty `native_mods` are compiled,
+// cached, archived, and linked ONLY when referenced by post-prune live code (or transitively via `unit_deps`).
 Rt_Unit :: struct {
-	name: string,
-	src:  string,
-	deps: []string,
+	name:        string,
+	src:         string,
+	deps:        []string,
+	native_mods: []string,
+	unit_deps:   []string,
 }
 
 RT_UNITS := [?]Rt_Unit {
-	{"rt_base", "rt_base.c", {"rt_base.c"}},
-	{"rt_gc", "rt_gc.c", {"rt_gc.c", "rt_gc_alloc.inc", "rt_gc_mark.inc", "rt_gc_sweep.inc"}},
-	{"rt_unicode", "rt_unicode.c", {"rt_unicode.c", "unicode_tables.h"}},
-	{"rt_codecs", "rt_codecs.c", {"rt_codecs.c", "codec_tables.h"}},
-	{"rt_str", "rt_str.c", {"rt_str.c", "rt_str.inc"}},
-	{"rt_big", "rt_big.c", {"rt_big.c", "rt_big.inc"}},
-	{"rt_cont", "rt_cont.c", {"rt_cont.c", "rt_cont.inc"}},
-	{"rt_val", "rt_val.c", {"rt_val.c", "rt_val.inc"}},
-	{"rt_set", "rt_set.c", {"rt_set.c", "rt_set.inc"}},
-	{"rt_bytes", "rt_bytes.c", {"rt_bytes.c", "rt_bytes.inc"}},
-	{"rt_complex", "rt_complex.c", {"rt_complex.c", "rt_complex.inc"}},
-	{"rt_meth", "rt_meth.c", {"rt_meth.c", "rt_dunder.inc", "rt_meth.inc"}},
-	{"rt_obj", "rt_obj.c", {"rt_obj.c", "rt_attrnames.inc", "rt_name_cls.inc", "rt_shape.inc", "rt_inst.inc", "rt_call.inc", "rt_ic.inc", "rt_sig.inc", "rt_descr.inc", "rt_suggest.inc", "rt_dirnames.inc"}},
-	{"rt_cls", "rt_cls.c", {"rt_cls.c", "rt_payload.inc", "rt_cls.inc"}},
-	{"rt_exc", "rt_exc.c", {"rt_exc.c", "rt_exc.inc"}},
-	{"rt_fmt", "rt_fmt.c", {"rt_fmt.c", "rt_fmt.inc", "rt_format.inc"}},
-	{"rt_iterfn", "rt_iterfn.c", {"rt_iterfn.c", "rt_iterfn.inc", "rt_unpack.inc", "rt_f3.inc"}},
-	{"rt_gen", "rt_gen.c", {"rt_gen.c", "rt_gen.inc"}},
-	{"rt_math", "rt_math.c", {"rt_math.c", "rt_math.inc"}},
-	{"rt_tstr", "rt_tstr.c", {"rt_tstr.c", "rt_tstr.inc"}},
-	{"rt_core", "rt_core.c", {"rt_core.c", "rt_core.inc"}},
-	{"rt_core_random", "rt_core_random.c", {"rt_core_random.c", "rt_core_random.inc"}},
-	{"rt_core_itertools", "rt_core_itertools.c", {"rt_core_itertools.c", "rt_core_itertools.inc"}},
-	{"rt_core_sys", "rt_core_sys.c", {"rt_core_sys.c", "rt_core_sys.inc"}},
-	{"rt_core_posix", "rt_core_posix.c", {"rt_core_posix.c", "rt_core_posix_fs.inc", "rt_core_posix.inc"}},
-	{"rt_core_io", "rt_core_io.c", {"rt_core_io.c", "rt_core_io.inc"}},
-	{"rt_core_time", "rt_core_time.c", {"rt_core_time.c", "rt_core_time.inc"}},
-	{"rt_core_thread", "rt_core_thread.c", {"rt_core_thread.c", "rt_core_thread.inc"}},
-	{"rt_core_builtins", "rt_core_builtins.c", {"rt_core_builtins.c", "rt_core_builtins.inc"}},
-	{"rt_core_bisect", "rt_core_bisect.c", {"rt_core_bisect.c", "rt_core_bisect.inc"}},
-	{"rt_core_sha2", "rt_core_sha2.c", {"rt_core_sha2.c", "rt_core_sha2.inc"}},
-	{"rt_core_operator", "rt_core_operator.c", {"rt_core_operator.c", "rt_core_operator.inc"}},
-	{"rt_core_abc", "rt_core_abc.c", {"rt_core_abc.c", "rt_core_abc.inc"}},
-	{"rt_core_genalias", "rt_core_genalias.c", {"rt_core_genalias.c", "rt_core_genalias.inc"}},
-	{"rt_core_atexit", "rt_core_atexit.c", {"rt_core_atexit.c", "rt_core_atexit.inc"}},
-	{"rt_core_gc", "rt_core_gc.c", {"rt_core_gc.c", "rt_core_gc.inc"}},
-	{"rt_core_collections", "rt_core_collections.c", {"rt_core_collections.c", "rt_core_collections.inc"}},
-	{"rt_core_sre", "rt_core_sre.c", {"rt_core_sre.c", "rt_core_sre.inc"}},
-	{"rt_core_types", "rt_core_types.c", {"rt_core_types.c", "rt_core_types.inc"}},
-	{"rt_core_codecs", "rt_core_codecs.c", {"rt_core_codecs.c", "rt_core_codecs.inc"}},
-	{"rt_core_eval", "rt_core_eval.c", {"rt_core_eval.c", "rt_core_eval.inc", "rt_core_eval_ast.inc"}},
-	{"rt_core_cmath", "rt_core_cmath.c", {"rt_core_cmath.c", "rt_core_cmath.inc"}},
-	{"rt_core_contextvars", "rt_core_contextvars.c", {"rt_core_contextvars.c", "rt_core_contextvars.inc"}},
-	{"rt_core_string", "rt_core_string.c", {"rt_core_string.c", "rt_core_string.inc"}},
-	{"rt_core_imp", "rt_core_imp.c", {"rt_core_imp.c", "rt_core_imp.inc"}},
-	{"rt_core_signal", "rt_core_signal.c", {"rt_core_signal.c", "rt_core_signal.inc"}},
-	{"rt_core_opcode", "rt_core_opcode.c", {"rt_core_opcode.c", "rt_core_opcode.inc", "opcode_tables.h"}},
-	{"rt_core_struct", "rt_core_struct.c", {"rt_core_struct.c", "rt_core_struct.inc"}},
-	{"rt_core__typing", "rt_core__typing.c", {"rt_core__typing.c", "rt_core__typing.inc"}},
-	{"rt_core_tokenize", "rt_core_tokenize.c", {"rt_core_tokenize.c", "rt_core_tokenize.inc"}},
-	{"rt_core_unicodedata", "rt_core_unicodedata.c", {"rt_core_unicodedata.c", "rt_core_unicodedata.inc", "unicodedata_tables.h"}},
-	{"rt_core_array", "rt_core_array.c", {"rt_core_array.c", "rt_core_array.inc"}},
-	{"rt_core_warnings", "rt_core_warnings.c", {"rt_core_warnings.c", "rt_core_warnings.inc"}},
-	{"rt_core_ast", "rt_core_ast.c", {"rt_core_ast.c", "rt_core_ast.inc"}},
-	{"rt_core_marshal", "rt_core_marshal.c", {"rt_core_marshal.c", "rt_core_marshal.inc"}},
-	{"rt_core_select", "rt_core_select.c", {"rt_core_select.c", "rt_core_select.inc"}},
-	{"rt_core_posixsubprocess", "rt_core_posixsubprocess.c", {"rt_core_posixsubprocess.c", "rt_core_posixsubprocess.inc"}},
-	{"rt_core_termios", "rt_core_termios.c", {"rt_core_termios.c", "rt_core_termios.inc"}},
-	{"rt_core_fcntl", "rt_core_fcntl.c", {"rt_core_fcntl.c", "rt_core_fcntl.inc"}},
-	{"rt_core_socket", "rt_core_socket.c", {"rt_core_socket.c", "rt_core_socket.inc"}},
-	{"rt_core_binascii", "rt_core_binascii.c", {"rt_core_binascii.c", "rt_core_binascii.inc"}},
-	{"rt_core_scproxy", "rt_core_scproxy.c", {"rt_core_scproxy.c", "rt_core_scproxy.inc"}},
-	{"rt_core_functools", "rt_core_functools.c", {"rt_core_functools.c", "rt_core_functools.inc"}},
-	{"rt_core_math", "rt_core_math.c", {"rt_core_math.c", "rt_core_math.inc"}},
+	{name = "rt_base", src = "rt_base.c", deps = {"rt_base.c"}},
+	{name = "rt_gc", src = "rt_gc.c", deps = {"rt_gc.c", "rt_gc_alloc.inc", "rt_gc_mark.inc", "rt_gc_sweep.inc"}},
+	{name = "rt_unicode", src = "rt_unicode.c", deps = {"rt_unicode.c", "unicode_tables.h"}},
+	{name = "rt_codecs", src = "rt_codecs.c", deps = {"rt_codecs.c", "codec_tables.h"}},
+	{name = "rt_str", src = "rt_str.c", deps = {"rt_str.c", "rt_str.inc"}},
+	{name = "rt_big", src = "rt_big.c", deps = {"rt_big.c", "rt_big.inc"}},
+	{name = "rt_cont", src = "rt_cont.c", deps = {"rt_cont.c", "rt_cont.inc"}},
+	{name = "rt_val", src = "rt_val.c", deps = {"rt_val.c", "rt_val.inc"}},
+	{name = "rt_set", src = "rt_set.c", deps = {"rt_set.c", "rt_set.inc"}},
+	{name = "rt_bytes", src = "rt_bytes.c", deps = {"rt_bytes.c", "rt_bytes.inc"}},
+	{name = "rt_complex", src = "rt_complex.c", deps = {"rt_complex.c", "rt_complex.inc"}},
+	{name = "rt_meth", src = "rt_meth.c", deps = {"rt_meth.c", "rt_dunder.inc", "rt_meth.inc"}},
+	{name = "rt_obj", src = "rt_obj.c", deps = {"rt_obj.c", "rt_attrnames.inc", "rt_name_cls.inc", "rt_shape.inc", "rt_inst.inc", "rt_call.inc", "rt_ic.inc", "rt_sig.inc", "rt_descr.inc", "rt_suggest.inc", "rt_dirnames.inc"}},
+	{name = "rt_cls", src = "rt_cls.c", deps = {"rt_cls.c", "rt_payload.inc", "rt_cls.inc"}},
+	{name = "rt_exc", src = "rt_exc.c", deps = {"rt_exc.c", "rt_exc.inc"}},
+	{name = "rt_fmt", src = "rt_fmt.c", deps = {"rt_fmt.c", "rt_fmt.inc", "rt_format.inc"}},
+	{name = "rt_iterfn", src = "rt_iterfn.c", deps = {"rt_iterfn.c", "rt_iterfn.inc", "rt_unpack.inc", "rt_f3.inc"}},
+	{name = "rt_gen", src = "rt_gen.c", deps = {"rt_gen.c", "rt_gen.inc"}},
+	{name = "rt_math", src = "rt_math.c", deps = {"rt_math.c", "rt_math.inc"}},
+	{name = "rt_tstr", src = "rt_tstr.c", deps = {"rt_tstr.c", "rt_tstr.inc"}},
+	{name = "rt_core", src = "rt_core.c", deps = {"rt_core.c", "rt_core.inc"}},
+	{name = "rt_core_genalias", src = "rt_core_genalias.c", deps = {"rt_core_genalias.c", "rt_core_genalias.inc"}},
+	{name = "rt_core_random", src = "rt_core_random.c", deps = {"rt_core_random.c", "rt_core_random.inc"}, native_mods = {"_random"}},
+	{name = "rt_core_itertools", src = "rt_core_itertools.c", deps = {"rt_core_itertools.c", "rt_core_itertools.inc"}, native_mods = {"itertools"}},
+	{name = "rt_core_sys", src = "rt_core_sys.c", deps = {"rt_core_sys.c", "rt_core_sys.inc"}, native_mods = {"sys"}},
+	{name = "rt_core_posix", src = "rt_core_posix.c", deps = {"rt_core_posix.c", "rt_core_posix_fs.inc", "rt_core_posix.inc"}, native_mods = {"posix", "errno"}},
+	{name = "rt_core_io", src = "rt_core_io.c", deps = {"rt_core_io.c", "rt_core_io.inc"}, native_mods = {"_io"}, unit_deps = {"rt_core_posix"}},
+	{name = "rt_core_time", src = "rt_core_time.c", deps = {"rt_core_time.c", "rt_core_time.inc"}, native_mods = {"time"}},
+	{name = "rt_core_thread", src = "rt_core_thread.c", deps = {"rt_core_thread.c", "rt_core_thread.inc"}, native_mods = {"_thread"}, unit_deps = {"rt_core_time"}},
+	{name = "rt_core_builtins", src = "rt_core_builtins.c", deps = {"rt_core_builtins.c", "rt_core_builtins.inc"}, native_mods = {"builtins", "_weakref"}},
+	{name = "rt_core_bisect", src = "rt_core_bisect.c", deps = {"rt_core_bisect.c", "rt_core_bisect.inc"}, native_mods = {"_bisect"}},
+	{name = "rt_core_sha2", src = "rt_core_sha2.c", deps = {"rt_core_sha2.c", "rt_core_sha2.inc"}, native_mods = {"_sha2"}},
+	{name = "rt_core_operator", src = "rt_core_operator.c", deps = {"rt_core_operator.c", "rt_core_operator.inc"}, native_mods = {"_operator"}},
+	{name = "rt_core_abc", src = "rt_core_abc.c", deps = {"rt_core_abc.c", "rt_core_abc.inc"}, native_mods = {"_abc"}},
+	{name = "rt_core_atexit", src = "rt_core_atexit.c", deps = {"rt_core_atexit.c", "rt_core_atexit.inc"}, native_mods = {"atexit"}},
+	{name = "rt_core_gc", src = "rt_core_gc.c", deps = {"rt_core_gc.c", "rt_core_gc.inc"}, native_mods = {"gc"}},
+	{name = "rt_core_collections", src = "rt_core_collections.c", deps = {"rt_core_collections.c", "rt_core_collections.inc"}, native_mods = {"_collections"}},
+	{name = "rt_core_sre", src = "rt_core_sre.c", deps = {"rt_core_sre.c", "rt_core_sre.inc"}, native_mods = {"_sre"}},
+	{name = "rt_core_types", src = "rt_core_types.c", deps = {"rt_core_types.c", "rt_core_types.inc"}, native_mods = {"_types"}},
+	{name = "rt_core_codecs", src = "rt_core_codecs.c", deps = {"rt_core_codecs.c", "rt_core_codecs.inc"}, native_mods = {"_codecs"}},
+	{name = "rt_core_eval", src = "rt_core_eval.c", deps = {"rt_core_eval.c", "rt_core_eval.inc", "rt_core_eval_ast.inc"}, native_mods = {"_eval"}, unit_deps = {"rt_core_ast", "rt_core_builtins"}},
+	{name = "rt_core_cmath", src = "rt_core_cmath.c", deps = {"rt_core_cmath.c", "rt_core_cmath.inc"}, native_mods = {"cmath"}},
+	{name = "rt_core_contextvars", src = "rt_core_contextvars.c", deps = {"rt_core_contextvars.c", "rt_core_contextvars.inc"}, native_mods = {"_contextvars"}},
+	{name = "rt_core_string", src = "rt_core_string.c", deps = {"rt_core_string.c", "rt_core_string.inc"}, native_mods = {"_string"}},
+	{name = "rt_core_imp", src = "rt_core_imp.c", deps = {"rt_core_imp.c", "rt_core_imp.inc"}, native_mods = {"_imp"}},
+	{name = "rt_core_signal", src = "rt_core_signal.c", deps = {"rt_core_signal.c", "rt_core_signal.inc"}, native_mods = {"_signal"}},
+	{name = "rt_core_opcode", src = "rt_core_opcode.c", deps = {"rt_core_opcode.c", "rt_core_opcode.inc", "opcode_tables.h"}, native_mods = {"_opcode"}},
+	{name = "rt_core_struct", src = "rt_core_struct.c", deps = {"rt_core_struct.c", "rt_core_struct.inc"}, native_mods = {"_struct"}},
+	{name = "rt_core__typing", src = "rt_core__typing.c", deps = {"rt_core__typing.c", "rt_core__typing.inc"}, native_mods = {"_typing"}},
+	{name = "rt_core_tokenize", src = "rt_core_tokenize.c", deps = {"rt_core_tokenize.c", "rt_core_tokenize.inc"}, native_mods = {"_tokenize"}},
+	{name = "rt_core_unicodedata", src = "rt_core_unicodedata.c", deps = {"rt_core_unicodedata.c", "rt_core_unicodedata.inc", "unicodedata_tables.h"}, native_mods = {"unicodedata"}},
+	{name = "rt_core_array", src = "rt_core_array.c", deps = {"rt_core_array.c", "rt_core_array.inc"}, native_mods = {"array"}},
+	{name = "rt_core_warnings", src = "rt_core_warnings.c", deps = {"rt_core_warnings.c", "rt_core_warnings.inc"}, native_mods = {"_warnings"}},
+	{name = "rt_core_ast", src = "rt_core_ast.c", deps = {"rt_core_ast.c", "rt_core_ast.inc"}, native_mods = {"_ast"}},
+	{name = "rt_core_marshal", src = "rt_core_marshal.c", deps = {"rt_core_marshal.c", "rt_core_marshal.inc"}, native_mods = {"marshal"}},
+	{name = "rt_core_select", src = "rt_core_select.c", deps = {"rt_core_select.c", "rt_core_select.inc"}, native_mods = {"select"}},
+	{name = "rt_core_posixsubprocess", src = "rt_core_posixsubprocess.c", deps = {"rt_core_posixsubprocess.c", "rt_core_posixsubprocess.inc"}, native_mods = {"_posixsubprocess"}},
+	{name = "rt_core_termios", src = "rt_core_termios.c", deps = {"rt_core_termios.c", "rt_core_termios.inc"}, native_mods = {"termios"}},
+	{name = "rt_core_fcntl", src = "rt_core_fcntl.c", deps = {"rt_core_fcntl.c", "rt_core_fcntl.inc"}, native_mods = {"fcntl"}},
+	{name = "rt_core_socket", src = "rt_core_socket.c", deps = {"rt_core_socket.c", "rt_core_socket.inc"}, native_mods = {"_socket"}},
+	{name = "rt_core_binascii", src = "rt_core_binascii.c", deps = {"rt_core_binascii.c", "rt_core_binascii.inc"}, native_mods = {"binascii"}},
+	{name = "rt_core_scproxy", src = "rt_core_scproxy.c", deps = {"rt_core_scproxy.c", "rt_core_scproxy.inc"}, native_mods = {"_scproxy"}},
+	{name = "rt_core_functools", src = "rt_core_functools.c", deps = {"rt_core_functools.c", "rt_core_functools.inc"}, native_mods = {"_functools"}},
+	{name = "rt_core_math", src = "rt_core_math.c", deps = {"rt_core_math.c", "rt_core_math.inc"}, native_mods = {"math"}},
 }
 
 // One optional runtime translation unit backed by an external system/Homebrew library.
@@ -217,11 +221,12 @@ Ext_Rt_Unit :: struct {
 	header:        string,
 	probe_c:       string,
 	extra_unit:    Rt_Unit, // optional second TU, compiled WITHOUT -fvisibility=hidden (exports symbols to dlopen'ed extension modules)
+	unit_deps:     []string, // RT_UNITS names required at link time when this external unit is active
 }
 
 EXT_RT_UNITS := [?]Ext_Rt_Unit {
 	{
-		unit          = {"rt_core_sqlite3", "rt_core_sqlite3.c", {"rt_core_sqlite3.c", "rt_core_sqlite3.inc"}},
+		unit          = {name = "rt_core_sqlite3", src = "rt_core_sqlite3.c", deps = {"rt_core_sqlite3.c", "rt_core_sqlite3.inc"}},
 		native_mod    = "_sqlite3",
 		define        = "CANOPY_WITH_SQLITE3",
 		pkg_name      = "sqlite3",
@@ -230,7 +235,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <sqlite3.h>\nint main(void) { return sqlite3_libversion() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_pyexpat", "rt_core_pyexpat.c", {"rt_core_pyexpat.c", "rt_core_pyexpat.inc"}},
+		unit          = {name = "rt_core_pyexpat", src = "rt_core_pyexpat.c", deps = {"rt_core_pyexpat.c", "rt_core_pyexpat.inc"}},
 		native_mod    = "pyexpat",
 		define        = "CANOPY_WITH_PYEXPAT",
 		pkg_name      = "expat",
@@ -239,7 +244,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <expat.h>\nint main(void) { return XML_ExpatVersion() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_zlib", "rt_core_zlib.c", {"rt_core_zlib.c", "rt_core_zlib.inc"}},
+		unit          = {name = "rt_core_zlib", src = "rt_core_zlib.c", deps = {"rt_core_zlib.c", "rt_core_zlib.inc"}},
 		native_mod    = "zlib",
 		define        = "CANOPY_WITH_ZLIB",
 		pkg_name      = "zlib",
@@ -248,7 +253,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <zlib.h>\nint main(void) { return zlibVersion() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_bz2", "rt_core_bz2.c", {"rt_core_bz2.c", "rt_core_bz2.inc"}},
+		unit          = {name = "rt_core_bz2", src = "rt_core_bz2.c", deps = {"rt_core_bz2.c", "rt_core_bz2.inc"}},
 		native_mod    = "_bz2",
 		define        = "CANOPY_WITH_BZ2",
 		pkg_name      = "bzip2",
@@ -257,7 +262,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <bzlib.h>\nint main(void) { return BZ2_bzlibVersion() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_lzma", "rt_core_lzma.c", {"rt_core_lzma.c", "rt_core_lzma.inc"}},
+		unit          = {name = "rt_core_lzma", src = "rt_core_lzma.c", deps = {"rt_core_lzma.c", "rt_core_lzma.inc"}},
 		native_mod    = "_lzma",
 		define        = "CANOPY_WITH_LZMA",
 		pkg_name      = "liblzma",
@@ -267,7 +272,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <lzma.h>\nint main(void) { return lzma_version_number() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_ssl", "rt_core_ssl.c", {"rt_core_ssl.c", "rt_core_ssl.inc"}},
+		unit          = {name = "rt_core_ssl", src = "rt_core_ssl.c", deps = {"rt_core_ssl.c", "rt_core_ssl.inc"}},
 		native_mod    = "_ssl",
 		define        = "CANOPY_WITH_SSL",
 		pkg_name      = "openssl",
@@ -275,9 +280,10 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		homebrew_pkg  = "openssl@3",
 		header        = "openssl/ssl.h",
 		probe_c       = "#include <openssl/ssl.h>\n#include <openssl/evp.h>\nint main(void) { return TLS_method() == 0 || EVP_sha256() == 0; }\n",
+		unit_deps     = {"rt_core_socket"},
 	},
 	{
-		unit          = {"rt_core_hashlib", "rt_core_hashlib.c", {"rt_core_hashlib.c", "rt_core_hashlib.inc"}},
+		unit          = {name = "rt_core_hashlib", src = "rt_core_hashlib.c", deps = {"rt_core_hashlib.c", "rt_core_hashlib.inc"}},
 		native_mod    = "_hashlib",
 		define        = "CANOPY_WITH_HASHLIB",
 		pkg_name      = "libcrypto",
@@ -287,7 +293,7 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <openssl/core_names.h>\n#include <openssl/evp.h>\n#include <openssl/params.h>\nint main(void) { return EVP_sha256() == 0; }\n",
 	},
 	{
-		unit          = {"rt_core_ctypes", "rt_core_ctypes.c", {"rt_core_ctypes.c", "rt_core_ctypes.inc"}},
+		unit          = {name = "rt_core_ctypes", src = "rt_core_ctypes.c", deps = {"rt_core_ctypes.c", "rt_core_ctypes.inc"}},
 		native_mod    = "_ctypes",
 		define        = "CANOPY_WITH_CTYPES",
 		pkg_name      = "libffi",
@@ -297,8 +303,8 @@ EXT_RT_UNITS := [?]Ext_Rt_Unit {
 		probe_c       = "#include <ffi.h>\nint main(void) { ffi_cif cif; return ffi_prep_cif(&cif, FFI_DEFAULT_ABI, 0, &ffi_type_void, 0) != FFI_OK; }\n",
 	},
 	{
-		unit          = {"rt_core_cffi_backend", "rt_core_cffi_backend.c", {"rt_core_cffi_backend.c", "rt_core_cffi_backend.inc"}},
-		extra_unit    = {"rt_core_cffi_shim", "rt_core_cffi_shim.c", {"rt_core_cffi_shim.c"}},
+		unit          = {name = "rt_core_cffi_backend", src = "rt_core_cffi_backend.c", deps = {"rt_core_cffi_backend.c", "rt_core_cffi_backend.inc"}},
+		extra_unit    = {name = "rt_core_cffi_shim", src = "rt_core_cffi_shim.c", deps = {"rt_core_cffi_shim.c"}},
 		native_mod    = "_cffi_backend",
 		define        = "CANOPY_WITH_CFFI_BACKEND",
 		pkg_name      = "libffi",
@@ -384,6 +390,64 @@ ext_resolve_pkg_flags :: proc(pkg_name: string, fallback_libs: []string, homebre
 		}
 	}
 	return res
+}
+
+// Core VM + post-prune referenced native-core runtime units (and their transitive link dependencies),
+// returned in deterministic RT_UNITS order. Unreferenced rt_core_*.c units are never compiled, cached, or linked.
+rt_active_units :: proc() -> [dynamic]Rt_Unit {
+	n := len(RT_UNITS)
+	need := make([]bool, n, context.temp_allocator)
+	by_name := make(map[string]int, n, context.temp_allocator)
+	for u, i in RT_UNITS {
+		by_name[u.name] = i
+		if len(u.native_mods) == 0 {
+			need[i] = true
+			continue
+		}
+		if em_rt_units_extra[u.name] {
+			need[i] = true
+			continue
+		}
+		for m in u.native_mods {
+			if em_native_mods[m] {
+				need[i] = true
+				break
+			}
+		}
+	}
+	for ext in EXT_RT_UNITS {
+		if em_native_mods[ext.native_mod] {
+			for dep in ext.unit_deps {
+				if di, ok := by_name[dep]; ok {
+					need[di] = true
+				}
+			}
+		}
+	}
+	for {
+		changed := false
+		for u, i in RT_UNITS {
+			if !need[i] {
+				continue
+			}
+			for dep in u.unit_deps {
+				if di, ok := by_name[dep]; ok && !need[di] {
+					need[di] = true
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	active := make([dynamic]Rt_Unit, 0, n)
+	for u, i in RT_UNITS {
+		if need[i] {
+			append(&active, u)
+		}
+	}
+	return active
 }
 
 // External-library runtime units actually imported by the current program.
