@@ -1963,8 +1963,8 @@ def test_post_prune_dead_cores(ctx: Ctx) -> Result:
     wd = workdir(ctx, "smoke", "post-prune-dead-cores")
 
     dead_cases = [
-        ("dyn", TESTS / "dynamic" / "prune_dead_native_cores.py"),
-        ("multi", TESTS / "multi" / "prune_dead_mod_and_cores" / "main.py"),
+        ("dyn", HERE / "dynamic" / "prune_dead_native_cores.py"),
+        ("multi", HERE / "multi" / "prune_dead_mod_and_cores" / "main.py"),
     ]
     forbidden_regs = [
         "rt_reg_mod_unicodedata",
@@ -2005,7 +2005,7 @@ def test_post_prune_dead_cores(ctx: Ctx) -> Result:
             if bad_lib in ld_out:
                 return Result("smoke", name, "fail", f"{tag} binary unexpectedly linked {bad_lib}:\n{ld_out}")
 
-    live_src = TESTS / "dynamic" / "prune_live_native_cores.py"
+    live_src = HERE / "dynamic" / "prune_live_native_cores.py"
     live_c = wd / "live.c"
     live_exe = wd / "live.bin"
     p_lc = sh([str(ctx.canopy), str(live_src), "--emit-c", str(live_c), "--no-progress"], 120)
