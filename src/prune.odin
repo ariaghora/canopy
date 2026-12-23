@@ -226,6 +226,7 @@ Prune_State :: struct {
 	in_cffi_global_cache:   bool, // cffi.model.global_cache (only calls getattr(ffi._backend, "new_*_type"))
 	in_get_ann_no_eval:     bool, // annotationlib.get_annotations when no live caller passes eval_str
 	in_dc_process_class:    bool, // dataclasses._process_class (checks `if not cls.__doc__:` before installing `_auto_docstring`)
+	in_doc_copy_fn:         bool, // CPython Lib function-wrapper helpers copying a function's __doc__ (never a dataclass)
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
 	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
@@ -3701,6 +3702,59 @@ pr_mark_get_ann_eval_str :: proc(st: ^Prune_State) {
 	}
 }
 
+pr_rt_hierarchy_has_dataclass :: proc(st: ^Prune_State, rc_idx: int, depth := 0) -> bool {
+	if rc_idx < 0 || rc_idx >= len(st.rt_classes) || depth > 16 {
+		return false
+	}
+	if st.rt_classes[rc_idx].has_dataclass_deco {
+		return true
+	}
+	for sub in st.rt_classes[rc_idx].sub_rts {
+		if pr_rt_hierarchy_has_dataclass(st, sub, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// True when reading `recv.__doc__` could invoke `dataclasses._AutoDocstring.__get__`.
+// Module objects, Python functions, attributes of native C modules, `self` inside a
+// non-dataclass runtime class hierarchy, and CPython Lib function-wrapper doc-copy
+// helpers cannot trigger `_AutoDocstring.__get__`.
+pr_can_be_dataclass_doc_target :: proc(st: ^Prune_State, recv: u32, pos: u32) -> bool {
+	if recv == 0 || st.in_dc_process_class || st.in_doc_copy_fn {
+		return false
+	}
+	if !pr_may_be_user_obj(nodes[recv].type) {
+		return false
+	}
+	_, mkind := pr_resolve_mod_idx(st, recv, pos)
+	if mkind != .Unknown || pr_is_module_obj_expr(st, recv) {
+		return false
+	}
+	rn := nodes[recv]
+	if rn.kind == .Name && rn.b != 0 {
+		sym := symbols[rn.b]
+		if sym.kind == .Func {
+			return false
+		}
+		if sym.kind == .Global && (rn.b in st.slot_tmpls_of_sym) {
+			return false
+		}
+		if st.cur_rt_cls >= 0 && st.cur_self_name != 0 && rn.a == st.cur_self_name {
+			if !pr_rt_hierarchy_has_dataclass(st, st.cur_rt_cls) {
+				return false
+			}
+		}
+	} else if rn.kind == .Attribute {
+		_, rmk := pr_resolve_mod_idx(st, rn.a, pos)
+		if rmk == .Native_Mod {
+			return false
+		}
+	}
+	return true
+}
+
 pr_mark_doc_attr_read :: proc(st: ^Prune_State) {
 	if !st.doc_attr_read {
 		if st.log != nil {
@@ -5279,11 +5333,8 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 		st.const_loop_name, st.const_loop_items = saved_cl_name, saved_cl_items
 	case .Attribute:
 		pr_check_native_wrapper_name(st, nd.b)
-		if nd.b == st.doc_id && !st.in_dc_process_class {
-			_, doc_mkind := pr_resolve_mod_idx(st, nd.a, nd.pos)
-			if doc_mkind == .Unknown && !pr_is_module_obj_expr(st, nd.a) && pr_may_be_user_obj(nodes[nd.a].type) {
-				pr_mark_doc_attr_read(st)
-			}
+		if nd.b == st.doc_id && pr_can_be_dataclass_doc_target(st, nd.a, nd.pos) {
+			pr_mark_doc_attr_read(st)
 		}
 		if nd.b == st.modules_id && pr_is_sys_expr(nd.a) {
 			if !st.in_safe_sys_modules && !st.in_get_ann_no_eval {
@@ -5813,11 +5864,8 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 				}
 			}
 			if cname != 0 {
-				if cname == st.doc_id && nd.builtin != .Setattr && nd.builtin != .Delattr && !st.in_dc_process_class {
-					_, doc_mkind := pr_resolve_mod_idx(st, args[0], nd.pos)
-					if doc_mkind == .Unknown && !pr_is_module_obj_expr(st, args[0]) && pr_may_be_user_obj(ot) {
-						pr_mark_doc_attr_read(st)
-					}
+				if cname == st.doc_id && nd.builtin != .Setattr && nd.builtin != .Delattr && pr_can_be_dataclass_doc_target(st, args[0], nd.pos) {
+					pr_mark_doc_attr_read(st)
 				}
 				if cname == st.dict_id {
 					if st.in_get_ann_no_eval {
@@ -6237,7 +6285,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_in_gm := st.in_inspect_getmembers
 		saved_in_sm, saved_in_lr, saved_in_aa := st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract
 		saved_in_gp, saved_in_cg, saved_in_ga := st.in_get_parent_path, st.in_cffi_global_cache, st.in_get_ann_no_eval
-		saved_in_dc := st.in_dc_process_class
+		saved_in_dc, saved_in_doc_cp := st.in_dc_process_class, st.in_doc_copy_fn
 		saved_si_n := st.self_inst_var_n
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
@@ -6254,6 +6302,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_cffi_global_cache = false
 		st.in_get_ann_no_eval = pr_is_lib_get_annotations(item.idx) && !st.get_ann_eval_str
 		st.in_dc_process_class = false
+		st.in_doc_copy_fn = false
 		if source_is_combined {
 			fp := path_at(fn.pos)
 			ft := pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a)
@@ -6274,6 +6323,12 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 					st.in_logging_record_dict = true
 				} else if strings.has_suffix(fp, "abc.py") && ft == "update_abstractmethods" {
 					st.in_abc_update_abstract = true
+				} else if strings.has_suffix(fp, "types.py") && strings.has_suffix(ft, "__init__") {
+					st.in_doc_copy_fn = true
+				} else if strings.has_suffix(fp, "typing.py") && strings.has_suffix(ft, "__init__") {
+					st.in_doc_copy_fn = true
+				} else if strings.has_suffix(fp, "reprlib.py") && (ft == "decorating_function" || ft == "recursive_repr") {
+					st.in_doc_copy_fn = true
 				}
 			} else if strings.contains(fp, "site-packages") && (strings.has_suffix(fp, "cffi/model.py") || strings.has_suffix(fp, "cffi\\model.py")) && ft == "global_cache" {
 				st.in_cffi_global_cache = true
@@ -6311,7 +6366,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_inspect_getmembers = saved_in_gm
 		st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract = saved_in_sm, saved_in_lr, saved_in_aa
 		st.in_get_parent_path, st.in_cffi_global_cache, st.in_get_ann_no_eval = saved_in_gp, saved_in_cg, saved_in_ga
-		st.in_dc_process_class = saved_in_dc
+		st.in_dc_process_class, st.in_doc_copy_fn = saved_in_dc, saved_in_doc_cp
 		st.self_inst_var_n = saved_si_n
 	}
 }
@@ -6800,7 +6855,7 @@ prune_program :: proc() {
 				if m.live {
 					continue
 				}
-				if keep_all || (m.doc_trigger && rc.used && (st.doc_attr_read || st.global_dyn_attrs[st.doc_id])) ||
+				if keep_all || (m.doc_trigger && rc.used && st.doc_attr_read) ||
 				   (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
 				   (rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
 					m.live = true
