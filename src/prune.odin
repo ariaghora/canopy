@@ -451,6 +451,31 @@ pr_is_lib_inspect_getmembers :: proc(inst_idx: int) -> bool {
 	return dn == "getmembers" || dn == "getmembers_static" || dn == "_getmembers"
 }
 
+// True when `inst_idx` is a synthetic `<lambda>` wrapper around builtin `getattr` generated in
+// CPython Lib's `inspect.py` (`getmembers` passing `getattr` to `_getmembers`) or `codecs.py`
+// (`StreamReader`/`StreamWriter.__getattr__(self, name, getattr=getattr)`), both of which are
+// already soundly scoped at their call/receiver sites.
+pr_is_scoped_lib_getattr_lambda :: proc(inst_idx: int) -> bool {
+	if !source_is_combined || inst_idx < 0 || inst_idx >= len(ck_insts) {
+		return false
+	}
+	inst := ck_insts[inst_idx]
+	fn := nodes[inst.node]
+	if fn.kind != .Func_Def || intern_get(fn.a) != "<lambda>" {
+		return false
+	}
+	p := path_at(fn.pos)
+	if !ld_in_lib(p) || (!strings.has_suffix(p, "inspect.py") && !strings.has_suffix(p, "codecs.py")) {
+		return false
+	}
+	stmts := list_get(fn.c)
+	if len(stmts) != 1 || nodes[stmts[0]].kind != .Return {
+		return false
+	}
+	ret_e := nodes[stmts[0]].a
+	return ret_e != 0 && nodes[ret_e].kind == .Call && nodes[ret_e].builtin == .Getattr
+}
+
 pr_is_lib_random_init_subclass :: proc(pos: u32) -> bool {
 	if !source_is_combined {
 		return false
@@ -959,7 +984,11 @@ pr_is_safe_lib_eval_exec :: proc(pos: u32) -> bool {
 			strings.has_suffix(p, "collections\\__init__.py") ||
 			strings.has_suffix(p, "dataclasses.py") ||
 			strings.has_suffix(p, "hashlib.py") ||
-			strings.has_suffix(p, "inspect.py")
+			strings.has_suffix(p, "inspect.py") ||
+			strings.has_suffix(p, "importlib/_bootstrap.py") ||
+			strings.has_suffix(p, "importlib\\_bootstrap.py") ||
+			strings.has_suffix(p, "importlib/_bootstrap_external.py") ||
+			strings.has_suffix(p, "importlib\\_bootstrap_external.py")
 	}
 	if strings.contains(p, "site-packages") {
 		return strings.has_suffix(p, "attr/_make.py") || strings.has_suffix(p, "attr\\_make.py")
@@ -4324,21 +4353,6 @@ pr_scan_params_defaults :: proc(st: ^Prune_State, params_ref: u32) {
 	for k := 0; k + 2 < len(params); k += 3 {
 		_, dflt := param_split(params[k + 1])
 		if dflt != 0 {
-			// In CPython Lib's `codecs.py`, `StreamReader`/`StreamWriter.__getattr__(self, name, getattr=getattr)`
-			// caches the `getattr` builtin as a default-arg lambda solely to delegate `getattr(self.stream, name)`.
-			if nodes[dflt].kind == .Lambda && intern_get(params[k]) == "getattr" &&
-			   source_is_combined && ld_in_lib(path_at(nodes[dflt].pos)) && strings.has_suffix(path_at(nodes[dflt].pos), "codecs.py") {
-				lk := emf_inst_index(nodes[dflt].c)
-				if lk >= 0 {
-					pr_mark_tmpl_dyn(st, ck_insts[lk].tmpl)
-					di := ck_tmpls[ck_insts[lk].tmpl].dyn_inst
-					if di >= 0 && di < len(st.inst_scanned) {
-						st.inst_scanned[di] = true
-					}
-				}
-				pr_mark_io_stream_attrs(st)
-				continue
-			}
 			pr_scan_expr(st, dflt, false)
 		}
 	}
@@ -5441,23 +5455,6 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 							pr_mark_all_mods_opaque(st)
 						}
 					}
-					// Inside `inspect.getmembers(object, predicate)` calling `_getmembers(object, predicate, getattr)`:
-					// the 3rd arg `getattr` is lowered to a synthetic `<lambda>` wrapper; keep its instance live
-					// without scanning its inner `getattr` as an unconstrained global reflection site, since
-					// reflection on `object` is already scoped at each `getmembers` call site.
-					if st.in_inspect_getmembers && len(args) == 3 && nodes[args[2]].kind == .Lambda {
-						pr_scan_expr(st, args[0], false)
-						pr_scan_expr(st, args[1], false)
-						lk := emf_inst_index(nodes[args[2]].c)
-						if lk >= 0 {
-							pr_mark_tmpl_dyn(st, ck_insts[lk].tmpl)
-							di := ck_tmpls[ck_insts[lk].tmpl].dyn_inst
-							if di >= 0 && di < len(st.inst_scanned) {
-								st.inst_scanned[di] = true
-							}
-						}
-						return
-					}
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
 				}
@@ -5863,6 +5860,13 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 			return
 		}
 		if pr_is_lib_check_methods(item.idx) {
+			return
+		}
+		if pr_is_scoped_lib_getattr_lambda(item.idx) {
+			p := path_at(fn.pos)
+			if strings.has_suffix(p, "codecs.py") {
+				pr_mark_io_stream_attrs(st)
+			}
 			return
 		}
 		saved_ret := st.cur_ret_type
