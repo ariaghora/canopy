@@ -5280,7 +5280,10 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 	case .Attribute:
 		pr_check_native_wrapper_name(st, nd.b)
 		if nd.b == st.doc_id && !st.in_dc_process_class {
-			pr_mark_doc_attr_read(st)
+			_, doc_mkind := pr_resolve_mod_idx(st, nd.a, nd.pos)
+			if doc_mkind == .Unknown && !pr_is_module_obj_expr(st, nd.a) && pr_may_be_user_obj(nodes[nd.a].type) {
+				pr_mark_doc_attr_read(st)
+			}
 		}
 		if nd.b == st.modules_id && pr_is_sys_expr(nd.a) {
 			if !st.in_safe_sys_modules && !st.in_get_ann_no_eval {
@@ -5810,8 +5813,11 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 				}
 			}
 			if cname != 0 {
-				if cname == st.doc_id {
-					pr_mark_doc_attr_read(st)
+				if cname == st.doc_id && nd.builtin != .Setattr && nd.builtin != .Delattr && !st.in_dc_process_class {
+					_, doc_mkind := pr_resolve_mod_idx(st, args[0], nd.pos)
+					if doc_mkind == .Unknown && !pr_is_module_obj_expr(st, args[0]) && pr_may_be_user_obj(ot) {
+						pr_mark_doc_attr_read(st)
+					}
 				}
 				if cname == st.dict_id {
 					if st.in_get_ann_no_eval {
