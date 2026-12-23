@@ -4223,8 +4223,10 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// Inside CPython Lib's `importlib/_bootstrap.py`:
 	// `FrozenImporter._fix_up_module` asserts `sorted(vars(state)) == ['filename', 'origname']`
 	// on `spec.loader_state` (a `SimpleNamespace`, never a user class or module).
-	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "importlib/_bootstrap.py") {
-		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "state" {
+	// `_wrap(new, old)` is CPython's bootstrap substitute for `functools.update_wrapper` on functions.
+	if source_is_combined && ld_in_lib(path_at(pos)) &&
+	   (strings.has_suffix(path_at(pos), "importlib/_bootstrap.py") || strings.has_suffix(path_at(pos), "importlib\\_bootstrap.py")) {
+		if nodes[obj].kind == .Name && (intern_get(nodes[obj].a) == "state" || intern_get(nodes[obj].a) == "old") {
 			return true
 		}
 	}
