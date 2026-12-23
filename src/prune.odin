@@ -4719,6 +4719,36 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 	case .Unary, .Starred:
 		pr_scan_expr(st, nd.a, false)
 	case .Binary, .Bool_Op:
+		// Inside a runtime class method, `self.__class__ == other.__class__ and <rhs>` proves
+		// `other` is an instance of `self.__class__` within `<rhs>` (e.g. `self.__dict__ == other.__dict__`).
+		if nd.kind == .Bool_Op && nd.op == .And && st.cur_rt_cls >= 0 && st.cur_self_name != 0 {
+			lhs := nodes[nd.a]
+			other_name: u32 = 0
+			if lhs.kind == .Compare {
+				cwords := list_get(lhs.b)
+				if len(cwords) == 2 && (Op(cwords[0]) == .Eq || Op(cwords[0]) == .Is) {
+					a_node := nodes[lhs.a]
+					b_node := nodes[cwords[1]]
+					if a_node.kind == .Attribute && intern_get(a_node.b) == "__class__" &&
+					   b_node.kind == .Attribute && intern_get(b_node.b) == "__class__" &&
+					   nodes[a_node.a].kind == .Name && nodes[b_node.a].kind == .Name {
+						if nodes[a_node.a].a == st.cur_self_name {
+							other_name = nodes[b_node.a].a
+						} else if nodes[b_node.a].a == st.cur_self_name {
+							other_name = nodes[a_node.a].a
+						}
+					}
+				}
+			}
+			if other_name != 0 {
+				pr_scan_expr(st, nd.a, false)
+				saved_si := st.self_inst_var_n
+				pr_self_inst_var_add(st, other_name)
+				pr_scan_expr(st, nd.b, false)
+				st.self_inst_var_n = saved_si
+				return
+			}
+		}
 		pr_scan_expr(st, nd.a, false)
 		pr_scan_expr(st, nd.b, false)
 	case .Subscript:
@@ -5340,6 +5370,23 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 							pr_mark_computed_read_refl(st)
 							pr_mark_all_mods_opaque(st)
 						}
+					}
+					// Inside `inspect.getmembers(object, predicate)` calling `_getmembers(object, predicate, getattr)`:
+					// the 3rd arg `getattr` is lowered to a synthetic `<lambda>` wrapper; keep its instance live
+					// without scanning its inner `getattr` as an unconstrained global reflection site, since
+					// reflection on `object` is already scoped at each `getmembers` call site.
+					if st.in_inspect_getmembers && len(args) == 3 && nodes[args[2]].kind == .Lambda {
+						pr_scan_expr(st, args[0], false)
+						pr_scan_expr(st, args[1], false)
+						lk := emf_inst_index(nodes[args[2]].c)
+						if lk >= 0 {
+							pr_mark_tmpl_dyn(st, ck_insts[lk].tmpl)
+							di := ck_tmpls[ck_insts[lk].tmpl].dyn_inst
+							if di >= 0 && di < len(st.inst_scanned) {
+								st.inst_scanned[di] = true
+							}
+						}
+						return
 					}
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
