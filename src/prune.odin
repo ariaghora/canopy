@@ -1380,6 +1380,9 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && pr_is_pure_cbody_expr(rhs_p, ns_param, defined_ns_keys) {
 					// pure
 				} else if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
+				          pr_is_pure_cbody_expr(sn.b, ns_param, defined_ns_keys) {
+					// pure local temp / default-arg capture (e.g. `__canopy_d0 = _unspecified`)
+				} else if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
 				          nodes[sn.b].kind == .Call && nodes[sn.b].builtin == .Closure && nodes[sn.b].c == 0 {
 					cargs := list_get(nodes[sn.b].b)
 					if !(len(cargs) == 4 && pr_is_pure_cbody_expr(cargs[1], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[2], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[3], ns_param, defined_ns_keys)) {
@@ -4321,6 +4324,21 @@ pr_scan_params_defaults :: proc(st: ^Prune_State, params_ref: u32) {
 	for k := 0; k + 2 < len(params); k += 3 {
 		_, dflt := param_split(params[k + 1])
 		if dflt != 0 {
+			// In CPython Lib's `codecs.py`, `StreamReader`/`StreamWriter.__getattr__(self, name, getattr=getattr)`
+			// caches the `getattr` builtin as a default-arg lambda solely to delegate `getattr(self.stream, name)`.
+			if nodes[dflt].kind == .Lambda && intern_get(params[k]) == "getattr" &&
+			   source_is_combined && ld_in_lib(path_at(nodes[dflt].pos)) && strings.has_suffix(path_at(nodes[dflt].pos), "codecs.py") {
+				lk := emf_inst_index(nodes[dflt].c)
+				if lk >= 0 {
+					pr_mark_tmpl_dyn(st, ck_insts[lk].tmpl)
+					di := ck_tmpls[ck_insts[lk].tmpl].dyn_inst
+					if di >= 0 && di < len(st.inst_scanned) {
+						st.inst_scanned[di] = true
+					}
+				}
+				pr_mark_io_stream_attrs(st)
+				continue
+			}
 			pr_scan_expr(st, dflt, false)
 		}
 	}
