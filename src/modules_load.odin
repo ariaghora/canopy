@@ -3611,7 +3611,7 @@ ld_is_pure_base_expr :: proc(mi: int, expr: u32) -> bool {
 		if ld_is_pure_base_name(mi, nd.a) {
 			return true
 		}
-		if nd.a == 0 || ld_modules[mi].defined[nd.a] {
+		if nd.a == 0 {
 			return false
 		}
 		for st in ld_modules[mi].sites {
@@ -3619,7 +3619,7 @@ ld_is_pure_base_expr :: proc(mi: int, expr: u32) -> bool {
 				for b in site.binds {
 					if b.kind == .Attr && b.name == nd.a && b.target >= 0 && b.target < len(ld_modules) {
 						tk := ld_ref_key(b.target, b.attr)
-						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] {
+						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] && ld_name_single_assign_in_mod(mi, nd.a, st) {
 							return true
 						}
 					}
@@ -3630,7 +3630,7 @@ ld_is_pure_base_expr :: proc(mi: int, expr: u32) -> bool {
 	}
 	if nd.kind == .Attribute && nodes[nd.a].kind == .Name {
 		base_name := nodes[nd.a].a
-		if base_name == 0 || ld_modules[mi].defined[base_name] {
+		if base_name == 0 {
 			return false
 		}
 		for st in ld_modules[mi].sites {
@@ -3638,7 +3638,7 @@ ld_is_pure_base_expr :: proc(mi: int, expr: u32) -> bool {
 				for b in site.binds {
 					if b.kind == .Alias && b.name == base_name && b.target >= 0 && b.target < len(ld_modules) {
 						tk := ld_ref_key(b.target, nd.b)
-						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] {
+						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] && ld_name_single_assign_in_mod(mi, base_name, st) {
 							return true
 						}
 					}
@@ -3759,7 +3759,8 @@ ld_is_pure_table_registrar :: proc(mi: int, fn_name: u32) -> (dict_name: u32, va
 			return 0, -1, false
 		case .Assign:
 			if sn.c == 0 && nodes[sn.a].kind == .Subscript && nodes[nodes[sn.a].a].kind == .Name &&
-			   nodes[sn.b].kind == .Name && ld_pure_dict_globals[ld_ref_key(mi, nodes[sn.a].a)] {
+			   nodes[sn.b].kind == .Name && ld_pure_dict_globals[ld_ref_key(mi, nodes[nodes[sn.a].a].a)] {
+				dict_id := nodes[nodes[sn.a].a].a
 				vnm := nodes[sn.b].a
 				vidx := -1
 				for pi in 0 ..< n_params {
@@ -3771,10 +3772,10 @@ ld_is_pure_table_registrar :: proc(mi: int, fn_name: u32) -> (dict_name: u32, va
 				if vidx < 0 || pr_count_name_expr(nodes[sn.a].b, vnm) > 0 {
 					return 0, -1, false
 				}
-				if found_dict != 0 && (found_dict != nodes[sn.a].a || found_val_idx != vidx) {
+				if found_dict != 0 && (found_dict != dict_id || found_val_idx != vidx) {
 					return 0, -1, false
 				}
-				found_dict = nodes[sn.a].a
+				found_dict = dict_id
 				found_val_idx = vidx
 				continue
 			}
@@ -4201,10 +4202,10 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 		dn = nodes[dn.a]
 	}
 	if dn.kind == .Name {
-		if ld_modules[mi].defined[dn.a] {
-			return !is_factory && ld_is_local_safe_meth_wrapper(mi, dn.a)
+		if !is_factory && ld_is_local_safe_meth_wrapper(mi, dn.a) {
+			return true
 		}
-		if !is_factory {
+		if !is_factory && !ld_modules[mi].defined[dn.a] {
 			bt := intern_get(dn.a)
 			if bt == "classmethod" || bt == "staticmethod" || bt == "property" {
 				return true
@@ -4213,7 +4214,7 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 		for st in ld_modules[mi].sites {
 			if site, known := ld_sites[st]; known {
 				for b in site.binds {
-					if b.kind == .Attr && b.name == dn.a && b.target >= 0 && b.target < len(ld_modules) {
+					if b.kind == .Attr && b.name == dn.a && b.target >= 0 && b.target < len(ld_modules) && ld_name_single_assign_in_mod(mi, dn.a, st) {
 						mt := ld_modules[b.target].name_text
 						at := intern_get(b.attr)
 						if mt == "contextlib" && (at == "asynccontextmanager" || at == "contextmanager") {
@@ -4234,13 +4235,10 @@ ld_is_safe_meth_wrapper :: proc(mi: int, deco: u32, body_stmts: []u32) -> bool {
 	if dn.kind == .Attribute && nodes[dn.a].kind == .Name {
 		base_name := nodes[dn.a].a
 		at := intern_get(dn.b)
-		if ld_modules[mi].defined[base_name] {
-			return false
-		}
 		for st in ld_modules[mi].sites {
 			if site, known := ld_sites[st]; known {
 				for b in site.binds {
-					if b.kind == .Alias && b.name == base_name && b.target >= 0 && b.target < len(ld_modules) {
+					if b.kind == .Alias && b.name == base_name && b.target >= 0 && b.target < len(ld_modules) && ld_name_single_assign_in_mod(mi, base_name, st) {
 						mt := ld_modules[b.target].name_text
 						if mt == "contextlib" && (at == "asynccontextmanager" || at == "contextmanager") {
 							return true
@@ -4329,7 +4327,7 @@ ld_try_defer_rt_bases :: proc(mi: int, bases_var: u32, tuple_expr: u32, pos: u32
 						nxt := nodes[stmts[i + 1]]
 						if nxt.kind == .Expr_Stmt && nodes[nxt.a].kind == .Call && nodes[nodes[nxt.a].a].kind == .Name &&
 						   rtc_body_name(nodes[nodes[nxt.a].a].a) {
-							return nodes[nxt.a].a
+							return nodes[nodes[nxt.a].a].a
 						}
 					}
 				}
