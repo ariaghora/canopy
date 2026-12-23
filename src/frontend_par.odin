@@ -811,6 +811,28 @@ wave_is_skip_guard :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32) ->
 	if c.kind == .Compare {
 		lhs := nds[c.a]
 		ops := wave_list_get(ex, c.b)
+		if len(ops) == 2 && Op(ops[0]) == .Eq && lhs.kind == .Attribute && int(lhs.a) < len(nds) && nds[lhs.a].kind == .Name && int(nds[lhs.a].a) < len(strs) && int(lhs.b) < len(strs) {
+			base := strs[nds[lhs.a].a]
+			attr := strs[lhs.b]
+			rhs := nds[ops[1]]
+			if rhs.kind == .Str_Lit && int(rhs.a) < len(strs) {
+				rval := strs[rhs.a]
+				if (base == "sys" || base == "_sys") && attr == "platform" {
+					plat := "linux"
+					when ODIN_OS == .Darwin { plat = "darwin" } else when ODIN_OS == .Windows { plat = "win32" }
+					if rval != plat { return true }
+				}
+				if (base == "os" || base == "_os") && attr == "name" {
+					os_nm := "posix"
+					when ODIN_OS == .Windows { os_nm = "nt" }
+					if rval != os_nm { return true }
+				}
+			}
+		}
+	}
+	if c.kind == .Compare {
+		lhs := nds[c.a]
+		ops := wave_list_get(ex, c.b)
 		if lhs.kind == .Name && int(lhs.a) < len(strs) && strs[lhs.a] == "__name__" && len(ops) == 2 && Op(ops[0]) == .Eq {
 			rhs := nds[ops[1]]
 			if rhs.kind == .Str_Lit && int(rhs.a) < len(strs) && strs[rhs.a] == "__main__" {
@@ -838,6 +860,9 @@ wave_extract_stmts :: proc(
 		nd := nds[s]
 		#partial switch nd.kind {
 		case .Import:
+			if .Lazy in nd.flags {
+				continue
+			}
 			words := wave_list_get(ex, nd.a)
 			for i := 0; i + 1 < len(words); i += 2 {
 				if int(words[i]) < len(strs) {
@@ -845,6 +870,9 @@ wave_extract_stmts :: proc(
 				}
 			}
 		case .Import_From:
+			if .Lazy in nd.flags {
+				continue
+			}
 			mod_name := strs[nd.a] if (nd.a != 0 && int(nd.a) < len(strs)) else ""
 			base := wave_relative_target(pkg, int(nd.b), mod_name)
 			if base == "" {
@@ -952,6 +980,36 @@ ld_prefetch_funcs :: proc(func_indices: []int) {
 		f := ld_funcs[fi]
 		pkg := ld_modules[f.mi].pkg
 		wave_extract_stmts(nodes[:], extra[:], intern_names[:], nodes[f.node].c, pkg, &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+	}
+	if len(wave) >= 2 {
+		ld_run_prefetch_waves(&wave)
+	}
+}
+
+// Discover and parse targets of newly demanded PEP 810 lazy import statements in parallel waves.
+ld_prefetch_lazy_sites :: proc(sites: []int) {
+	if par_worker_count() <= 1 || len(sites) == 0 {
+		return
+	}
+	wave := make([dynamic]Wave_Task, 0, 16)
+	for si in sites {
+		ls := ld_deferred_lazy[si]
+		pkg := ld_modules[ls.ctx.mi].pkg
+		nd := nodes[ls.stmt]
+		if nd.kind == .Import {
+			words := wave_list_get(extra[:], nd.a)
+			for i := 0; i + 1 < len(words); i += 2 {
+				if int(words[i]) < len(intern_names) {
+					wave_resolve_dotted(intern_names[words[i]], &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+				}
+			}
+		} else if nd.kind == .Import_From {
+			mod_name := intern_names[nd.a] if (nd.a != 0 && int(nd.a) < len(intern_names)) else ""
+			base := wave_relative_target(pkg, int(nd.b), mod_name)
+			if base != "" {
+				wave_resolve_dotted(base, &ld_wave_pkgs, &ld_wave_seen_paths, &wave)
+			}
+		}
 	}
 	if len(wave) >= 2 {
 		ld_run_prefetch_waves(&wave)

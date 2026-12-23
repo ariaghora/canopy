@@ -196,6 +196,8 @@ ld_mod_refs:      map[u64]bool // (module, name) read as a plain name inside tha
 ld_globals_mods:  map[int]bool // modules that call globals(): all of their own functions are reachable (globals() reaches no other module)
 ld_has_dyn_attr_mods: bool // true if any loaded module dynamically adds/mutates attributes (has_dyn_attrs)
 ld_rt_meth_name:  map[u64]u32  // (mi, lifted_fn_name) -> method attribute name in __canopy_nsN["m"]
+ld_rt_meth_cls:   map[u64]u32  // (mi, lifted_fn_name) -> owning runtime class name_id
+ld_cls_deferrable: map[u64]bool // (mi, cls_name) -> class has pure creation (no custom meta/unsafe deco/user base __init_subclass__)
 ld_mod_getattr_fn: map[u64]bool // (mi, fn_name) for conditional module __getattr__ closure
 ld_attr_prefixes: map[string]bool // constant string prefixes observed in computed getattr/__dict__/dir-startswith
 ld_user_computed_refl: bool // non-Lib/third-party user code has unconstrained computed getattr/__dict__
@@ -205,6 +207,18 @@ ld_mod_computed_refl:  map[int]bool // modules with unconstrained computed getat
 ld_pkg_computed_refl:  map[string]bool // top-level third-party packages with cross-module computed getattr (e.g. sympy)
 ld_deferred_globals:     [dynamic]Ld_Def_Global
 ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
+ld_deferred_lazy:        [dynamic]Ld_Lazy_Site
+ld_dead_lazy_stmts:      map[u32][]u32 // unscanned dead PEP 810 lazy import stmt -> placeholder bound names
+ld_const_str_loop:       map[u32][]u32 // active `for v in ["a", "b"]:` loop var -> string literal ids
+ld_has_unsafe_eval_exec: bool // reachable non-safe eval/exec reference
+ld_has_dyn_import:       bool // reachable runtime __import__ / import_module (excluding folded __import__(__name__))
+
+Ld_Lazy_Site :: struct {
+	ctx:     Ld_Ctx,
+	stmt:    u32,
+	names:   [dynamic]u32,
+	scanned: bool,
+}
 
 Ld_Def_Global :: struct {
 	mi:      int,
@@ -3085,9 +3099,12 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_funcs := len(ld_funcs)
 	saved_all_reachable := ld_all_reachable
 	saved_def_globals := len(ld_deferred_globals)
+	saved_def_lazy := len(ld_deferred_lazy)
 	saved_user_refl := ld_user_computed_refl
 	saved_lib_refl := ld_lib_computed_refl
 	saved_user_eval := ld_user_eval_exec
+	saved_unsafe_eval := ld_has_unsafe_eval_exec
+	saved_dyn_import := ld_has_dyn_import
 	saved_pkg_refl_n := len(ld_pkg_computed_refl)
 	saved_chains := len(ld_attr_chains)
 	saved_esc_names := len(ld_escaped_mod_names)
@@ -3188,6 +3205,24 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_rtm {
 			delete_key(&ld_rt_meth_name, k)
 		}
+		drop_rtmc := make([dynamic]u64, 0, 16, context.temp_allocator)
+		for k in ld_rt_meth_cls {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_rtmc, k)
+			}
+		}
+		for k in drop_rtmc {
+			delete_key(&ld_rt_meth_cls, k)
+		}
+		drop_cdef := make([dynamic]u64, 0, 16, context.temp_allocator)
+		for k in ld_cls_deferrable {
+			if int(k >> 32) >= saved_mods {
+				append(&drop_cdef, k)
+			}
+		}
+		for k in drop_cdef {
+			delete_key(&ld_cls_deferrable, k)
+		}
 		drop_mga := make([dynamic]u64, 0, 4, context.temp_allocator)
 		for k in ld_mod_getattr_fn {
 			if int(k >> 32) >= saved_mods {
@@ -3198,6 +3233,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 			delete_key(&ld_mod_getattr_fn, k)
 		}
 		resize(&ld_deferred_globals, saved_def_globals)
+		resize(&ld_deferred_lazy, saved_def_lazy)
 		drop_dg := make([dynamic]u64, 0, 8, context.temp_allocator)
 		for k in ld_deferred_global_set {
 			if int(k >> 32) >= saved_mods {
@@ -3240,6 +3276,8 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		ld_user_computed_refl = saved_user_refl
 		ld_lib_computed_refl = saved_lib_refl
 		ld_user_eval_exec = saved_user_eval
+		ld_has_unsafe_eval_exec = saved_unsafe_eval
+		ld_has_dyn_import = saved_dyn_import
 		resize(&ext_missing_notes, saved_ext_notes)
 		if allow_c && ld_guarded_depth == 0 {
 			ld_guarded_failed[name_id] = missing_ext if missing_ext >= 0 else -2
@@ -3495,32 +3533,170 @@ ld_all_class_decos_safe :: proc(rhs: u32, stmts: []u32, prep_var: u32, cls_var: 
 	return false
 }
 
-ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, meta_node: u32, decos_safe: bool) {
+// Pure Python builtin base classes that have no user `__init_subclass__` side effects at class creation time.
+ld_is_pure_base_name :: proc(mi: int, id: u32) -> bool {
+	if id == 0 || ld_modules[mi].defined[id] {
+		return false
+	}
+	switch intern_get(id) {
+	case "object", "BaseException", "Exception", "ArithmeticError", "BufferError", "LookupError",
+	     "AssertionError", "AttributeError", "EOFError", "FloatingPointError", "GeneratorExit",
+	     "ImportError", "ModuleNotFoundError", "IndexError", "KeyError", "KeyboardInterrupt",
+	     "MemoryError", "NameError", "NotImplementedError", "OSError", "IOError", "OverflowError",
+	     "RecursionError", "ReferenceError", "RuntimeError", "StopIteration", "StopAsyncIteration",
+	     "SyntaxError", "IndentationError", "TabError", "SystemError", "SystemExit", "TypeError",
+	     "UnboundLocalError", "UnicodeError", "UnicodeDecodeError", "UnicodeEncodeError",
+	     "UnicodeTranslateError", "ValueError", "ZeroDivisionError", "Warning", "UserWarning",
+	     "DeprecationWarning", "PendingDeprecationWarning", "SyntaxWarning", "RuntimeWarning",
+	     "FutureWarning", "ImportWarning", "UnicodeWarning", "BytesWarning", "EncodingWarning",
+	     "ResourceWarning", "dict", "list", "tuple", "set", "frozenset", "int", "float", "str",
+	     "bytes", "bytearray":
+		return true
+	}
+	return false
+}
+
+// Serialization/copy protocol dunders are only invoked by pickle/copy or explicit attribute lookup
+// (never implicitly by VM bytecode), so they only become reachable when their name is in `ld_attr_refs`.
+ld_is_implicit_dunder :: proc(id: u32) -> bool {
+	if !ck_is_dunder(id) {
+		return false
+	}
+	switch intern_get(id) {
+	case "__reduce__", "__reduce_ex__", "__getstate__", "__setstate__",
+	     "__getnewargs__", "__getnewargs_ex__", "__copy__", "__deepcopy__":
+		return false
+	}
+	return true
+}
+
+// Known CPython stdlib / site-packages template code generators whose eval/exec builds
+// boilerplate in a fresh dict without importing arbitrary modules.
+ld_is_safe_lib_eval_path :: proc(path: string) -> bool {
+	if ld_in_lib(path) {
+		return strings.has_suffix(path, "collections/__init__.py") ||
+			strings.has_suffix(path, "collections\\__init__.py") ||
+			strings.has_suffix(path, "dataclasses.py") ||
+			strings.has_suffix(path, "hashlib.py") ||
+			strings.has_suffix(path, "inspect.py")
+	}
+	if strings.contains(path, "site-packages") {
+		return strings.has_suffix(path, "attr/_make.py") || strings.has_suffix(path, "attr\\_make.py")
+	}
+	return false
+}
+
+// True when module-level `var_name = globals()` is strictly write-only: every use of `var_name`
+// across the module is either that assignment, a subscript store `var_name[...] = ...`, or `del var_name`.
+// Such an alias never reads or invokes functions/classes from the module namespace (e.g. Lib/inspect.py:170).
+ld_is_writeonly_globals_alias :: proc(mi: int, var_name: u32, assign_stmt: u32) -> bool {
+	root_stmts := list_get(nodes[ld_modules[mi].root].a)
+	check_block :: proc(stmts: []u32, var_name: u32, assign_stmt: u32, top_level: bool) -> bool {
+		for s in stmts {
+			if s == assign_stmt {
+				continue
+			}
+			nd := nodes[s]
+			#partial switch nd.kind {
+			case .Assign:
+				if top_level && nd.c == 0 && nodes[nd.a].kind == .Subscript &&
+				   nodes[nodes[nd.a].a].kind == .Name && nodes[nodes[nd.a].a].a == var_name {
+					if pr_count_name_expr(nodes[nd.a].b, var_name) > 0 || pr_count_name_expr(nd.b, var_name) > 0 {
+						return false
+					}
+					continue
+				}
+				if pr_count_name_stmts([]u32{s}, var_name, -1) > 0 {
+					return false
+				}
+			case .Del:
+				if top_level {
+					ok_del := true
+					for t in list_get(nd.a) {
+						if nodes[t].kind == .Name && nodes[t].a == var_name {
+							continue
+						}
+						if pr_count_name_expr(t, var_name) > 0 {
+							ok_del = false
+							break
+						}
+					}
+					if ok_del {
+						continue
+					}
+				}
+				return false
+			case .For:
+				if pr_count_name_expr(nd.a, var_name) > 0 || pr_count_name_expr(nd.b, var_name) > 0 {
+					return false
+				}
+				if !check_block(list_get(nd.c), var_name, assign_stmt, top_level) {
+					return false
+				}
+			case .If:
+				if pr_count_name_expr(nd.a, var_name) > 0 {
+					return false
+				}
+				if !check_block(list_get(nd.b), var_name, assign_stmt, top_level) ||
+				   !check_block(list_get(nd.c), var_name, assign_stmt, top_level) {
+					return false
+				}
+			case .While:
+				if pr_count_name_expr(nd.a, var_name) > 0 {
+					return false
+				}
+				if !check_block(list_get(nd.b), var_name, assign_stmt, top_level) {
+					return false
+				}
+			case .Try:
+				if !check_block(list_get(nd.a), var_name, assign_stmt, top_level) ||
+				   !check_block(list_get(nd.c), var_name, assign_stmt, top_level) ||
+				   !check_block(list_get(nd.d), var_name, assign_stmt, top_level) {
+					return false
+				}
+				for h in list_get(nd.b) {
+					if pr_count_name_expr(nodes[h].a, var_name) > 0 ||
+					   !check_block(list_get(nodes[h].c), var_name, assign_stmt, top_level) {
+						return false
+					}
+				}
+			case:
+				if pr_count_name_stmts([]u32{s}, var_name, -1) > 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return check_block(root_stmts, var_name, assign_stmt, true)
+}
+
+ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, meta_node: u32, decos_safe: bool, cls_name: u32, bases_node: u32) {
 	for i := 0; i < len(stmts); i += 1 {
 		s := stmts[i]
 		nd := nodes[s]
 		#partial switch nd.kind {
 		case .If:
-			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.b), cbody_name); f {
-				return true, m, ds
+			if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nd.b), cbody_name); f {
+				return true, m, ds, cn, bn
 			}
-			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
-				return true, m, ds
+			if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m, ds, cn, bn
 			}
 		case .Try:
-			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.a), cbody_name); f {
-				return true, m, ds
+			if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nd.a), cbody_name); f {
+				return true, m, ds, cn, bn
 			}
 			for h in list_get(nd.b) {
-				if f, m, ds := ld_find_cbody_prep_meta(list_get(nodes[h].c), cbody_name); f {
-					return true, m, ds
+				if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nodes[h].c), cbody_name); f {
+					return true, m, ds, cn, bn
 				}
 			}
-			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
-				return true, m, ds
+			if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nd.c), cbody_name); f {
+				return true, m, ds, cn, bn
 			}
-			if f, m, ds := ld_find_cbody_prep_meta(list_get(nd.d), cbody_name); f {
-				return true, m, ds
+			if f, m, ds, cn, bn := ld_find_cbody_prep_meta(list_get(nd.d), cbody_name); f {
+				return true, m, ds, cn, bn
 			}
 		case .Expr_Stmt:
 			call := nodes[nd.a]
@@ -3532,6 +3708,8 @@ ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, 
 					if len(pargs) >= 1 && nodes[prev.a].kind == .Name {
 						prep_var := nodes[prev.a].a
 						safe := false
+						cname: u32 = 0
+						bnode: u32 = pargs[2] if len(pargs) >= 3 else 0
 						if i + 1 < len(stmts) {
 							next1 := nodes[stmts[i + 1]]
 							if next1.kind == .Assign && nodes[next1.a].kind == .Name {
@@ -3539,19 +3717,23 @@ ld_find_cbody_prep_meta :: proc(stmts: []u32, cbody_name: u32) -> (found: bool, 
 									next2 := nodes[stmts[i + 2]]
 									if next2.kind == .Assign {
 										safe = ld_all_class_decos_safe(next2.b, stmts, prep_var, nodes[next1.a].a)
+										if nodes[next2.a].kind == .Name {
+											cname = nodes[next2.a].a
+										}
 									}
 								} else {
 									safe = ld_all_class_decos_safe(next1.b, stmts, prep_var, 0)
+									cname = nodes[next1.a].a
 								}
 							}
 						}
-						return true, pargs[0], safe
+						return true, pargs[0], safe, cname, bnode
 					}
 				}
 			}
 		}
 	}
-	return false, 0, false
+	return false, 0, false, 0, 0
 }
 
 ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
@@ -3559,7 +3741,7 @@ ld_cbody_is_opaque :: proc(mi: int, fn_node: u32) -> bool {
 	if ld_modules[mi].name_text == "codecs" {
 		return true
 	}
-	found, meta, decos_safe := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), nd.a)
+	found, meta, decos_safe, _, _ := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), nd.a)
 	if !found || meta == 0 {
 		return true
 	}
@@ -3653,6 +3835,26 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 	if !rtc_body_name(nd.a) || ld_cbody_is_opaque(ctx.mi, fn_node) {
 		return false
 	}
+	_, _, _, cls_name, bases_node := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[ctx.mi].root].a), nd.a)
+	if cls_name != 0 && !(.Decorated in nd.flags) {
+		bases_pure := true
+		if bases_node != 0 {
+			bn := nodes[bases_node]
+			if bn.kind != .Tuple_Display {
+				bases_pure = false
+			} else {
+				for it in list_get(bn.a) {
+					if nodes[it].kind != .Name || !ld_is_pure_base_name(ctx.mi, nodes[it].a) {
+						bases_pure = false
+						break
+					}
+				}
+			}
+		}
+		if bases_pure {
+			ld_cls_deferrable[ld_ref_key(ctx.mi, cls_name)] = true
+		}
+	}
 	params := list_get(nd.b)
 	if len(params) < 3 {
 		return false
@@ -3724,6 +3926,9 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 						ld_scan_expr(scan_deco_expr)
 					}
 					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = kname_id
+					if cls_name != 0 {
+						ld_rt_meth_cls[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = cls_name
+					}
 					si += 1
 					continue
 				}
@@ -4061,7 +4266,7 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 	if depth == 0 {
 		ld_sync_attr_reach()
 	}
-	if ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
+	if ld_globals_mods[mi] || ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
 	   (ld_mod_escaped(mi) && (ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(mi)) || ld_attr_refs[name] || ld_matches_attr_prefix(name))) {
 		return true
 	}
@@ -4144,6 +4349,18 @@ ld_mod_needs_getattr :: proc(mi: int) -> bool {
 	return false
 }
 
+ld_cls_reachable :: proc(mi: int, cls_name: u32) -> bool {
+	if cls_name == 0 || !ld_cls_deferrable[ld_ref_key(mi, cls_name)] {
+		return true
+	}
+	if ld_all_reachable || ld_globals_mods[mi] || ld_mod_escaped(mi) ||
+	   (ld_user_eval_exec && !ld_allows_c_fallback(mi)) ||
+	   ld_attr_refs[intern("__subclasses__")] {
+		return true
+	}
+	return ld_mod_ref(mi, cls_name, 0)
+}
+
 ld_func_reachable :: proc(f: Ld_Func) -> bool {
 	if ld_all_reachable || ld_globals_mods[f.mi] || (ld_user_eval_exec && !ld_allows_c_fallback(f.mi)) || (f.cls != 0 && ld_modules[f.mi].name_text == "codecs") {
 		return true
@@ -4153,18 +4370,24 @@ ld_func_reachable :: proc(f: Ld_Func) -> bool {
 			return ld_mod_needs_getattr(f.mi) || ld_mod_ref(f.mi, f.name, 0)
 		}
 		if kname, is_rt := ld_rt_meth_name[ld_ref_key(f.mi, f.name)]; is_rt {
+			if cls_nm, has_cls := ld_rt_meth_cls[ld_ref_key(f.mi, f.name)]; has_cls && !ld_cls_reachable(f.mi, cls_nm) {
+				return false
+			}
 			if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[f.mi].name_text)] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 				return true
 			}
-			return ck_is_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
+			return ld_is_implicit_dunder(kname) || ld_is_implicit_protocol_method(kname) ||
 				ld_attr_refs[kname] || ld_matches_attr_prefix(kname) || ld_mod_ref(f.mi, f.name, 0)
 		}
 		return (ld_mod_escaped(f.mi) && ld_attr_refs[f.name]) || ld_mod_ref(f.mi, f.name, 0)
 	}
+	if !ld_cls_reachable(f.mi, f.cls) {
+		return false
+	}
 	if ld_user_computed_refl || ld_mod_computed_refl[f.mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[f.mi].name_text)] || (ld_lib_computed_refl && !ld_allows_c_fallback(f.mi)) {
 		return true
 	}
-	return ck_is_dunder(f.name) || ld_is_implicit_protocol_method(f.name) ||
+	return ld_is_implicit_dunder(f.name) || ld_is_implicit_protocol_method(f.name) ||
 		ld_attr_refs[f.name] || ld_matches_attr_prefix(f.name) || ld_mod_refs[ld_ref_key(f.mi, f.name)]
 }
 
@@ -4183,6 +4406,41 @@ ld_fixpoint :: proc() {
 				ld_scan_expr(dg.expr)
 				ld_leave(saved_source, saved_path, saved_cur)
 				changed = true
+			}
+		}
+		if len(ld_deferred_lazy) > 0 {
+			ready_lazy := make([dynamic]int, 0, 8, context.temp_allocator)
+			for i := 0; i < len(ld_deferred_lazy); i += 1 {
+				ls := &ld_deferred_lazy[i]
+				if ls.scanned {
+					continue
+				}
+				demanded := ld_all_reachable || ld_globals_mods[ls.ctx.mi] || ld_mod_escaped(ls.ctx.mi)
+				if !demanded {
+					for nm in ls.names {
+						if ld_mod_ref(ls.ctx.mi, nm, 0) {
+							demanded = true
+							break
+						}
+					}
+				}
+				if demanded {
+					append(&ready_lazy, i)
+				}
+			}
+			if len(ready_lazy) > 0 {
+				ld_prefetch_lazy_sites(ready_lazy[:])
+				for li in ready_lazy {
+					ls := &ld_deferred_lazy[li]
+					if ls.scanned {
+						continue
+					}
+					ls.scanned = true
+					saved_source, saved_path, saved_cur := ld_enter(ls.ctx.mi)
+					ld_resolve_site(ls.ctx, ls.stmt)
+					ld_leave(saved_source, saved_path, saved_cur)
+					changed = true
+				}
 			}
 		}
 		if par_worker_count() > 1 {
@@ -4405,6 +4663,25 @@ ld_resolve_esc_mod_name :: proc(mi: int, raw: string) -> string {
 	return strings.concatenate({pkg, ".", rest})
 }
 
+ld_scan_target :: proc(n: u32) {
+	if n == 0 {
+		return
+	}
+	nd := nodes[n]
+	#partial switch nd.kind {
+	case .Name:
+		return
+	case .Starred:
+		ld_scan_target(nd.a)
+	case .Tuple_Display, .List_Display:
+		for item in list_get(nd.a) {
+			ld_scan_target(item)
+		}
+	case:
+		ld_scan_expr(n, false)
+	}
+}
+
 ld_scan_expr :: proc(n: u32, as_val := true) {
 	if n == 0 {
 		return
@@ -4422,6 +4699,11 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		}
 		if as_val && !ld_in_all_assign {
 			nm := intern_get(nd.a)
+			if nm == "__import__" || nm == "import_module" {
+				ld_has_dyn_import = true
+			} else if (nm == "eval" || nm == "exec") && !ld_is_safe_lib_eval_path(ld_modules[cur].path) {
+				ld_has_unsafe_eval_exec = true
+			}
 			is_mod_globals := (nm == "globals" && !ld_shadows_globals) ||
 				((nm == "locals" || nm == "dir") && ld_func_depth == 0)
 			if is_mod_globals {
@@ -4446,7 +4728,7 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			ld_scan_expr(nd.b)
 		}
 	case .Walrus:
-		ld_scan_expr(nd.a, false)
+		ld_scan_target(nd.a)
 		ld_scan_expr(nd.b)
 	case .Subscript:
 		if nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "modules" {
@@ -4494,6 +4776,19 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			cn = intern_get(callee.b)
 			is_dyn_imp = cn == "import_module" || cn == "__import__"
 		}
+		// Statically folded `__import__(__name__)` in `rw_expr` only accesses the enclosing top-level package,
+		// never calling runtime `__import__` or exposing unrelated modules.
+		if cur > 0 && callee.kind == .Name && cn == "__import__" && nd.c == 0 && len(args) == 1 &&
+		   nodes[args[0]].kind == .Name && nodes[args[0]].a == u32(Name_Id.Dunder_Name) &&
+		   !ld_modules[cur].defined[callee.a] {
+			top := cur
+			for ld_modules[top].parent > 0 {
+				top = ld_modules[top].parent
+			}
+			ld_direct_escaped_mods[top] = true
+			ld_scan_expr(args[0])
+			return
+		}
 		if callee.kind == .Attribute && cn == "get" &&
 		   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "modules" &&
 		   len(args) >= 1 && nodes[args[0]].kind == .Str_Lit {
@@ -4503,6 +4798,7 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			}
 		}
 		if is_dyn_imp {
+			ld_has_dyn_import = true
 			if len(args) > 0 && nodes[args[0]].kind == .Str_Lit {
 				resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[args[0]].a))
 				if resolved != "" {
@@ -4518,6 +4814,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 						ld_attr_refs[nodes[args[1]].a] = true
 					} else if pfx := ld_expr_str_prefix(args[1]); pfx != "" {
 						ld_attr_prefixes[pfx] = true
+					} else if nodes[args[1]].kind == .Name && (nodes[args[1]].a in ld_const_str_loop) {
+						for s_id in ld_const_str_loop[nodes[args[1]].a] {
+							ld_attr_refs[s_id] = true
+						}
 					} else if !ld_allows_c_fallback(cur) {
 						ld_user_computed_refl = true
 						ld_mod_computed_refl[cur] = true
@@ -4532,6 +4832,9 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					}
 				}
 			case "eval", "exec":
+				if !ld_is_safe_lib_eval_path(ld_modules[cur].path) {
+					ld_has_unsafe_eval_exec = true
+				}
 				if !ld_allows_c_fallback(cur) {
 					ld_user_eval_exec = true
 					if ld_globals_mods == nil {
@@ -4570,6 +4873,10 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				ld_attr_refs[nodes[args[0]].a] = true
 			} else if pfx := ld_expr_str_prefix(args[0]); pfx != "" {
 				ld_attr_prefixes[pfx] = true
+			} else if nodes[args[0]].kind == .Name && (nodes[args[0]].a in ld_const_str_loop) {
+				for s_id in ld_const_str_loop[nodes[args[0]].a] {
+					ld_attr_refs[s_id] = true
+				}
 			} else if !ld_allows_c_fallback(cur) {
 				ld_user_computed_refl = true
 				ld_mod_computed_refl[cur] = true
@@ -4674,7 +4981,7 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					}
 				}
 			}
-			ld_scan_expr(cf.a, false)
+			ld_scan_target(cf.a)
 			ld_scan_expr(cf.b)
 			for cond in list_get(cf.c) {
 				ld_scan_expr(cond)
@@ -4817,6 +5124,34 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 	case .Pass, .Break, .Continue:
 		return
 	case .Import, .Import_From:
+		// PEP 810 `lazy import`: defer parsing & loading until a bound name is actually referenced
+		// (or the enclosing module escapes / calls globals()).
+		if ctx.func == 0 && !ctx.guarded && .Lazy in nd.flags &&
+		   (nd.kind == .Import || (nd.kind == .Import_From && nd.d == 0)) {
+			bnames := make([dynamic]u32, 0, 4)
+			if nd.kind == .Import {
+				words := list_get(nd.a)
+				for i := 0; i + 1 < len(words); i += 2 {
+					bound := words[i + 1]
+					if bound == 0 {
+						text := intern_get(words[i])
+						if dot := strings.index_byte(text, '.'); dot >= 0 {
+							text = text[:dot]
+						}
+						bound = intern(text)
+					}
+					append(&bnames, bound)
+				}
+			} else {
+				names := list_get(nd.c)
+				for i := 0; i + 1 < len(names); i += 2 {
+					bound := names[i + 1] if names[i + 1] != 0 else names[i]
+					append(&bnames, bound)
+				}
+			}
+			append(&ld_deferred_lazy, Ld_Lazy_Site{ctx = ctx, stmt = s, names = bnames})
+			return
+		}
 		ld_resolve_site(ctx, s)
 	case .Expr_Stmt, .Return:
 		if nd.kind == .Expr_Stmt && ld_globals_helper_call(ctx, s) {
@@ -4828,6 +5163,10 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			return
 		}
 		if ld_register_module_alias(ctx, s) {
+			return
+		}
+		if ctx.func == 0 && len(list_get(nd.c)) == 0 && nodes[nd.a].kind == .Name &&
+		   ld_is_globals_call(nd.b) && ld_is_writeonly_globals_alias(ctx.mi, nodes[nd.a].a, s) {
 			return
 		}
 		if ctx.func == 0 && len(list_get(nd.c)) == 0 && nodes[nd.a].kind == .Subscript {
@@ -4925,14 +5264,14 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				}
 			}
 		}
-		ld_scan_expr(nd.a, false)
+		ld_scan_target(nd.a)
 		ld_scan_expr(nd.b)
 		ld_in_all_assign = false
 		for t in list_get(nd.c) {
-			ld_scan_expr(t, false)
+			ld_scan_target(t)
 		}
 	case .Ann_Assign:
-		ld_scan_expr(nd.a, false)
+		ld_scan_target(nd.a)
 		ld_scan_expr(nd.b)
 		ld_scan_expr(nd.c)
 	case .Aug_Assign, .Assert, .Raise:
@@ -4943,7 +5282,7 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			return
 		}
 		for t in list_get(nd.a) {
-			ld_scan_expr(t, false)
+			ld_scan_target(t)
 		}
 	case .If:
 		switch ld_main_guard(ctx.mi, nd.a) {
@@ -4960,9 +5299,43 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		ld_scan_expr(nd.a)
 		ld_scan_stmts(inner, nd.b)
 	case .For:
-		ld_scan_expr(nd.a, false)
+		ld_scan_target(nd.a)
 		ld_scan_expr(nd.b)
+		loop_var: u32 = 0
+		had_prev := false
+		prev_strs: []u32
+		if nodes[nd.a].kind == .Name {
+			bn := nodes[nd.b]
+			if bn.kind == .List_Display || bn.kind == .Tuple_Display || bn.kind == .Set_Display {
+				items := list_get(bn.a)
+				if len(items) > 0 {
+					all_str := true
+					for it in items {
+						if nodes[it].kind != .Str_Lit {
+							all_str = false
+							break
+						}
+					}
+					if all_str {
+						loop_var = nodes[nd.a].a
+						prev_strs, had_prev = ld_const_str_loop[loop_var]
+						strs := make([]u32, len(items), context.temp_allocator)
+						for it, ki in items {
+							strs[ki] = nodes[it].a
+						}
+						ld_const_str_loop[loop_var] = strs
+					}
+				}
+			}
+		}
 		ld_scan_stmts(inner, nd.c)
+		if loop_var != 0 {
+			if had_prev {
+				ld_const_str_loop[loop_var] = prev_strs
+			} else {
+				delete_key(&ld_const_str_loop, loop_var)
+			}
+		}
 	case .Try:
 		body_ctx := inner
 		if ld_catches_import_error(nd) {
@@ -5050,6 +5423,18 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 	case .Class_Def:
 		for b in list_get(nd.e) {
 			ld_scan_expr(b)
+		}
+		if ctx.func == 0 && !(.Decorated in nd.flags) && ld_modules[ctx.mi].name_text != "codecs" {
+			all_pure_bases := true
+			for b in list_get(nd.e) {
+				if nodes[b].kind != .Name || !ld_is_pure_base_name(ctx.mi, nodes[b].a) {
+					all_pure_bases = false
+					break
+				}
+			}
+			if all_pure_bases {
+				ld_cls_deferrable[ld_ref_key(ctx.mi, nd.a)] = true
+			}
 		}
 		class_ctx := inner
 		class_ctx.cls = nd.a
@@ -7427,6 +7812,15 @@ ld_emit_pybridge_binds :: proc(site: ^Ld_Site, pos: u32, out: ^[dynamic]u32, in_
 rw_site :: proc(n: u32, out: ^[dynamic]u32, depth: int) {
 	site, known := ld_sites[n]
 	if !known {
+		if bnames, is_dead_lazy := ld_dead_lazy_stmts[n]; is_dead_lazy {
+			pos := nodes[n].pos
+			for nm in bnames {
+				lhs := node_add(Node{kind = .Name, pos = pos, a = rw_rename_name(nm)})
+				ann := node_add(Node{kind = .Name, pos = pos, a = intern("object")})
+				rhs := node_add(Node{kind = .None_Lit, pos = pos})
+				append(out, node_add(Node{kind = .Ann_Assign, pos = pos, a = lhs, b = ann, c = rhs}))
+			}
+		}
 		return
 	}
 	pos := nodes[n].pos
@@ -8502,15 +8896,22 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_all_reachable = false
 	clear(&ld_globals_mods)
 	clear(&ld_rt_meth_name)
+	clear(&ld_rt_meth_cls)
+	clear(&ld_cls_deferrable)
 	clear(&ld_mod_getattr_fn)
 	clear(&ld_attr_prefixes)
 	clear(&ld_deferred_globals)
 	clear(&ld_deferred_global_set)
+	clear(&ld_deferred_lazy)
+	clear(&ld_dead_lazy_stmts)
+	clear(&ld_const_str_loop)
 	clear(&ld_mod_computed_refl)
 	clear(&ld_pkg_computed_refl)
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
 	ld_user_eval_exec = false
+	ld_has_unsafe_eval_exec = false
+	ld_has_dyn_import = false
 	ld_needs_rewrite = false
 	ld_typing_loaded = false
 	ld_redef_counter = 0
@@ -8531,6 +8932,11 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_fixpoint()
 	clear(&ld_preparsed)
 	par_reset_stage()
+	for &ls in ld_deferred_lazy {
+		if !ls.scanned {
+			ld_needs_rewrite = true
+		}
+	}
 	if len(ld_modules) == 1 && !ld_needs_rewrite {
 		return false
 	}
@@ -8545,6 +8951,24 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	}
 	for mi in 0 ..< len(ld_modules) {
 		ld_collect_defs_module(mi)
+	}
+	for &ls in ld_deferred_lazy {
+		if ls.scanned {
+			continue
+		}
+		mi := ls.ctx.mi
+		needed := make([dynamic]u32, 0, len(ls.names))
+		for nm in ls.names {
+			if _, exists := ld_modules[mi].exports[nm]; !exists {
+				append(&needed, nm)
+				if mi > 0 {
+					mangled := ld_mangle(mi, nm)
+					ld_modules[mi].rename[nm] = mangled
+					ld_add_export(mi, nm, .Global, mangled, false, ls.ctx.top)
+				}
+			}
+		}
+		ld_dead_lazy_stmts[ls.stmt] = needed[:]
 	}
 	ld_detect_dyn_attr_mods()
 	for mi in 0 ..< len(ld_modules) {
@@ -8597,8 +9021,8 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 
 
 ld_mark_eval_mod_objs :: proc() {
-	has_dyn_imp := ld_refs[intern("__import__")] || ld_refs[intern("import_module")]
-	if !ld_refs[intern("eval")] && !ld_refs[intern("exec")] && !has_dyn_imp {
+	has_dyn_imp := ld_has_dyn_import
+	if !ld_has_unsafe_eval_exec && !has_dyn_imp {
 		return
 	}
 	wanted: map[string]bool
