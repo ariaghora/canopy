@@ -5098,8 +5098,8 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 							ld_attr_refs[s_id] = true
 						}
 					} else if nodes[args[1]].kind == .Name && (nodes[args[1]].a in ld_var_str_prefixes) {
-						for pfx in ld_var_str_prefixes[nodes[args[1]].a] {
-							ld_attr_prefixes[pfx] = true
+						for vpfx in ld_var_str_prefixes[nodes[args[1]].a] {
+							ld_attr_prefixes[vpfx] = true
 						}
 					} else if cn == "getattr" || cn == "hasattr" {
 						ld_mark_refl_target_mod(cur, args[0])
@@ -5172,8 +5172,8 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 					ld_attr_refs[s_id] = true
 				}
 			} else if nodes[args[0]].kind == .Name && (nodes[args[0]].a in ld_var_str_prefixes) {
-				for pfx in ld_var_str_prefixes[nodes[args[0]].a] {
-					ld_attr_prefixes[pfx] = true
+				for vpfx in ld_var_str_prefixes[nodes[args[0]].a] {
+					ld_attr_prefixes[vpfx] = true
 				}
 			} else {
 				ld_mark_refl_target_mod(cur, nodes[callee.a].a)
