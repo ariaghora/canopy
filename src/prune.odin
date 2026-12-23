@@ -4127,6 +4127,14 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 			return true
 		}
 	}
+	// Inside CPython Lib's `importlib/_bootstrap.py`:
+	// `FrozenImporter._fix_up_module` asserts `sorted(vars(state)) == ['filename', 'origname']`
+	// on `spec.loader_state` (a `SimpleNamespace`, never a user class or module).
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "importlib/_bootstrap.py") {
+		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "state" {
+			return true
+		}
+	}
 	if cid, ok := pr_node_static_cls_cid(obj); ok {
 		pr_mark_cls_all_slots(st, cid)
 		return true
@@ -5097,6 +5105,40 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					}
 				}
 			}
+			// Exact sound patterns on `vars(obj)`:
+			//   `vars(obj).get("const", ...)` / `.pop("const", ...)` / `.setdefault("const", ...)`
+			if nodes[callee.a].kind == .Call && nodes[callee.a].builtin == .Vars && len(list_get(nodes[callee.a].b)) == 1 {
+				mname := intern_get(callee.b)
+				recv := list_get(nodes[callee.a].b)[0]
+				if mname == "update" {
+					pr_mark_global_attr(st, st.keys_id)
+					pr_mark_global_attr(st, st.update_id)
+					pr_scan_expr(st, recv, false)
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
+				cargs := list_get(nd.b)
+				if (mname == "get" || mname == "pop" || mname == "setdefault") && len(cargs) >= 1 {
+					if nodes[cargs[0]].kind == .Str_Lit {
+						if cid, ok := pr_node_static_cls_cid(recv); ok {
+							pr_mark_cls_attr(st, cid, nodes[cargs[0]].a)
+						} else if !pr_is_module_obj_expr(st, recv) && pr_may_be_user_obj(nodes[recv].type) {
+							pr_mark_global_attr(st, nodes[cargs[0]].a)
+						}
+						pr_scan_expr(st, recv, false)
+						for extra in cargs[1:] {
+							pr_scan_expr(st, extra, false)
+						}
+						return
+					}
+					if pfx := pr_expr_str_prefix(cargs[0]); pfx != "" {
+						pr_mark_global_prefix(st, pfx)
+						pr_scan_expr(st, recv, false)
+						pr_scan_call_args_typed(st, nd, nil, 0)
+						return
+					}
+				}
+			}
 			if callee.b == st.update_id {
 				// `d.update(m)` invokes m.keys() when m is a user mapping
 				pr_mark_global_attr(st, st.keys_id)
@@ -5395,6 +5437,8 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 					pr_mark_mod_init_demanded(st, r_mi)
 				} else if r_kind == .Native_Mod {
 					// Native module setattr
+				} else if pr_is_module_obj_expr(st, args[0]) {
+					// Dynamic module setattr writes into the module without reading unrelated module exports.
 				} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 					// Scoped receiver
 				} else if pr_may_be_user_obj(ot) {
