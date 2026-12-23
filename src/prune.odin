@@ -207,9 +207,9 @@ Prune_State :: struct {
 	in_functools_wraps:     bool,
 	in_functools_upd_wrap:  bool,
 	in_inspect_getmembers:  bool,
-	in_bootstrap_setup:     bool,
-	in_enum_global_enum:    bool,
-	in_logging_make_record: bool,
+	in_safe_sys_modules:    bool, // importlib._bootstrap._setup/_load_unlocked, enum.global_enum, dataclasses._process_class
+	in_logging_record_dict: bool, // logging.Logger.makeRecord (`rv.__dict__`) and *Style._format (`record.__dict__`)
+	in_abc_update_abstract: bool, // abc.update_abstractmethods (only inspects __abstractmethods__ / __isabstractmethod__)
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
 	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
@@ -5169,7 +5169,7 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 	case .Attribute:
 		pr_check_native_wrapper_name(st, nd.b)
 		if nd.b == st.modules_id && pr_is_sys_expr(nd.a) {
-			if !st.in_bootstrap_setup && !st.in_enum_global_enum {
+			if !st.in_safe_sys_modules {
 				pr_mark_sys_modules_dyn(st)
 			}
 		}
@@ -5217,8 +5217,10 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 				} else if cid, ok := pr_node_inst_cid(nd.a); ok {
 					// Instance.__dict__ holds instance fields, not class methods.
 					pr_mark_cls_escapes(st, cid)
-				} else if st.in_logging_make_record && nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) == "rv" {
-					// `logging.Logger.makeRecord`: `rv` is a `LogRecord` instance; `rv.__dict__` holds instance fields only.
+				} else if st.in_logging_record_dict && nodes[nd.a].kind == .Name && (intern_get(nodes[nd.a].a) == "rv" || intern_get(nodes[nd.a].a) == "record") {
+					// `logging.Logger.makeRecord` / `*Style._format`: `LogRecord` instance `__dict__` holds instance fields only.
+				} else if st.in_abc_update_abstract {
+					// `abc.update_abstractmethods`: only checks `__isabstractmethod__` on `cls.__dict__`; abstract methods are never prunable.
 				} else if pr_scope_reflect_receiver(st, nd.a, nd.pos) {
 					// Handled via scoped reflection on receiver/hierarchy.
 				} else if pr_may_be_user_obj(ot) {
@@ -5688,6 +5690,8 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node) {
 				} else if pr_may_be_user_obj(ot) {
 					pr_mark_computed_set_refl(st)
 				}
+			} else if st.in_abc_update_abstract {
+				// `abc.update_abstractmethods` only looks up names in `__abstractmethods__` (already preserved via `abstract_names`).
 			} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 				// Scoped to known module, runtime class, or self/cls hierarchy.
 			} else if pr_may_be_user_obj(ot) {
@@ -6011,7 +6015,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_mv_n, saved_in_rc := st.mod_obj_var_n, st.in_runtime_checkable
 		saved_in_fw, saved_in_fu := st.in_functools_wraps, st.in_functools_upd_wrap
 		saved_in_gm := st.in_inspect_getmembers
-		saved_in_bs, saved_in_eg, saved_in_lm := st.in_bootstrap_setup, st.in_enum_global_enum, st.in_logging_make_record
+		saved_in_sm, saved_in_lr, saved_in_aa := st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract
 		saved_si_n := st.self_inst_var_n
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
@@ -6021,18 +6025,22 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_functools_wraps = pr_is_lib_functools_wraps(item.idx)
 		st.in_functools_upd_wrap = pr_is_lib_functools_update_wrapper(item.idx)
 		st.in_inspect_getmembers = pr_is_lib_inspect_getmembers(item.idx)
-		st.in_bootstrap_setup = false
-		st.in_enum_global_enum = false
-		st.in_logging_make_record = false
+		st.in_safe_sys_modules = false
+		st.in_logging_record_dict = false
+		st.in_abc_update_abstract = false
 		if source_is_combined && ld_in_lib(path_at(fn.pos)) {
 			fp := path_at(fn.pos)
 			ft := pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a)
-			if strings.has_suffix(fp, "_bootstrap.py") && ft == "_setup" {
-				st.in_bootstrap_setup = true
+			if strings.has_suffix(fp, "_bootstrap.py") && (ft == "_setup" || ft == "_load_unlocked") {
+				st.in_safe_sys_modules = true
 			} else if strings.has_suffix(fp, "enum.py") && ft == "global_enum" {
-				st.in_enum_global_enum = true
-			} else if (strings.has_suffix(fp, "logging/__init__.py") || strings.has_suffix(fp, "logging\\__init__.py")) && strings.has_suffix(ft, "makeRecord") {
-				st.in_logging_make_record = true
+				st.in_safe_sys_modules = true
+			} else if strings.has_suffix(fp, "dataclasses.py") && ft == "_process_class" {
+				st.in_safe_sys_modules = true
+			} else if (strings.has_suffix(fp, "logging/__init__.py") || strings.has_suffix(fp, "logging\\__init__.py")) && (strings.has_suffix(ft, "makeRecord") || strings.has_suffix(ft, "_format")) {
+				st.in_logging_record_dict = true
+			} else if strings.has_suffix(fp, "abc.py") && ft == "update_abstractmethods" {
+				st.in_abc_update_abstract = true
 			}
 		}
 		if owner_rc, has_owner := st.rt_owner_of_inst[item.idx]; has_owner {
@@ -6065,7 +6073,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.mod_obj_var_n, st.in_runtime_checkable = saved_mv_n, saved_in_rc
 		st.in_functools_wraps, st.in_functools_upd_wrap = saved_in_fw, saved_in_fu
 		st.in_inspect_getmembers = saved_in_gm
-		st.in_bootstrap_setup, st.in_enum_global_enum, st.in_logging_make_record = saved_in_bs, saved_in_eg, saved_in_lm
+		st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract = saved_in_sm, saved_in_lr, saved_in_aa
 		st.self_inst_var_n = saved_si_n
 	}
 }
