@@ -1717,6 +1717,16 @@ pr_is_safe_builtin_base :: proc(bt: string) -> bool {
 	return false
 }
 
+// Returns the unconditional top-level statement slice of a dynamic module init function
+// (`__canopy_init_mN`), unwrapping the synthetic `try: ... except BaseException: ...` rollback guard.
+pr_init_body_stmts :: proc(fn_node: u32) -> []u32 {
+	fstmts := list_get(nodes[fn_node].c)
+	if len(fstmts) == 3 && nodes[fstmts[2]].kind == .Try {
+		return list_get(nodes[fstmts[2]].a)
+	}
+	return fstmts
+}
+
 // Inspects module top-level statements to link each runtime class body function `cbody()`
 // to its creation assignment `K = meta("K", (bases...), cbody())` (and optional `__canopy_clsN_K` cell).
 pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
@@ -1866,7 +1876,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 			fn := nodes[ck_insts[ii].node]
 			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, list_get(fn.c)) {
+				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, pr_init_body_stmts(ck_insts[ii].node)) {
 					any_c = true
 				}
 			}
@@ -1939,10 +1949,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				rc_idx := cbody_call_idx(st, cbody_var_to_rc^, nd.a)
 				if rc_idx >= 0 && i > 0 {
 					prep_idx := i - 1
-					has_flags := false
 					for prep_idx > 0 && is_flag_assign(block[prep_idx]) {
 						prep_idx -= 1
-						has_flags = true
 					}
 					prev := nodes[block[prep_idx]]
 					if prev.kind == .Assign && prev.c == 0 && nodes[prev.a].kind == .Name && nodes[prev.a].b != 0 &&
@@ -1955,7 +1963,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 							continue
 						}
 						linked[rc_idx] = true
-						in_cond_linked[rc_idx] = in_cond || has_flags
+						in_cond_linked[rc_idx] = in_cond
 						rc := &st.rt_classes[rc_idx]
 						// Inspect metaclass argument `pargs[0]`.
 						if len(pargs) >= 1 {
@@ -2056,8 +2064,15 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						// Link class binding statement(s) after `cbody(prep[1])`.
 						if bases_stmt_idx >= 0 {
 							append(&rc.site_stmts, block[bases_stmt_idx])
+							if bases_stmt_idx + 1 < prep_idx && is_flag_assign(block[bases_stmt_idx + 1]) {
+								append(&rc.site_stmts, block[bases_stmt_idx + 1])
+							}
 						}
-						append(&rc.site_stmts, block[prep_idx], s)
+						append(&rc.site_stmts, block[prep_idx])
+						for fi := prep_idx + 1; fi < i; fi += 1 {
+							append(&rc.site_stmts, block[fi])
+						}
+						append(&rc.site_stmts, s)
 						has_prep_kws := nodes[prev.b].c != 0
 						if has_prep_kws {
 							rc.has_unknown_base = true
@@ -2211,7 +2226,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, name_to_glob_sym, list_get(fn.c), false)
+			scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, name_to_glob_sym, pr_init_body_stmts(ck_insts[ii].node), false)
 		}
 	}
 	// Any cbody not linked to a plain module-level assignment (e.g. local class in a function, decorated class)
@@ -2226,12 +2241,18 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	// so subclass base symbols resolve through re-export aliases instead of setting `has_unknown_base`.
 	sym_alias := make(map[u32]u32, 64, context.temp_allocator)
 	sym_alias_bad := make(map[u32]bool, 32, context.temp_allocator)
-	collect_sym_aliases :: proc(amap: ^map[u32]u32, bad: ^map[u32]bool, block: []u32) {
+	collect_sym_aliases :: proc(st: ^Prune_State, amap: ^map[u32]u32, bad: ^map[u32]bool, block: []u32, is_top_layer: bool) {
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
 			   symbols[nodes[nd.a].b].kind == .Global {
 				lhs := nodes[nd.a].b
+				if is_top_layer && nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+					mi := pr_mod_of_pos(st, nd.pos)
+					if mi > 0 && mi < len(ld_modules) && ld_modules[mi].dyn {
+						continue
+					}
+				}
 				if nodes[nd.b].kind == .Name && nodes[nd.b].b != 0 && nodes[nd.b].b != lhs && !bad^[lhs] {
 					if _, dup := amap^[lhs]; dup {
 						bad^[lhs] = true
@@ -2246,14 +2267,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 		}
 	}
-	collect_sym_aliases(&sym_alias, &sym_alias_bad, stmts)
+	collect_sym_aliases(st, &sym_alias, &sym_alias_bad, stmts, true)
 	for ii in 0 ..< len(ck_insts) {
 		if !st.inst_orig_used[ii] {
 			continue
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			collect_sym_aliases(&sym_alias, &sym_alias_bad, list_get(fn.c))
+			collect_sym_aliases(st, &sym_alias, &sym_alias_bad, pr_init_body_stmts(ck_insts[ii].node), false)
 		}
 	}
 
@@ -3224,7 +3245,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_mod_globals(st, &non_mod_globals, list_get(fn.c))
+			scan_mod_globals(st, &non_mod_globals, pr_init_body_stmts(ck_insts[ii].node))
 		}
 	}
 
@@ -3232,12 +3253,18 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	// that are assigned once and never mutated, for `for name in CONST_LIST: getattr(mod, name)`.
 	bad_str_lists := make(map[u32]bool, 32, context.temp_allocator)
 	mut_str_lists := make(map[u32]bool, 32, context.temp_allocator)
-	scan_const_str_lists :: proc(st: ^Prune_State, bad: ^map[u32]bool, mut_map: ^map[u32]bool, block: []u32) {
+	scan_const_str_lists :: proc(st: ^Prune_State, bad: ^map[u32]bool, mut_map: ^map[u32]bool, block: []u32, is_top_layer: bool) {
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
 			   symbols[nodes[nd.a].b].kind == .Global && symbols[nodes[nd.a].b].glob == 0 {
 				gsym := nodes[nd.a].b
+				if is_top_layer && nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+					mi := pr_mod_of_pos(st, nd.pos)
+					if mi > 0 && mi < len(ld_modules) && ld_modules[mi].dyn {
+						continue
+					}
+				}
 				rhs := nodes[nd.b]
 				if (rhs.kind == .List_Display || rhs.kind == .Tuple_Display || rhs.kind == .Set_Display) && !bad^[gsym] {
 					items := list_get(rhs.a)
@@ -3266,14 +3293,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 		}
 	}
-	scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, stmts)
+	scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, stmts, true)
 	for ii in 0 ..< len(ck_insts) {
 		if !st.inst_orig_used[ii] {
 			continue
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, list_get(fn.c))
+			scan_const_str_lists(st, &bad_str_lists, &mut_str_lists, pr_init_body_stmts(ck_insts[ii].node), false)
 		}
 	}
 	// Disqualify any mutable candidate (List_Display/Set_Display) that is ever mutated or escaped,
@@ -3285,6 +3312,12 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			#partial switch nd.kind {
 			case .Assign:
 				if nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && (nodes[nd.a].b in st.const_str_lists) {
+					if !(.Global_Target in nodes[nd.a].flags) && nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+						mi := pr_mod_of_pos(st, nd.pos)
+						if mi > 0 && mi < len(ld_modules) && ld_modules[mi].dyn {
+							continue
+						}
+					}
 					assign_cnt[nodes[nd.a].b] += 1
 					if assign_cnt[nodes[nd.a].b] > 1 {
 						delete_key(&st.const_str_lists, nodes[nd.a].b)
@@ -3319,12 +3352,18 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	// Index module-level single-assigned constant string globals (e.g. `_GIBBERISH = "..."`,
 	// `_FIELDS = "__dataclass_fields__"`) for constant `getattr(obj, CONST_STR)`.
 	bad_str_globs := make(map[u32]bool, 32, context.temp_allocator)
-	scan_const_str_globs :: proc(st: ^Prune_State, bad: ^map[u32]bool, block: []u32) {
+	scan_const_str_globs :: proc(st: ^Prune_State, bad: ^map[u32]bool, block: []u32, is_top_layer: bool) {
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
 			   symbols[nodes[nd.a].b].kind == .Global && symbols[nodes[nd.a].b].glob == 0 {
 				gsym := nodes[nd.a].b
+				if is_top_layer && nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+					mi := pr_mod_of_pos(st, nd.pos)
+					if mi > 0 && mi < len(ld_modules) && ld_modules[mi].dyn {
+						continue
+					}
+				}
 				if nodes[nd.b].kind == .Str_Lit && !bad^[gsym] && !(gsym in st.const_str_globals) {
 					st.const_str_globals[gsym] = nodes[nd.b].a
 				} else {
@@ -3334,14 +3373,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			}
 		}
 	}
-	scan_const_str_globs(st, &bad_str_globs, stmts)
+	scan_const_str_globs(st, &bad_str_globs, stmts, true)
 	for ii in 0 ..< len(ck_insts) {
 		if !st.inst_orig_used[ii] {
 			continue
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_const_str_globs(st, &bad_str_globs, list_get(fn.c))
+			scan_const_str_globs(st, &bad_str_globs, pr_init_body_stmts(ck_insts[ii].node), false)
 		}
 	}
 	if len(st.const_str_globals) > 0 {
@@ -3349,6 +3388,12 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		for ni in 1 ..< len(nodes) {
 			nd := nodes[ni]
 			if nd.kind == .Assign && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && (nodes[nd.a].b in st.const_str_globals) {
+				if !(.Global_Target in nodes[nd.a].flags) && nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+					mi := pr_mod_of_pos(st, nd.pos)
+					if mi > 0 && mi < len(ld_modules) && ld_modules[mi].dyn {
+						continue
+					}
+				}
 				assign_cnt[nodes[nd.a].b] += 1
 				if assign_cnt[nodes[nd.a].b] > 1 {
 					delete_key(&st.const_str_globals, nodes[nd.a].b)
