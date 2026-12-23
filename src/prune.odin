@@ -45,6 +45,7 @@ Prune_Rt_Method :: struct {
 	is_property: bool, // true if wrapped with `property(...)` (data descriptor observable by setattr/delattr)
 	live:        bool,
 	prop_stub:   bool, // true if only setattr/delattr can observe this read-only property (`property(None)` stub; fget stays pruned)
+	doc_trigger: bool, // true for dataclasses._AutoDocstring.__get__ (only invoked when `.__doc__` is read)
 }
 
 Prune_Rt_Class :: struct {
@@ -135,6 +136,8 @@ Prune_Log :: struct {
 	live_globals_all:       bool,
 	sys_modules_dyn:        bool,
 	warning_exports:        bool,
+	get_ann_eval_str:       bool,
+	doc_attr_read:          bool,
 }
 
 Prune_State :: struct {
@@ -165,6 +168,10 @@ Prune_State :: struct {
 	live_globals_propagated: bool,
 	sys_modules_dyn:        bool,
 	sys_modules_propagated: bool,
+	get_ann_eval_str:       bool,
+	get_ann_rescanned:      bool,
+	doc_attr_read:          bool,
+	doc_id:                 u32,
 	mod_objs:               [dynamic]Prune_Mod_Obj,
 	mod_obj_of_inst:        map[int]int,
 	mod_obj_by_mi:          map[int]int,
@@ -217,6 +224,7 @@ Prune_State :: struct {
 	in_abc_update_abstract: bool, // abc.update_abstractmethods (only inspects __abstractmethods__ / __isabstractmethod__)
 	in_get_parent_path:     bool, // importlib._bootstrap_external._NamespacePath._get_parent_path (only reads 'path'/'__path__')
 	in_cffi_global_cache:   bool, // cffi.model.global_cache (only calls getattr(ffi._backend, "new_*_type"))
+	in_get_ann_no_eval:     bool, // annotationlib.get_annotations when no live caller passes eval_str
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
 	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
@@ -460,6 +468,18 @@ pr_is_lib_runtime_checkable :: proc(inst_idx: int) -> bool {
 		return false
 	}
 	return pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a) == "runtime_checkable"
+}
+
+pr_is_lib_get_annotations :: proc(inst_idx: int) -> bool {
+	if !source_is_combined || inst_idx < 0 || inst_idx >= len(ck_insts) {
+		return false
+	}
+	inst := ck_insts[inst_idx]
+	p := path_at(nodes[inst.node].pos)
+	if !ld_in_lib(p) || !strings.has_suffix(p, "annotationlib.py") {
+		return false
+	}
+	return pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a) == "get_annotations"
 }
 
 pr_is_lib_inspect_getmembers :: proc(inst_idx: int) -> bool {
@@ -1407,14 +1427,17 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 						ti := emf_tmpl_of_sym(nodes[cargs[0]].b)
 						if ti >= 0 && ck_tmpls[ti].dyn_inst >= 0 {
 							target_inst := ck_tmpls[ti].dyn_inst
+							is_auto_doc_get := source_is_combined && ld_in_lib(p) && strings.has_suffix(p, "dataclasses.py") &&
+							                   strings.contains(fname, "_AutoDocstring") && intern_get(kname) == "__get__"
 							append(&rc.methods, Prune_Rt_Method {
 								stmt_idx    = si,
 								store_idx   = si + 1,
 								dict_pair   = -1,
 								key_name    = kname,
 								target_inst = target_inst,
-								is_dunder   = pr_is_implicit_dunder(kname),
+								is_dunder   = false if is_auto_doc_get else pr_is_implicit_dunder(kname),
 								is_property = is_prop,
+								doc_trigger = is_auto_doc_get,
 							})
 							defined_ns_keys[kname] = true
 							rc.skip_stmts[si] = true
@@ -3666,6 +3689,28 @@ pr_mark_sys_modules_dyn :: proc(st: ^Prune_State) {
 	}
 }
 
+pr_mark_get_ann_eval_str :: proc(st: ^Prune_State) {
+	if !st.get_ann_eval_str {
+		if st.log != nil {
+			st.log.get_ann_eval_str = true
+			return
+		}
+		st.get_ann_eval_str = true
+		st.changed = true
+	}
+}
+
+pr_mark_doc_attr_read :: proc(st: ^Prune_State) {
+	if !st.doc_attr_read {
+		if st.log != nil {
+			st.log.doc_attr_read = true
+			return
+		}
+		st.doc_attr_read = true
+		st.changed = true
+	}
+}
+
 pr_mark_mod_escaped :: proc(st: ^Prune_State, mi: int) {
 	pr_mark_mod_init_demanded(st, mi)
 	if mo_idx, ok := st.mod_obj_by_mi[mi]; ok {
@@ -3978,6 +4023,9 @@ pr_mark_tmpl_dyn :: proc(st: ^Prune_State, ti: int, as_value := true) {
 		}
 		if as_value && pr_is_lib_functools_update_wrapper(di) && !st.in_functools_wraps {
 			pr_mark_computed_read_refl(st)
+		}
+		if as_value && pr_is_lib_get_annotations(di) {
+			pr_mark_get_ann_eval_str(st)
 		}
 		pr_mark_inst(st, di)
 	}
@@ -5230,8 +5278,11 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 		st.const_loop_name, st.const_loop_items = saved_cl_name, saved_cl_items
 	case .Attribute:
 		pr_check_native_wrapper_name(st, nd.b)
+		if nd.b == st.doc_id {
+			pr_mark_doc_attr_read(st)
+		}
 		if nd.b == st.modules_id && pr_is_sys_expr(nd.a) {
-			if !st.in_safe_sys_modules {
+			if !st.in_safe_sys_modules && !st.in_get_ann_no_eval {
 				pr_mark_sys_modules_dyn(st)
 			}
 		}
@@ -5270,7 +5321,7 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 					return
 				}
 				if pr_is_module_obj_expr(st, nd.a) {
-					pr_note_mod_reflection(st, nd.a, nd.pos)
+					if !st.in_get_ann_no_eval { pr_note_mod_reflection(st, nd.a, nd.pos) }
 					pr_scan_expr(st, nd.a, false)
 					return
 				}
@@ -5285,7 +5336,7 @@ pr_scan_expr :: proc(st: ^Prune_State, e: u32, allow_non_escaping: bool) {
 					// `abc.update_abstractmethods`: only checks `__isabstractmethod__` on `cls.__dict__`; abstract methods are never prunable.
 				} else if pr_scope_reflect_receiver(st, nd.a, nd.pos) {
 					// Handled via scoped reflection on receiver/hierarchy.
-				} else if pr_may_be_user_obj(ot) {
+				} else if pr_may_be_user_obj(ot) && !st.in_get_ann_no_eval {
 					pr_mark_computed_read_refl(st)
 				}
 				pr_scan_expr(st, nd.a, false)
@@ -5695,6 +5746,34 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 					pr_scan_call_args_typed(st, nd, nil, 0)
 					return
 				}
+				// Exact sound summary of CPython Lib's `annotationlib.get_annotations(obj, *, ..., eval_str=False, ...)`:
+				// `eval()`, `sys.modules`, `vars()`, and `obj.__dict__` only run when `eval_str` is truthy.
+				if pr_is_lib_get_annotations(ii) {
+					args := list_get(nd.b)
+					may_eval := len(args) > 1
+					if !may_eval {
+						kws := list_get(nd.c)
+						for k := 0; k + 1 < len(kws); k += 2 {
+							if kws[k] == 0 {
+								may_eval = true
+								break
+							}
+							if intern_get(kws[k]) == "eval_str" {
+								vn := nodes[kws[k + 1]]
+								if !(vn.kind == .Bool_Lit && vn.a == 0) {
+									may_eval = true
+									break
+								}
+							}
+						}
+					}
+					if may_eval {
+						pr_mark_get_ann_eval_str(st)
+					}
+					pr_mark_inst(st, ii)
+					pr_scan_call_args_typed(st, nd, nil, 0)
+					return
+				}
 				if mo_idx, is_mo := st.mod_obj_of_inst[ii]; is_mo {
 					if allow_non_escaping {
 						pr_mark_inst(st, ii)
@@ -5726,6 +5805,9 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 				}
 			}
 			if cname != 0 {
+				if cname == st.doc_id {
+					pr_mark_doc_attr_read(st)
+				}
 				if cname == st.dict_id {
 					if ot != TY_INVALID && types[ot].kind == .Class_Obj {
 						pr_mark_cls_all_slots(st, int(types[ot].a))
@@ -5733,7 +5815,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 						pr_mark_cls_escapes(st, cid)
 					} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 						// Scoped reflection on receiver/hierarchy.
-					} else if pr_may_be_user_obj(ot) {
+					} else if pr_may_be_user_obj(ot) && !st.in_get_ann_no_eval {
 						pr_mark_computed_read_refl(st)
 					}
 				} else if nd.d == ATTR_FIELD {
@@ -5852,7 +5934,7 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 			pr_note_mod_reflection(st, args[1], nd.pos)
 		}
 	case .Eval, .Exec:
-		if !pr_is_safe_lib_eval_exec(nd.pos) {
+		if !pr_is_safe_lib_eval_exec(nd.pos) && !st.in_get_ann_no_eval {
 			pr_mark_all_reflection(st)
 			pr_mark_all_mods_opaque(st)
 			pr_mark_live_globals_all(st)
@@ -5862,7 +5944,9 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 	case .Vars:
 		args := list_get(nd.b)
 		if len(args) == 1 {
-			if cid, ok := pr_node_static_cls_cid(args[0]); ok {
+			if st.in_get_ann_no_eval {
+				// Unreachable when eval_str=False in annotationlib.get_annotations.
+			} else if cid, ok := pr_node_static_cls_cid(args[0]); ok {
 				pr_mark_cls_all_slots(st, cid)
 			} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 				// Scoped to known module, runtime class, or self/cls hierarchy.
@@ -6139,7 +6223,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_in_fw, saved_in_fu := st.in_functools_wraps, st.in_functools_upd_wrap
 		saved_in_gm := st.in_inspect_getmembers
 		saved_in_sm, saved_in_lr, saved_in_aa := st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract
-		saved_in_gp, saved_in_cg := st.in_get_parent_path, st.in_cffi_global_cache
+		saved_in_gp, saved_in_cg, saved_in_ga := st.in_get_parent_path, st.in_cffi_global_cache, st.in_get_ann_no_eval
 		saved_si_n := st.self_inst_var_n
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
@@ -6154,6 +6238,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_abc_update_abstract = false
 		st.in_get_parent_path = false
 		st.in_cffi_global_cache = false
+		st.in_get_ann_no_eval = pr_is_lib_get_annotations(item.idx) && !st.get_ann_eval_str
 		if source_is_combined {
 			fp := path_at(fn.pos)
 			ft := pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a)
@@ -6207,7 +6292,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_functools_wraps, st.in_functools_upd_wrap = saved_in_fw, saved_in_fu
 		st.in_inspect_getmembers = saved_in_gm
 		st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract = saved_in_sm, saved_in_lr, saved_in_aa
-		st.in_get_parent_path, st.in_cffi_global_cache = saved_in_gp, saved_in_cg
+		st.in_get_parent_path, st.in_cffi_global_cache, st.in_get_ann_no_eval = saved_in_gp, saved_in_cg, saved_in_ga
 		st.self_inst_var_n = saved_si_n
 	}
 }
@@ -6258,6 +6343,12 @@ pr_merge_logs :: proc(st: ^Prune_State, logs: []Prune_Log) {
 		}
 		if lg.warning_exports {
 			pr_mark_warning_exports(st)
+		}
+		if lg.get_ann_eval_str {
+			pr_mark_get_ann_eval_str(st)
+		}
+		if lg.doc_attr_read {
+			pr_mark_doc_attr_read(st)
 		}
 		for ii in lg.insts {
 			pr_mark_inst(st, ii)
@@ -6393,6 +6484,7 @@ prune_program :: proc() {
 		cur_rt_cls        = -1,
 		cur_static_cid    = -1,
 		mro_loop_rc       = -1,
+		doc_id            = intern("__doc__"),
 		dict_id           = intern("__dict__"),
 		modules_id        = intern("modules"),
 		subclasses_id     = intern("__subclasses__"),
@@ -6509,6 +6601,17 @@ prune_program :: proc() {
 				}
 			}
 			st.changed = true
+		}
+
+		// If `annotationlib.get_annotations` later gained an `eval_str=True` or escaping call, rescan it in full.
+		if st.get_ann_eval_str && !st.get_ann_rescanned {
+			st.get_ann_rescanned = true
+			for ii in 0 ..< n_insts {
+				if st.inst_live[ii] && pr_is_lib_get_annotations(ii) {
+					st.inst_scanned[ii] = false
+					st.changed = true
+				}
+			}
 		}
 
 		// Propagate dynamic sys.modules inspection to all pure-init module imports.
@@ -6678,7 +6781,8 @@ prune_program :: proc() {
 				if m.live {
 					continue
 				}
-				if keep_all || (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
+				if keep_all || (m.doc_trigger && rc.used && (st.doc_attr_read || st.global_dyn_attrs[st.doc_id])) ||
+				   (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
 				   (rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
 					m.live = true
 					pr_mark_inst(&st, m.target_inst)
