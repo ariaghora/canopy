@@ -4093,7 +4093,26 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 		s := body_stmts[si]
 		if si + 1 < len(body_stmts) {
 			s1 := nodes[s]
-			s2 := nodes[body_stmts[si + 1]]
+			s2_idx := si + 1
+			expected_vrefs := 2
+			ann_stmt_idx := -1
+			if s1.kind == .Assign && s1.c == 0 && nodes[s1.a].kind == .Name && si + 3 < len(body_stmts) {
+				ann_s := nodes[body_stmts[si + 1]]
+				set_ann := nodes[body_stmts[si + 2]]
+				if ann_s.kind == .Assign && ann_s.c == 0 && nodes[ann_s.a].kind == .Name &&
+				   strings.has_prefix(intern_get(nodes[ann_s.a].a), "__canopy_ann") &&
+				   nodes[ann_s.b].kind == .Call && nodes[nodes[ann_s.b].a].kind == .Name &&
+				   intern_get(nodes[nodes[ann_s.b].a].a) == "__canopy_closure" &&
+				   set_ann.kind == .Assign && set_ann.c == 0 && nodes[set_ann.a].kind == .Attribute &&
+				   nodes[set_ann.a].b == intern("__annotate__") &&
+				   nodes[nodes[set_ann.a].a].kind == .Name && nodes[nodes[set_ann.a].a].a == nodes[s1.a].a &&
+				   nodes[set_ann.b].kind == .Name && nodes[set_ann.b].a == nodes[ann_s.a].a {
+					s2_idx = si + 3
+					expected_vrefs = 3
+					ann_stmt_idx = si + 1
+				}
+			}
+			s2 := nodes[body_stmts[s2_idx]]
 			if s1.kind == .Assign && s1.c == 0 && nodes[s1.a].kind == .Name &&
 			   nodes[s1.b].kind == .Call && nodes[nodes[s1.b].a].kind == .Name &&
 			   intern_get(nodes[nodes[s1.b].a].a) == "__canopy_closure" &&
@@ -4133,7 +4152,7 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 				}
 				if matched_rhs && len(cargs) == 4 && nodes[cargs[0]].kind == .Name &&
 				   pr_count_name_expr(s1.b, vname) == 0 &&
-				   pr_count_name_stmts(body_stmts, vname, -1) == 2 {
+				   pr_count_name_stmts(body_stmts, vname, -1) == expected_vrefs {
 					// Scan closure captures, defaults, and qualname (evaluated at class creation time),
 					// but defer scanning the lifted method body until `kname_id` is reachable.
 					ld_scan_expr(cargs[1])
@@ -4142,11 +4161,24 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 					if scan_deco_expr != 0 {
 						ld_scan_expr(scan_deco_expr)
 					}
+					if ann_stmt_idx >= 0 {
+						ann_s := nodes[body_stmts[ann_stmt_idx]]
+						ann_cargs := list_get(nodes[ann_s.b].b)
+						if len(ann_cargs) == 4 && nodes[ann_cargs[0]].kind == .Name {
+							ld_scan_expr(ann_cargs[1])
+							ld_scan_expr(ann_cargs[2])
+							ld_scan_expr(ann_cargs[3])
+							ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[ann_cargs[0]].a)] = intern("__annotations__")
+							if cls_name != 0 {
+								ld_rt_meth_cls[ld_ref_key(ctx.mi, nodes[ann_cargs[0]].a)] = cls_name
+							}
+						}
+					}
 					ld_rt_meth_name[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = kname_id
 					if cls_name != 0 {
 						ld_rt_meth_cls[ld_ref_key(ctx.mi, nodes[cargs[0]].a)] = cls_name
 					}
-					si += 1
+					si = s2_idx
 					continue
 				}
 			}
