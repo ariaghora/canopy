@@ -4852,6 +4852,14 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 			} else if nodes[nd.b].kind == .Name && nodes[nd.b].a == u32(Name_Id.Dunder_Name) {
 				ld_direct_escaped_mods[cur] = true
 			}
+		} else if nodes[nd.a].kind == .Attribute && intern_get(nodes[nd.a].b) == "__dict__" && nodes[nd.b].kind == .Str_Lit {
+			cur := max(ld_cur, 0)
+			ld_attr_refs[nodes[nd.b].a] = true
+			if nodes[nodes[nd.a].a].kind == .Name {
+				ld_name_attr_refs[Ld_Attr_Key{cur, nodes[nodes[nd.a].a].a, nodes[nd.b].a}] = true
+			}
+			ld_scan_expr(nodes[nd.a].a, false)
+			return
 		}
 		ld_scan_expr(nd.a)
 		ld_scan_expr(nd.b)
@@ -4988,6 +4996,14 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		   nodes[callee.a].kind == .Attribute && intern_get(nodes[callee.a].b) == "__dict__" && len(args) >= 1 {
 			if nodes[args[0]].kind == .Str_Lit {
 				ld_attr_refs[nodes[args[0]].a] = true
+				if nodes[nodes[callee.a].a].kind == .Name {
+					ld_name_attr_refs[Ld_Attr_Key{cur, nodes[nodes[callee.a].a].a, nodes[args[0]].a}] = true
+				}
+				ld_scan_expr(nodes[callee.a].a, false)
+				for arg in args { ld_scan_expr(arg) }
+				kw := list_get(nd.c)
+				for k := 0; k + 1 < len(kw); k += 2 { ld_scan_expr(kw[k + 1]) }
+				return
 			} else if pfx := ld_expr_str_prefix(args[0]); pfx != "" {
 				ld_attr_prefixes[pfx] = true
 			} else if nodes[args[0]].kind == .Name && (nodes[args[0]].a in ld_const_str_loop) {
@@ -5010,10 +5026,12 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				}
 			}
 		}
-		// 1-arg `dir(obj)` inspects `obj`, never the enclosing module's globals.
-		is_dir_1arg := callee.kind == .Name && intern_get(callee.a) == "dir" &&
+		// 1-arg `dir(obj)` / `vars(obj)` inspects `obj`, never the enclosing module's globals.
+		// If `obj` resolves to a module, mark all of that module's attributes reachable.
+		is_dir_or_vars_1arg := callee.kind == .Name && (cn == "dir" || cn == "vars") &&
 			nd.c == 0 && len(list_get(nd.b)) == 1 && nodes[list_get(nd.b)[0]].kind != .Starred
-		if is_dir_1arg {
+		if is_dir_or_vars_1arg {
+			ld_mark_refl_target_mod(cur, args[0])
 			ld_scan_expr(nd.a, false)
 		} else {
 			ld_scan_expr(nd.a)
@@ -5041,6 +5059,9 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		}
 	case .Attribute:
 		cur := max(ld_cur, 0)
+		if nd.b == intern("__dict__") {
+			ld_mark_refl_target_mod(cur, nd.a)
+		}
 		if nodes[nd.a].kind == .Name {
 			base := nodes[nd.a].a
 			ld_refs[nd.b] = true
