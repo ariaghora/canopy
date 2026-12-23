@@ -3067,7 +3067,21 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			name_to_glob_sym[sym.name] = u32(sid)
 		}
 	}
-	mod_only_cffi_dyn :: proc(mi: int) -> bool {
+	// Modules whose own body explicitly mutates their namespace via `globals()` or `setattr(self_mod, ...)`.
+	mod_self_mutates := make(map[int]bool, 16, context.temp_allocator)
+	for ni in 1 ..< len(nodes) {
+		nd := nodes[ni]
+		if nd.kind == .Call && (nd.builtin == .Globals || nd.builtin == .Setattr || nd.builtin == .Delattr) {
+			if nd.pos != 0 {
+				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
+			}
+		} else if nd.kind == .Subscript && nd.c == GLOBALS_ACCESS {
+			if nd.pos != 0 {
+				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
+			}
+		}
+	}
+	mod_only_cffi_dyn :: proc(mi: int, self_mut: map[int]bool) -> bool {
 		if mi < 0 || mi >= len(ld_modules) {
 			return false
 		}
@@ -3075,7 +3089,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		if !rec.has_dyn_attrs {
 			return true
 		}
-		if mi in ld_globals_mods || rec.self_replaced || len(rec.dyn_star_from) == 0 {
+		if self_mut[mi] || rec.self_replaced || len(rec.dyn_star_from) == 0 {
 			return false
 		}
 		for ds in rec.dyn_star_from {
@@ -3108,22 +3122,22 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		return rn.kind == .Call && nodes[rn.a].kind == .Attribute && intern_get(nodes[rn.a].b) == "_load_ext" &&
 		       nodes[nodes[rn.a].a].kind == .Name && strings.contains(intern_get(nodes[nodes[rn.a].a].a), "_cffi_cb")
 	}
-	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, n2g: map[u32]u32, block: []u32) -> bool {
+	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, n2g: map[u32]u32, self_mut: map[int]bool, block: []u32) -> bool {
 		changed := false
 		for s in block {
 			nd := nodes[s]
 			if nd.kind == .If {
-				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.b)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.c)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.b)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
 				continue
 			}
 			if nd.kind == .Try {
-				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.a)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.a)) { changed = true }
 				for h in list_get(nd.b) {
-					if scan_scoped_sym_defs(st, acnt, n2g, list_get(nodes[h].c)) { changed = true }
+					if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nodes[h].c)) { changed = true }
 				}
-				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.c)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, n2g, list_get(nd.d)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.d)) { changed = true }
 				continue
 			}
 			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
@@ -3168,7 +3182,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 						}
 					}
 					if recv_n != 0 && attr_id != 0 {
-						if r_mi, r_kind := pr_resolve_mod_idx(st, recv_n, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi) {
+						if r_mi, r_kind := pr_resolve_mod_idx(st, recv_n, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi, self_mut) {
 							if ren, has_ren := ld_modules[r_mi].rename[attr_id]; has_ren {
 								if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
 									st.native_opaque_syms[gsym] = true
@@ -3183,14 +3197,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		return changed
 	}
 	for _ in 0 ..< 6 {
-		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, stmts)
+		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, stmts)
 		for ii in 0 ..< len(ck_insts) {
 			if !st.inst_orig_used[ii] {
 				continue
 			}
 			fn := nodes[ck_insts[ii].node]
 			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, list_get(fn.c)) {
+				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, list_get(fn.c)) {
 					any_c = true
 				}
 			}
