@@ -1782,7 +1782,7 @@ def test_strip_and_no_strip(ctx: Ctx, path: Path) -> Result:
 
 @clean_test_workdir
 def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
-    """Per-subsystem runtime cache populates one rt-*.o per TU, hits on warm rebuild, and recompiles only 1 TU on 1-subsystem edit."""
+    """Per-subsystem runtime cache compiles only active core VM TUs, skips unused native cores, and recompiles only 1 TU on 1-core edit."""
     name = f"smoke/split-runtime-cache {path.name}"
     wd = workdir(ctx, "smoke", "rtcache-" + path.name)
     exp = run_cpython(ctx, path, wd)
@@ -1790,10 +1790,14 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     cache.mkdir(exist_ok=True)
     rt_copy = wd / "rt"
     shutil.copytree(ctx.runtime, rt_copy)
-    expected_units = len([f for f in rt_copy.glob("rt_*.c") if f.stem not in EXT_UNITS and f.stem != "rt_pybridge"])
+    expected_units = len([
+        f for f in rt_copy.glob("rt_*.c")
+        if f.stem not in EXT_UNITS and f.stem != "rt_pybridge"
+        and (not f.stem.startswith("rt_core_") or f.stem == "rt_core_genalias")
+    ])
     exe = wd / "out.bin"
     cmd = ["env", f"CANOPY_CACHE_DIR={cache}", f"CANOPY_RUNTIME={rt_copy}", str(ctx.canopy), str(path), "-o", str(exe), "--cc", ctx.cc]
-    # Cold build: compiles all split runtime TUs into cache.
+    # Cold build: compiles only the active core VM runtime TUs into cache (no unused rt_core_*.c).
     p1 = sh(cmd, 180)
     if p1.rc != 0 or not exe.is_file():
         return Result("smoke", name, "fail", f"cold build failed ({describe_rc(p1)}):\n{text(p1.err + p1.out).strip()}")
@@ -1810,8 +1814,17 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     rt_warm = {f.name for f in cache.glob("rt-*.o")}
     if rt_warm != rt_cold:
         return Result("smoke", name, "fail", f"warm build changed rt cache entries: {len(rt_warm - rt_cold)} added")
-    # Edit one runtime subsystem and rebuild: only that one TU should produce a new rt-*.o entry.
-    target_inc = rt_copy / "rt_core_random.inc"
+    # Edit an unused native core subsystem: must produce 0 new rt-*.o entries.
+    unused_inc = rt_copy / "rt_core_random.inc"
+    unused_inc.write_text(unused_inc.read_text(encoding="utf-8") + "\n/* unused core edit */\n", encoding="utf-8")
+    p_unused = sh(cmd, 180)
+    if p_unused.rc != 0:
+        return Result("smoke", name, "fail", f"unused-core rebuild failed ({describe_rc(p_unused)}):\n{text(p_unused.err + p_unused.out).strip()}")
+    rt_after_unused = {f.name for f in cache.glob("rt-*.o")}
+    if rt_after_unused != rt_cold:
+        return Result("smoke", name, "fail", f"editing unused rt_core_random.inc added {len(rt_after_unused - rt_cold)} rt-*.o entries")
+    # Edit one active core VM subsystem and rebuild: only that one TU should produce a new rt-*.o entry.
+    target_inc = rt_copy / "rt_math.inc"
     target_inc.write_text(target_inc.read_text(encoding="utf-8") + "\n/* incremental cache test */\n", encoding="utf-8")
     p3 = sh(cmd, 180)
     if p3.rc != 0:
@@ -1819,7 +1832,7 @@ def test_split_runtime_cache(ctx: Ctx, path: Path) -> Result:
     rt_inc = {f.name for f in cache.glob("rt-*.o")}
     added = rt_inc - rt_cold
     if len(added) != 1:
-        return Result("smoke", name, "fail", f"expected exactly 1 new rt-*.o after editing rt_core_random.inc, got {len(added)}")
+        return Result("smoke", name, "fail", f"expected exactly 1 new rt-*.o after editing rt_math.inc, got {len(added)}")
     report = compare_runs(exp, sh([str(exe)], ctx.timeout, cwd=wd))
     return Result("smoke", name, "fail" if report else "pass", report)
 
@@ -1886,15 +1899,15 @@ def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
     tier_rt_cache = {f.name for f in cache.glob("rt-*.o")}
     calls_tier = [l for l in log_tier.splitlines() if l.startswith("CALL: ") and " -c " in l and "canopy-cccap-" not in l]
     rt_base_calls = [l for l in calls_tier if "/rt_base.c " in l]
-    rt_eval_calls = [l for l in calls_tier if "/rt_core_eval.c " in l]
+    rt_cold_calls = [l for l in calls_tier if "/rt_unicode.c " in l]
     tu_calls_tier = [l for l in calls_tier if "/tu" in l and ".c " in l]
     main_tu_calls = [l for l in tu_calls_tier if " -O2 " in l and "-fvisibility=hidden" not in l]
     if len(main_tu_calls) != 1:
         return Result("smoke", name, "fail", f"expected exactly 1 main TU at -O2 without -fvisibility=hidden, got {len(main_tu_calls)}: {main_tu_calls}")
     if not rt_base_calls or " -O2 " not in rt_base_calls[0] or "-fvisibility=hidden" not in rt_base_calls[0]:
         return Result("smoke", name, "fail", f"expected rt_base.c at -O2 -fvisibility=hidden, got: {rt_base_calls}")
-    if not rt_eval_calls or (" -Oz " not in rt_eval_calls[0] and " -Os " not in rt_eval_calls[0]) or "-fvisibility=hidden" not in rt_eval_calls[0]:
-        return Result("smoke", name, "fail", f"expected rt_core_eval.c at -Oz/-Os -fvisibility=hidden, got: {rt_eval_calls}")
+    if not rt_cold_calls or (" -Oz " not in rt_cold_calls[0] and " -Os " not in rt_cold_calls[0]) or "-fvisibility=hidden" not in rt_cold_calls[0]:
+        return Result("smoke", name, "fail", f"expected rt_unicode.c at -Oz/-Os -fvisibility=hidden, got: {rt_cold_calls}")
     has_o2_tu = any(" -O2 " in l and "-fvisibility=hidden" in l for l in tu_calls_tier)
     has_size_tu = any((" -Oz " in l or " -Os " in l) and "-fvisibility=hidden" in l for l in tu_calls_tier)
     if not (has_o2_tu and has_size_tu):
@@ -1941,6 +1954,72 @@ def test_opt_tiers_and_cache(ctx: Ctx) -> Result:
                             return Result("smoke", name, "fail", f"expected tiny LC_DYLD_EXPORTS_TRIE, got {sz} bytes")
                 break
     return Result("smoke", name, "pass", "")
+
+
+@clean_test_workdir
+def test_post_prune_dead_cores(ctx: Ctx) -> Result:
+    """Post-prune dead native cores & dead modules are omitted from emitted C and linked dylibs; live ones stay linked."""
+    name = "smoke/post-prune-dead-cores"
+    wd = workdir(ctx, "smoke", "post-prune-dead-cores")
+
+    dead_cases = [
+        ("dyn", TESTS / "dynamic" / "prune_dead_native_cores.py"),
+        ("multi", TESTS / "multi" / "prune_dead_mod_and_cores" / "main.py"),
+    ]
+    forbidden_regs = [
+        "rt_reg_mod_unicodedata",
+        "rt_reg_mod__eval",
+        "rt_reg_mod__lzma",
+        "rt_reg_mod__bz2",
+        "rt_reg_mod_zlib",
+        "rt_reg_mod__sqlite3",
+        "dead_heavy",
+    ]
+    for tag, src in dead_cases:
+        c1 = wd / f"{tag}_1.c"
+        c2 = wd / f"{tag}_2.c"
+        exe = wd / f"{tag}.bin"
+        for out_c in (c1, c2):
+            p = sh([str(ctx.canopy), str(src), "--emit-c", str(out_c), "--no-progress"], 120)
+            if p.rc != 0 or not out_c.is_file():
+                return Result("smoke", name, "fail", f"{tag} --emit-c failed:\n{text(p.err + p.out).strip()}")
+        t1 = c1.read_text(encoding="utf-8")
+        t2 = c2.read_text(encoding="utf-8")
+        if t1 != t2:
+            return Result("smoke", name, "fail", f"{tag} emitted C is not byte-for-byte deterministic")
+        if "#define RT_SINGLE_THREADED 1" not in t1:
+            return Result("smoke", name, "fail", f"{tag} missing RT_SINGLE_THREADED 1 after pruning eval/thread")
+        for sym in forbidden_regs:
+            if sym in t1:
+                return Result("smoke", name, "fail", f"{tag} emitted C unexpectedly references pruned symbol {sym}")
+        pb = sh([str(ctx.canopy), str(src), "-o", str(exe), "--cc", ctx.cc, "--no-progress"], 180)
+        if pb.rc != 0 or not exe.is_file():
+            return Result("smoke", name, "fail", f"{tag} build failed:\n{text(pb.err + pb.out).strip()}")
+        rep = compare_runs(run_cpython(ctx, src, wd), sh([str(exe)], ctx.timeout, cwd=wd))
+        if rep:
+            return Result("smoke", name, "fail", f"{tag} output differed:\n{rep}")
+        ld_cmd = ["otool", "-L", str(exe)] if sys.platform == "darwin" else ["ldd", str(exe)]
+        ld_p = sh(ld_cmd, 30)
+        ld_out = text(ld_p.out)
+        for bad_lib in ("liblzma", "libbz2", "libz.", "libsqlite3"):
+            if bad_lib in ld_out:
+                return Result("smoke", name, "fail", f"{tag} binary unexpectedly linked {bad_lib}:\n{ld_out}")
+
+    live_src = TESTS / "dynamic" / "prune_live_native_cores.py"
+    live_c = wd / "live.c"
+    live_exe = wd / "live.bin"
+    p_lc = sh([str(ctx.canopy), str(live_src), "--emit-c", str(live_c), "--no-progress"], 120)
+    if p_lc.rc != 0 or not live_c.is_file():
+        return Result("smoke", name, "fail", f"live --emit-c failed:\n{text(p_lc.err + p_lc.out).strip()}")
+    lt = live_c.read_text(encoding="utf-8")
+    for req in ("rt_reg_mod_unicodedata();", "rt_reg_mod__eval();", "rt_reg_mod__lzma();"):
+        if req not in lt:
+            return Result("smoke", name, "fail", f"live emitted C missing required registration {req}")
+    p_lb = sh([str(ctx.canopy), str(live_src), "-o", str(live_exe), "--cc", ctx.cc, "--no-progress"], 180)
+    if p_lb.rc != 0 or not live_exe.is_file():
+        return Result("smoke", name, "fail", f"live build failed:\n{text(p_lb.err + p_lb.out).strip()}")
+    rep = compare_runs(run_cpython(ctx, live_src, wd), sh([str(live_exe)], ctx.timeout, cwd=wd))
+    return Result("smoke", name, "fail" if rep else "pass", rep)
 
 
 @clean_test_workdir
@@ -2730,6 +2809,8 @@ def main() -> int:
                          (lambda f=smoke[0]: test_split_runtime_cache(ctx, f))))
             jobs.append(("smoke", "smoke/opt-tiers-and-cache",
                          (lambda: test_opt_tiers_and_cache(ctx))))
+            jobs.append(("smoke", "smoke/post-prune-dead-cores",
+                         (lambda: test_post_prune_dead_cores(ctx))))
             jobs.append(("smoke", "smoke/cc-flag-fallbacks",
                          (lambda: test_cc_flag_fallbacks(ctx))))
             jobs.append(("smoke", "smoke/strip-docstrings",
