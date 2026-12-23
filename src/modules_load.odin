@@ -209,7 +209,7 @@ ld_pkg_computed_refl:  map[string]bool // top-level third-party packages with cr
 ld_mod_all_attrs:      map[int]bool // modules directly targeted by computed getattr/hasattr (export all attributes)
 ld_mod_refl_exprs:     [dynamic]Ld_Attr_Key // (mi, base, 0) where computed getattr/hasattr targeted `base`
 ld_mod_refl_chains:    [dynamic]Ld_Attr_Chain // module attr chains targeted by computed getattr/hasattr
-ld_mod_refl_names:     [dynamic]string // module names (e.g. sys.modules["m"]) targeted by computed getattr/hasattr
+ld_mod_refl_names:     [dynamic]Ld_Esc_Name // module names (e.g. sys.modules["m"]) targeted by computed getattr/hasattr
 ld_mod_refl_sync_gen:  int
 ld_mod_refl_sync_mods: int
 ld_mod_refl_sync_n:    int
@@ -219,6 +219,8 @@ ld_deferred_lazy:        [dynamic]Ld_Lazy_Site
 ld_dead_lazy_stmts:      map[u32][]u32 // unscanned dead PEP 810 lazy import stmt -> placeholder bound names
 ld_const_str_loop:       map[u32][]u32 // active `for v in ["a", "b"]:` loop var -> string literal ids
 ld_var_str_prefixes:     map[u32][]string // active `if v.startswith("pfx"):` var -> constant string prefixes
+ld_fn_mod_vars:          map[u32]bool // local vars in current function bound directly from sys.modules[...]/import_module(...)
+ld_has_subclasses_refl:  bool // reachable __subclasses__ access outside functools._compose_mro
 ld_has_unsafe_eval_exec: bool // reachable non-safe eval/exec reference
 ld_has_dyn_import:       bool // reachable runtime __import__ / import_module (excluding folded __import__(__name__))
 
@@ -3112,6 +3114,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_user_refl := ld_user_computed_refl
 	saved_lib_refl := ld_lib_computed_refl
 	saved_user_eval := ld_user_eval_exec
+	saved_subcl_refl := ld_has_subclasses_refl
 	saved_unsafe_eval := ld_has_unsafe_eval_exec
 	saved_dyn_import := ld_has_dyn_import
 	saved_pkg_refl_n := len(ld_pkg_computed_refl)
@@ -3301,6 +3304,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		ld_user_computed_refl = saved_user_refl
 		ld_lib_computed_refl = saved_lib_refl
 		ld_user_eval_exec = saved_user_eval
+		ld_has_subclasses_refl = saved_subcl_refl
 		ld_has_unsafe_eval_exec = saved_unsafe_eval
 		ld_has_dyn_import = saved_dyn_import
 		resize(&ext_missing_notes, saved_ext_notes)
@@ -4217,10 +4221,12 @@ ld_scan_func :: proc(i: int) {
 	saved_depth, saved_sh := ld_func_depth, ld_shadows_globals
 	ld_func_depth += 1
 	ld_shadows_globals = ld_func_binds_globals(f.node)
+	clear(&ld_fn_mod_vars)
 	ctx := Ld_Ctx{mi = f.mi, func = f.node, top = f.top, depth = 1}
 	if !ld_scan_cbody_func(ctx, f.node) {
 		ld_scan_stmts(ctx, nodes[f.node].c)
 	}
+	clear(&ld_fn_mod_vars)
 	ld_func_depth, ld_shadows_globals = saved_depth, saved_sh
 	ld_leave(saved_source, saved_path, saved_cur)
 }
@@ -4488,7 +4494,9 @@ ld_sync_attr_reach :: proc() {
 		for rk in ld_mod_refl_exprs {
 			if starts, ok := ld_mod_aliases_by_site[ld_ref_key(rk.mi, rk.base)]; ok {
 				for m in starts {
-					ld_mod_all_attrs[m] = true
+					if !ld_allows_c_fallback(m) || !ld_allows_c_fallback(rk.mi) {
+						ld_mod_all_attrs[m] = true
+					}
 				}
 			}
 		}
@@ -4519,12 +4527,16 @@ ld_sync_attr_reach :: proc() {
 				}
 			}
 			for m in cur_mods {
-				ld_mod_all_attrs[m] = true
+				if !ld_allows_c_fallback(m) || !ld_allows_c_fallback(ch.mi) {
+					ld_mod_all_attrs[m] = true
+				}
 			}
 		}
 		for rname in ld_mod_refl_names {
-			if target, ok := ld_by_name[intern(rname)]; ok {
-				ld_mod_all_attrs[target] = true
+			if target, ok := ld_by_name[intern(rname.name)]; ok {
+				if !ld_allows_c_fallback(target) || !ld_allows_c_fallback(rname.mi) {
+					ld_mod_all_attrs[target] = true
+				}
 			}
 		}
 		ld_mod_refl_sync_gen = ld_importers_gen
@@ -4671,7 +4683,7 @@ ld_cls_reachable :: proc(mi: int, cls_name: u32) -> bool {
 	}
 	if ld_all_reachable || ld_globals_mods[mi] ||
 	   (ld_user_eval_exec && !ld_allows_c_fallback(mi)) ||
-	   ld_attr_refs[intern("__subclasses__")] {
+	   ld_has_subclasses_refl {
 		return true
 	}
 	if ld_mod_escaped(mi) && (ld_mod_computed_refl[mi] || ld_pkg_computed_refl[ld_top_pkg(ld_modules[mi].name_text)]) {
@@ -5150,7 +5162,7 @@ ld_mark_refl_target_mod :: proc(cur: int, target: u32) {
 		if nodes[tn.b].kind == .Str_Lit {
 			resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[tn.b].a))
 			if resolved != "" {
-				append(&ld_mod_refl_names, resolved)
+				append(&ld_mod_refl_names, Ld_Esc_Name{mi = cur, name = resolved})
 			}
 		} else if nodes[tn.b].kind == .Name && nodes[tn.b].a == u32(Name_Id.Dunder_Name) {
 			ld_mod_all_attrs[cur] = true
@@ -5172,6 +5184,32 @@ ld_mark_refl_target_mod :: proc(cur: int, target: u32) {
 			append(&ld_mod_refl_chains, Ld_Attr_Chain{mi = cur, base = nodes[cur_n].a, segs = segs})
 		}
 	}
+}
+
+// Returns true if `e` looks up a module object directly (sys.modules[...], sys.modules.get(...),
+// import_module(...), or __import__(...)).
+ld_is_sys_modules_lookup :: proc(e: u32) -> bool {
+	if e == 0 {
+		return false
+	}
+	en := nodes[e]
+	if en.kind == .Subscript && nodes[en.a].kind == .Attribute && intern_get(nodes[en.a].b) == "modules" {
+		return true
+	}
+	if en.kind == .Call {
+		cal := nodes[en.a]
+		if cal.kind == .Attribute && intern_get(cal.b) == "get" &&
+		   nodes[cal.a].kind == .Attribute && intern_get(nodes[cal.a].b) == "modules" {
+			return true
+		}
+		if cal.kind == .Name && (intern_get(cal.a) == "import_module" || intern_get(cal.a) == "__import__") {
+			return true
+		}
+		if cal.kind == .Attribute && (intern_get(cal.b) == "import_module" || intern_get(cal.b) == "__import__") {
+			return true
+		}
+	}
+	return false
 }
 
 ld_scan_expr :: proc(n: u32, as_val := true) {
@@ -5357,8 +5395,11 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 							ld_mod_computed_refl[cur] = true
 						} else {
 							ld_lib_computed_refl = true
+							is_mod_recv := nodes[args[0]].kind == .Name && ld_fn_mod_vars[nodes[args[0]].a]
 							if ld_in_lib(ld_modules[cur].path) {
-								ld_mod_computed_refl[cur] = true
+								if !is_mod_recv {
+									ld_mod_computed_refl[cur] = true
+								}
 							} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
 								ld_mod_computed_refl[cur] = true
 								ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
@@ -5476,6 +5517,11 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 		}
 	case .Attribute:
 		cur := max(ld_cur, 0)
+		if nd.b == intern("__subclasses__") {
+			if !(ld_in_lib(ld_modules[cur].path) && ld_modules[cur].name_text == "functools") {
+				ld_has_subclasses_refl = true
+			}
+		}
 		if nd.b == intern("__dict__") {
 			ld_mark_refl_target_mod(cur, nd.a)
 		}
@@ -5724,6 +5770,13 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		}
 		ld_scan_expr(nd.a)
 	case .Assign:
+		if ctx.func != 0 && nd.c == 0 && nodes[nd.a].kind == .Name {
+			if ld_is_sys_modules_lookup(nd.b) {
+				ld_fn_mod_vars[nodes[nd.a].a] = true
+			} else if nodes[nd.a].a in ld_fn_mod_vars {
+				delete_key(&ld_fn_mod_vars, nodes[nd.a].a)
+			}
+		}
 		if ld_globals_alias_assign(ctx, s) {
 			return
 		}
@@ -9508,6 +9561,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_dead_lazy_stmts)
 	clear(&ld_const_str_loop)
 	clear(&ld_var_str_prefixes)
+	clear(&ld_fn_mod_vars)
 	clear(&ld_mod_computed_refl)
 	clear(&ld_pkg_computed_refl)
 	clear(&ld_mod_all_attrs)
@@ -9520,6 +9574,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
 	ld_user_eval_exec = false
+	ld_has_subclasses_refl = false
 	ld_has_unsafe_eval_exec = false
 	ld_has_dyn_import = false
 	ld_needs_rewrite = false
