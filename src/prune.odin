@@ -44,6 +44,7 @@ Prune_Rt_Method :: struct {
 	is_dunder:   bool,
 	is_property: bool, // true if wrapped with `property(...)` (data descriptor observable by setattr/delattr)
 	live:        bool,
+	prop_stub:   bool, // true if only setattr/delattr can observe this read-only property (`property(None)` stub; fget stays pruned)
 }
 
 Prune_Rt_Class :: struct {
@@ -5980,7 +5981,16 @@ pr_apply_rt_pruning :: proc(st: ^Prune_State) {
 			}
 			new_stmts[m.stmt_idx] = node_add(Node{kind = .Pass, pos = nodes[stmts[m.stmt_idx]].pos})
 			if m.store_idx >= 0 {
-				new_stmts[m.store_idx] = node_add(Node{kind = .Pass, pos = nodes[stmts[m.store_idx]].pos})
+				if m.prop_stub {
+					// Keep read-only data descriptor stub `property(None)` so dynamic setattr/delattr
+					// still raises AttributeError without compiling or calling the dead getter `fget`.
+					store_nd := nodes[stmts[m.store_idx]]
+					rhs_call := store_nd.b
+					none_nd := node_add(Node{kind = .None_Lit, pos = nodes[rhs_call].pos, type = TY_NONE})
+					nodes[rhs_call].b = list_add([]u32{none_nd})
+				} else {
+					new_stmts[m.store_idx] = node_add(Node{kind = .Pass, pos = nodes[stmts[m.store_idx]].pos})
+				}
 			}
 			if m.dict_pair >= 0 {
 				pruned_pairs[m.dict_pair] = true
@@ -6648,8 +6658,7 @@ prune_program :: proc() {
 				if m.live {
 					continue
 				}
-				if keep_all || (st.computed_set_refl && rc.used && m.is_property) ||
-				   (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
+				if keep_all || (rc.used && (st.global_dyn_attrs[m.key_name] || m.is_dunder || pr_matches_global_prefix(&st, m.key_name))) ||
 				   (rc.has_bases && (st.global_dyn_attrs[m.key_name] || pr_matches_global_prefix(&st, m.key_name))) {
 					m.live = true
 					pr_mark_inst(&st, m.target_inst)
@@ -6666,6 +6675,17 @@ prune_program :: proc() {
 						if !st.has_user_init_subclass {
 							st.has_user_init_subclass = true
 							st.changed = true
+						}
+					}
+					st.changed = true
+				} else if !m.prop_stub && st.computed_set_refl && rc.used && m.is_property && m.store_idx >= 0 {
+					m.prop_stub = true
+					cbody_stmts := list_get(nodes[ck_insts[rc.cbody_inst].node].c)
+					if m.store_idx < len(cbody_stmts) {
+						rhs_call := nodes[cbody_stmts[m.store_idx]].b
+						// Only keep the property constructor callee (e.g. `enum.property`), not the dead getter `fget`.
+						if nodes[rhs_call].builtin == .None {
+							pr_scan_expr(&st, nodes[rhs_call].a, false)
 						}
 					}
 					st.changed = true
