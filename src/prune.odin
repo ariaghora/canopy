@@ -2079,6 +2079,14 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 	}
 
+	types_mod_type_name: u32 = 0
+	if source_is_combined {
+		if tmi, has_t := st.mod_name_to_mi["types"]; has_t && tmi > 0 && tmi < len(ld_modules) && ld_in_lib(ld_modules[tmi].path) {
+			if ren, has_r := ld_modules[tmi].rename[intern("ModuleType")]; has_r {
+				types_mod_type_name = ren
+			}
+		}
+	}
 	// Build runtime-class inheritance edges (`base_rts` / `sub_rts`) and propagate
 	// `is_custom_meta` / `opaque` down to subclasses.
 	for i in 0 ..< len(st.rt_classes) {
@@ -2098,6 +2106,8 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 				// Static class base reached via alias: never custom meta
 			} else if symbols[cur_b].kind == .Builtin && pr_is_safe_builtin_base(pr_display_text(symbols[cur_b].name)) {
 				// Builtin non-metaclass base reached via alias
+			} else if types_mod_type_name != 0 && symbols[cur_b].name == types_mod_type_name {
+				// Built-in `types.ModuleType`: standard `type` metaclass, no `__init_subclass__`.
 			} else {
 				// Base is a non-runtime-class global (e.g. dynamic alias or external base)
 				st.rt_classes[i].has_unknown_base = true
@@ -3503,7 +3513,10 @@ pr_index_mod_objs :: proc(st: ^Prune_State) {
 			append(&mo.entries, Prune_Mod_Entry{stmt_idx = si, key_name = kname, val_sym = vsym})
 			mo.skip_stmts[si] = true
 		}
-		if mi >= 0 && mi < len(ld_modules) && (ld_modules[mi].has_dyn_attrs || ld_modules[mi].self_replaced) {
+		// Only `self_replaced` modules are unconditionally opaque; `has_dyn_attrs` modules
+		// become opaque dynamically iff reachable code actually reads/reflects on their namespace
+		// (non-write-only `mod.__dict__`/`globals()`, `dir(mod)`, `getattr(mod, non_const)`, `import *`).
+		if mi >= 0 && mi < len(ld_modules) && ld_modules[mi].self_replaced {
 			mo.opaque = true
 		}
 		st.mod_obj_of_inst[ii] = mo_idx
