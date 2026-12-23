@@ -798,7 +798,7 @@ wave_relative_target :: proc(pkg: string, level: int, mod_name: string) -> strin
 }
 
 // Returns 0 = unknown, 1 = always false, 2 = always true for static prefetch branch pruning.
-wave_guard_eval :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32, is_main: bool) -> int {
+wave_guard_eval :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32, is_main: bool, consts: ^map[string]int = nil) -> int {
 	if cond == 0 || int(cond) >= len(nds) {
 		return 0
 	}
@@ -810,13 +810,33 @@ wave_guard_eval :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32, is_ma
 		return 1
 	}
 	if c.kind == .Unary && c.op == .Not {
-		sub := wave_guard_eval(nds, ex, strs, c.a, is_main)
+		sub := wave_guard_eval(nds, ex, strs, c.a, is_main, consts)
 		if sub == 1 { return 2 }
 		if sub == 2 { return 1 }
 		return 0
 	}
-	if c.kind == .Name && int(c.a) < len(strs) && strs[c.a] == "TYPE_CHECKING" {
-		return 1
+	if c.kind == .Bool_Op {
+		l := wave_guard_eval(nds, ex, strs, c.a, is_main, consts)
+		r := wave_guard_eval(nds, ex, strs, c.b, is_main, consts)
+		if c.op == .And {
+			if l == 1 || r == 1 { return 1 }
+			if l == 2 && r == 2 { return 2 }
+		} else if c.op == .Or {
+			if l == 2 || r == 2 { return 2 }
+			if l == 1 && r == 1 { return 1 }
+		}
+		return 0
+	}
+	if c.kind == .Name && int(c.a) < len(strs) {
+		nm := strs[c.a]
+		if nm == "TYPE_CHECKING" {
+			return 1
+		}
+		if consts != nil {
+			if v, ok := consts^[nm]; ok {
+				return v
+			}
+		}
 	}
 	if c.kind == .Attribute && int(c.b) < len(strs) && strs[c.b] == "TYPE_CHECKING" {
 		return 1
@@ -897,6 +917,26 @@ wave_guard_eval :: proc(nds: []Node, ex: []u32, strs: []string, cond: u32, is_ma
 					if all_str {
 						res := found if op == .In else !found
 						return 2 if res else 1
+					}
+				}
+			}
+			if (base == "sys" || base == "_sys") && attr == "version_info" && rhs.kind == .Tuple_Display {
+				items := wave_list_get(ex, rhs.a)
+				if len(items) == 2 && int(items[0]) < len(nds) && int(items[1]) < len(nds) {
+					m0, m1 := nds[items[0]], nds[items[1]]
+					if m0.kind == .Int_Lit && .Big_Lit not_in m0.flags && m1.kind == .Int_Lit && .Big_Lit not_in m1.flags {
+						maj := i64(m0.a)
+						min := i64(m1.a)
+						cmp := 0
+						if 3 < maj { cmp = -1 } else if 3 > maj { cmp = 1 } else if 15 < min { cmp = -1 } else if 15 > min { cmp = 1 }
+						#partial switch op {
+						case .Lt: return 2 if cmp < 0 else 1
+						case .Le: return 2 if cmp <= 0 else 1
+						case .Gt: return 2 if cmp > 0 else 1
+						case .Ge: return 2 if cmp >= 0 else 1
+						case .Eq: return 2 if cmp == 0 else 1
+						case .Ne: return 2 if cmp != 0 else 1
+						}
 					}
 				}
 			}
@@ -982,13 +1022,30 @@ wave_extract_stmts :: proc(
 	seen_paths: ^map[string]struct{},
 	next_wave: ^[dynamic]Wave_Task,
 	is_main := false,
+	consts: ^map[string]int = nil,
 ) {
+	local_consts: map[string]int
+	cmap := consts
+	if cmap == nil {
+		cmap = &local_consts
+	}
+	defer delete(local_consts)
 	for s in wave_list_get(ex, ref) {
 		if s == 0 || int(s) >= len(nds) {
 			continue
 		}
 		nd := nds[s]
 		#partial switch nd.kind {
+		case .Assign:
+			if nd.c == 0 && int(nd.a) < len(nds) && nds[nd.a].kind == .Name && int(nds[nd.a].a) < len(strs) {
+				nm := strs[nds[nd.a].a]
+				v := wave_guard_eval(nds, ex, strs, nd.b, is_main, cmap)
+				if v != 0 {
+					cmap^[nm] = v
+				} else {
+					delete_key(cmap, nm)
+				}
+			}
 		case .Import:
 			if .Lazy in nd.flags {
 				continue
@@ -1019,30 +1076,30 @@ wave_extract_stmts :: proc(
 				}
 			}
 		case .If:
-			switch wave_guard_eval(nds, ex, strs, nd.a, is_main) {
+			switch wave_guard_eval(nds, ex, strs, nd.a, is_main, cmap) {
 			case 1:
-				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
+				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 			case 2:
-				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
+				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 			case:
-				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
-				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
+				wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
+				wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 			}
 		case .While:
-			wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main)
+			wave_extract_stmts(nds, ex, strs, nd.b, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 		case .For:
-			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
+			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 		case .Try:
-			wave_extract_stmts(nds, ex, strs, nd.a, pkg, pkgs, seen_paths, next_wave, is_main)
+			wave_extract_stmts(nds, ex, strs, nd.a, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 			if !wave_try_body_known_native(nds, ex, strs, nd.a) {
 				for h in wave_list_get(ex, nd.b) {
 					if h != 0 && int(h) < len(nds) {
-						wave_extract_stmts(nds, ex, strs, nds[h].c, pkg, pkgs, seen_paths, next_wave, is_main)
+						wave_extract_stmts(nds, ex, strs, nds[h].c, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 					}
 				}
 			}
-			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main)
-			wave_extract_stmts(nds, ex, strs, nd.d, pkg, pkgs, seen_paths, next_wave, is_main)
+			wave_extract_stmts(nds, ex, strs, nd.c, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
+			wave_extract_stmts(nds, ex, strs, nd.d, pkg, pkgs, seen_paths, next_wave, is_main, cmap)
 		}
 	}
 }

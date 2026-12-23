@@ -216,6 +216,7 @@ ld_mod_refl_sync_mods: int
 ld_mod_refl_sync_n:    int
 ld_deferred_globals:     [dynamic]Ld_Def_Global
 ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
+ld_pure_dict_globals:    map[u64]bool // (mi, global_name) single-assigned literal dict global (write-only subscripts don't read entries)
 ld_deferred_lazy:        [dynamic]Ld_Lazy_Site
 ld_dead_lazy_stmts:      map[u32][]u32 // unscanned dead PEP 810 lazy import stmt -> placeholder bound names
 ld_const_str_loop:       map[u32][]u32 // active `for v in ["a", "b"]:` loop var -> string literal ids
@@ -3264,6 +3265,7 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		for k in drop_dg {
 			delete_key(&ld_deferred_global_set, k)
+			delete_key(&ld_pure_dict_globals, k)
 		}
 		drop_mcr := make([dynamic]int, 0, 4, context.temp_allocator)
 		for k in ld_mod_computed_refl {
@@ -3595,6 +3597,220 @@ ld_is_pure_base_name :: proc(mi: int, id: u32) -> bool {
 		return true
 	}
 	return false
+}
+
+// Returns true if `expr` is a side-effect-free base class expression: either a pure builtin /
+// same-module deferrable class without `__init_subclass__`, or an imported deferrable class
+// (`from mod import Base` or `mod.Base`) without `__init_subclass__`.
+ld_is_pure_base_expr :: proc(mi: int, expr: u32) -> bool {
+	if expr == 0 {
+		return false
+	}
+	nd := nodes[expr]
+	if nd.kind == .Name {
+		if ld_is_pure_base_name(mi, nd.a) {
+			return true
+		}
+		if nd.a == 0 || ld_modules[mi].defined[nd.a] {
+			return false
+		}
+		for st in ld_modules[mi].sites {
+			if site, known := ld_sites[st]; known {
+				for b in site.binds {
+					if b.kind == .Attr && b.name == nd.a && b.target >= 0 && b.target < len(ld_modules) {
+						tk := ld_ref_key(b.target, b.attr)
+						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	if nd.kind == .Attribute && nodes[nd.a].kind == .Name {
+		base_name := nodes[nd.a].a
+		if base_name == 0 || ld_modules[mi].defined[base_name] {
+			return false
+		}
+		for st in ld_modules[mi].sites {
+			if site, known := ld_sites[st]; known {
+				for b in site.binds {
+					if b.kind == .Alias && b.name == base_name && b.target >= 0 && b.target < len(ld_modules) {
+						tk := ld_ref_key(b.target, nd.b)
+						if ld_cls_deferrable[tk] && !ld_cls_has_init_subclass[tk] {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Returns true if `nm` is only bound by `assign_stmt` across the entire module `mi` (never rebound or deleted).
+ld_name_single_assign_in_mod :: proc(mi: int, nm: u32, assign_stmt: u32) -> bool {
+	check_stmts :: proc(stmts: []u32, nm: u32, assign_stmt: u32) -> bool {
+		for s in stmts {
+			if s == assign_stmt {
+				continue
+			}
+			sn := nodes[s]
+			#partial switch sn.kind {
+			case .Assign:
+				if ld_single_target_binds(sn.a, nm) { return false }
+				for t in list_get(sn.c) {
+					if ld_single_target_binds(t, nm) { return false }
+				}
+			case .Ann_Assign, .Aug_Assign:
+				if ld_single_target_binds(sn.a, nm) { return false }
+			case .Del:
+				for t in list_get(sn.a) {
+					if nodes[t].kind == .Name && nodes[t].a == nm { return false }
+				}
+			case .Func_Def, .Class_Def:
+				if sn.a == nm { return false }
+			case .Import:
+				words := list_get(sn.a)
+				for i := 0; i + 1 < len(words); i += 2 {
+					bound := words[i + 1] if words[i + 1] != 0 else words[i]
+					if bound == nm { return false }
+				}
+			case .Import_From:
+				if sn.d != 0 { return false }
+				words := list_get(sn.c)
+				for i := 0; i + 1 < len(words); i += 2 {
+					bound := words[i + 1] if words[i + 1] != 0 else words[i]
+					if bound == nm { return false }
+				}
+			case .If:
+				if !check_stmts(list_get(sn.b), nm, assign_stmt) || !check_stmts(list_get(sn.c), nm, assign_stmt) { return false }
+			case .While:
+				if !check_stmts(list_get(sn.b), nm, assign_stmt) { return false }
+			case .For:
+				if ld_single_target_binds(sn.a, nm) || !check_stmts(list_get(sn.c), nm, assign_stmt) || !check_stmts(list_get(sn.d), nm, assign_stmt) { return false }
+			case .Try:
+				if !check_stmts(list_get(sn.a), nm, assign_stmt) || !check_stmts(list_get(sn.c), nm, assign_stmt) || !check_stmts(list_get(sn.d), nm, assign_stmt) { return false }
+				for h in list_get(sn.b) {
+					if nodes[h].b == nm || !check_stmts(list_get(nodes[h].c), nm, assign_stmt) { return false }
+				}
+			}
+		}
+		return true
+	}
+	return check_stmts(list_get(nodes[ld_modules[mi].root].a), nm, assign_stmt)
+}
+
+ld_single_target_binds :: proc(t: u32, nm: u32) -> bool {
+	if t == 0 { return false }
+	tn := nodes[t]
+	#partial switch tn.kind {
+	case .Name:
+		return tn.a == nm
+	case .Starred:
+		return ld_single_target_binds(tn.a, nm)
+	case .Tuple_Display, .List_Display:
+		for it in list_get(tn.a) {
+			if ld_single_target_binds(it, nm) { return true }
+		}
+	}
+	return false
+}
+
+// Returns true if `fn_name` is a single undecorated top-level `def` in module `mi` that only
+// validates `callable(val_param)` and stores `dict_name[key_param] = val_param` into a pure
+// module-level dict `dict_name` (e.g. `copyreg.pickle`), without invoking `val_param`.
+ld_is_pure_table_registrar :: proc(mi: int, fn_name: u32) -> (dict_name: u32, val_arg_idx: int, ok: bool) {
+	fn_node: u32 = 0
+	fn_count := 0
+	for s in list_get(nodes[ld_modules[mi].root].a) {
+		sn := nodes[s]
+		if sn.kind == .Func_Def && sn.a == fn_name {
+			fn_node = s
+			fn_count += 1
+		} else if sn.kind == .Assign && nodes[sn.a].kind == .Name && nodes[sn.a].a == fn_name {
+			return 0, -1, false
+		}
+	}
+	if fn_count != 1 || fn_node == 0 || .Decorated in nodes[fn_node].flags {
+		return 0, -1, false
+	}
+	params := list_get(nodes[fn_node].b)
+	n_params := len(params) / 3
+	if n_params < 2 {
+		return 0, -1, false
+	}
+	for pi in 0 ..< n_params {
+		pn := params[pi * 3]
+		if pn == 0 || strings.has_prefix(intern_get(pn), "*") {
+			return 0, -1, false
+		}
+	}
+	found_dict: u32 = 0
+	found_val_idx := -1
+	for s in list_get(nodes[fn_node].c) {
+		sn := nodes[s]
+		#partial switch sn.kind {
+		case .Pass:
+			continue
+		case .Expr_Stmt:
+			if nodes[sn.a].kind == .Str_Lit { continue }
+			return 0, -1, false
+		case .Assign:
+			if sn.c == 0 && nodes[sn.a].kind == .Subscript && nodes[nodes[sn.a].a].kind == .Name &&
+			   nodes[sn.b].kind == .Name && ld_pure_dict_globals[ld_ref_key(mi, nodes[sn.a].a)] {
+				vnm := nodes[sn.b].a
+				vidx := -1
+				for pi in 0 ..< n_params {
+					if params[pi * 3] == vnm {
+						vidx = pi
+						break
+					}
+				}
+				if vidx < 0 || pr_count_name_expr(nodes[sn.a].b, vnm) > 0 {
+					return 0, -1, false
+				}
+				if found_dict != 0 && (found_dict != nodes[sn.a].a || found_val_idx != vidx) {
+					return 0, -1, false
+				}
+				found_dict = nodes[sn.a].a
+				found_val_idx = vidx
+				continue
+			}
+			return 0, -1, false
+		case .If:
+			// Allow `if not callable(p): raise ...` or `if other_p is not None: ...` that doesn't touch val_param.
+			cond := nodes[sn.a]
+			if cond.kind == .Unary && cond.op == .Not && nodes[cond.a].kind == .Call &&
+			   nodes[nodes[cond.a].a].kind == .Name && intern_get(nodes[nodes[cond.a].a].a) == "callable" &&
+			   !ld_modules[mi].defined[nodes[nodes[cond.a].a].a] && len(list_get(nodes[cond.a].b)) == 1 &&
+			   nodes[list_get(nodes[cond.a].b)[0]].kind == .Name && sn.c == 0 {
+				body := list_get(sn.b)
+				if len(body) == 1 && nodes[body[0]].kind == .Raise {
+					continue
+				}
+			}
+			if found_val_idx >= 0 {
+				vnm := params[found_val_idx * 3]
+				if pr_count_name_expr(sn.a, vnm) == 0 &&
+				   pr_count_name_stmts(list_get(sn.b), vnm, -1) == 0 &&
+				   pr_count_name_stmts(list_get(sn.c), vnm, -1) == 0 &&
+				   pr_count_name_expr(sn.a, found_dict) == 0 &&
+				   pr_count_name_stmts(list_get(sn.b), found_dict, -1) == 0 &&
+				   pr_count_name_stmts(list_get(sn.c), found_dict, -1) == 0 {
+					continue
+				}
+			}
+			return 0, -1, false
+		case:
+			return 0, -1, false
+		}
+	}
+	if found_dict == 0 || found_val_idx < 0 {
+		return 0, -1, false
+	}
+	return found_dict, found_val_idx, true
 }
 
 ld_cbody_defines_init_subclass :: proc(fn_node: u32) -> bool {
@@ -4068,7 +4284,7 @@ ld_register_cbody_deferrable :: proc(mi: int, cbody_name: u32, pos: u32) {
 			bases_pure = false
 		} else {
 			for it in list_get(bn.a) {
-				if nodes[it].kind != .Name || !ld_is_pure_base_name(mi, nodes[it].a) {
+				if !ld_is_pure_base_expr(mi, it) {
 					bases_pure = false
 					break
 				}
@@ -4083,6 +4299,75 @@ ld_register_cbody_deferrable :: proc(mi: int, cbody_name: u32, pos: u32) {
 			ld_cls_has_init_subclass[ck] = true
 		}
 	}
+}
+
+// If `__canopy_basesN = (Base1, ...)` belongs to a deferrable runtime class `Cls` in module `mi`,
+// eagerly mark `Cls` deferrable and defer scanning the base tuple until `Cls` becomes reachable.
+ld_try_defer_rt_bases :: proc(mi: int, bases_var: u32, tuple_expr: u32, pos: u32) -> bool {
+	if tuple_expr == 0 || nodes[tuple_expr].kind != .Tuple_Display {
+		return false
+	}
+	find_cbody_for_bases :: proc(stmts: []u32, bases_var: u32) -> u32 {
+		for i := 0; i < len(stmts); i += 1 {
+			nd := nodes[stmts[i]]
+			#partial switch nd.kind {
+			case .If:
+				if r := find_cbody_for_bases(list_get(nd.b), bases_var); r != 0 { return r }
+				if r := find_cbody_for_bases(list_get(nd.c), bases_var); r != 0 { return r }
+			case .Try:
+				if r := find_cbody_for_bases(list_get(nd.a), bases_var); r != 0 { return r }
+				for h in list_get(nd.b) {
+					if r := find_cbody_for_bases(list_get(nodes[h].c), bases_var); r != 0 { return r }
+				}
+				if r := find_cbody_for_bases(list_get(nd.c), bases_var); r != 0 { return r }
+				if r := find_cbody_for_bases(list_get(nd.d), bases_var); r != 0 { return r }
+			case .Assign:
+				if i + 1 < len(stmts) && nodes[nd.b].kind == .Call && nodes[nodes[nd.b].a].kind == .Name &&
+				   intern_get(nodes[nodes[nd.b].a].a) == "__canopy_prepare" {
+					pargs := list_get(nodes[nd.b].b)
+					if len(pargs) >= 3 && nodes[pargs[2]].kind == .Name && nodes[pargs[2]].a == bases_var {
+						nxt := nodes[stmts[i + 1]]
+						if nxt.kind == .Expr_Stmt && nodes[nxt.a].kind == .Call && nodes[nodes[nxt.a].a].kind == .Name &&
+						   rtc_body_name(nodes[nodes[nxt.a].a].a) {
+							return nodes[nxt.a].a
+						}
+					}
+				}
+			}
+		}
+		return 0
+	}
+	cbody_name := find_cbody_for_bases(list_get(nodes[ld_modules[mi].root].a), bases_var)
+	if cbody_name == 0 {
+		return false
+	}
+	fn_node: u32 = 0
+	for f in ld_funcs {
+		if f.mi == mi && f.cls == 0 && f.name == cbody_name {
+			fn_node = f.node
+			break
+		}
+	}
+	if fn_node == 0 || .Decorated in nodes[fn_node].flags || ld_cbody_is_opaque(mi, fn_node) {
+		return false
+	}
+	_, _, _, cls_name, _ := ld_find_cbody_prep_meta(list_get(nodes[ld_modules[mi].root].a), cbody_name)
+	if cls_name == 0 {
+		return false
+	}
+	for it in list_get(nodes[tuple_expr].a) {
+		if !ld_is_pure_base_expr(mi, it) {
+			return false
+		}
+	}
+	ck := ld_ref_key(mi, cls_name)
+	ld_cls_deferrable[ck] = true
+	ld_cls_def_pos[ck] = pos
+	if ld_cbody_defines_init_subclass(fn_node) {
+		ld_cls_has_init_subclass[ck] = true
+	}
+	append(&ld_deferred_globals, Ld_Def_Global{mi = mi, name = cls_name, expr = tuple_expr})
+	return true
 }
 
 // Scans a non-opaque runtime class body (`__canopy_cbodyN_K(__canopy_nsN)`), deferring lifted method bodies
@@ -4101,7 +4386,7 @@ ld_scan_cbody_func :: proc(ctx: Ld_Ctx, fn_node: u32) -> bool {
 				bases_pure = false
 			} else {
 				for it in list_get(bn.a) {
-					if nodes[it].kind != .Name || !ld_is_pure_base_name(ctx.mi, nodes[it].a) {
+					if !ld_is_pure_base_expr(ctx.mi, it) {
 						bases_pure = false
 						break
 					}
@@ -5057,6 +5342,10 @@ ld_scan_target :: proc(n: u32) {
 			ld_scan_expr(nd.b)
 			return
 		}
+		if nodes[nd.a].kind == .Name && ld_pure_dict_globals[ld_ref_key(max(ld_cur, 0), nodes[nd.a].a)] {
+			ld_scan_expr(nd.b)
+			return
+		}
 		ld_scan_expr(n, false)
 	case:
 		ld_scan_expr(n, false)
@@ -5809,6 +6098,37 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		   nodes[nodes[nd.a].a].kind == .Name && rtc_body_name(nodes[nodes[nd.a].a].a) {
 			ld_register_cbody_deferrable(ctx.mi, nodes[nodes[nd.a].a].a, nd.pos)
 		}
+		// Defer pure top-level table registrations like `copyreg.pickle(type(int | str), pickle_union)`:
+		// registering a known local `def` into a single-assigned dict never invokes the function body
+		// until the dict itself is read.
+		if ctx.func == 0 && ctx.mi > 0 && nd.kind == .Expr_Stmt && nodes[nd.a].kind == .Call &&
+		   nodes[nd.a].c == 0 && nodes[nodes[nd.a].a].kind == .Name && !ld_globals_mods[ctx.mi] &&
+		   !ld_modules[ctx.mi].self_replaced {
+			call_args := list_get(nodes[nd.a].b)
+			if dname, vidx, is_reg := ld_is_pure_table_registrar(ctx.mi, nodes[nodes[nd.a].a].a); is_reg && vidx < len(call_args) {
+				varg := call_args[vidx]
+				if nodes[varg].kind == .Name {
+					is_earlier_def := false
+					for f in ld_funcs {
+						if f.mi == ctx.mi && f.cls == 0 && f.name == nodes[varg].a &&
+						   nodes[f.node].pos < nd.pos && !(.Decorated in nodes[f.node].flags) {
+							is_earlier_def = true
+							break
+						}
+					}
+					if is_earlier_def {
+						ld_scan_expr(nodes[nd.a].a)
+						for ai := 0; ai < len(call_args); ai += 1 {
+							if ai != vidx {
+								ld_scan_expr(call_args[ai])
+							}
+						}
+						append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = dname, expr = varg})
+						return
+					}
+				}
+			}
+		}
 		ld_scan_expr(nd.a)
 	case .Assign:
 		if ctx.func != 0 && nd.c == 0 && nodes[nd.a].kind == .Name {
@@ -5903,6 +6223,11 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 		// Defer pure module-level container globals (e.g. `shutil._ARCHIVE_FORMATS = {'tar': (_make_tarball, ...)}`)
 		// and their constant-key subscript updates until the global is referenced.
 		if ctx.func == 0 && ctx.mi > 0 && nd.c == 0 && !ld_globals_mods[ctx.mi] && !ld_modules[ctx.mi].self_replaced {
+			if nodes[nd.a].kind == .Name && strings.has_prefix(intern_get(nodes[nd.a].a), "__canopy_bases") &&
+			   nodes[nd.b].kind == .Tuple_Display &&
+			   ld_try_defer_rt_bases(ctx.mi, nodes[nd.a].a, nd.b, nd.pos) {
+				return
+			}
 			if nodes[nd.a].kind == .Name && intern_get(nodes[nd.a].a) != "__all__" && !ck_is_dunder(nodes[nd.a].a) {
 				rhs_k := nodes[nd.b].kind
 				if (rhs_k == .Dict_Display || rhs_k == .List_Display || rhs_k == .Tuple_Display || rhs_k == .Name) &&
@@ -5910,6 +6235,9 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 					gname := nodes[nd.a].a
 					append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = gname, expr = nd.b})
 					ld_deferred_global_set[ld_ref_key(ctx.mi, gname)] = true
+					if rhs_k == .Dict_Display && ld_name_single_assign_in_mod(ctx.mi, gname, s) {
+						ld_pure_dict_globals[ld_ref_key(ctx.mi, gname)] = true
+					}
 					return
 				}
 			} else if nodes[nd.a].kind == .Subscript && nodes[nodes[nd.a].a].kind == .Name {
@@ -6104,13 +6432,11 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 			}
 		}
 	case .Class_Def:
-		for b in list_get(nd.e) {
-			ld_scan_expr(b)
-		}
+		bases_deferred := false
 		if ctx.func == 0 && !(.Decorated in nd.flags) && ld_modules[ctx.mi].name_text != "codecs" {
 			all_pure_bases := true
 			for b in list_get(nd.e) {
-				if nodes[b].kind != .Name || !ld_is_pure_base_name(ctx.mi, nodes[b].a) {
+				if !ld_is_pure_base_expr(ctx.mi, b) {
 					all_pure_bases = false
 					break
 				}
@@ -6122,6 +6448,17 @@ ld_scan_stmt :: proc(ctx: Ld_Ctx, s: u32) {
 				if ld_classdef_defines_init_subclass(nd.b) {
 					ld_cls_has_init_subclass[ck] = true
 				}
+				if ctx.mi > 0 && !ld_globals_mods[ctx.mi] && !ld_modules[ctx.mi].self_replaced {
+					for b in list_get(nd.e) {
+						append(&ld_deferred_globals, Ld_Def_Global{mi = ctx.mi, name = nd.a, expr = b})
+					}
+					bases_deferred = true
+				}
+			}
+		}
+		if !bases_deferred {
+			for b in list_get(nd.e) {
+				ld_scan_expr(b)
 			}
 		}
 		class_ctx := inner
@@ -9602,6 +9939,7 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_attr_prefixes)
 	clear(&ld_deferred_globals)
 	clear(&ld_deferred_global_set)
+	clear(&ld_pure_dict_globals)
 	clear(&ld_deferred_lazy)
 	clear(&ld_dead_lazy_stmts)
 	clear(&ld_const_str_loop)
