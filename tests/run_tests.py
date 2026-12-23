@@ -1973,7 +1973,10 @@ def test_post_prune_dead_cores(ctx: Ctx) -> Result:
         "rt_reg_mod__bz2",
         "rt_reg_mod_zlib",
         "rt_reg_mod__sqlite3",
-        "dead_heavy",
+        "compress_and_norm",
+        "run_eval",
+        '{ "dead_heavy",',
+        '{ "lzma",',
     ]
     for tag, src in dead_cases:
         c1 = wd / f"{tag}_1.c"
