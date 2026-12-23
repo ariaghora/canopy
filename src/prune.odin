@@ -1720,6 +1720,162 @@ pr_is_safe_builtin_base :: proc(bt: string) -> bool {
 // Inspects module top-level statements to link each runtime class body function `cbody()`
 // to its creation assignment `K = meta("K", (bases...), cbody())` (and optional `__canopy_clsN_K` cell).
 pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
+	// Index single-assigned module-level globals with exact module target (`mod_sym_to_mi`)
+	// and native CFFI ext/lib/ffi objects (`native_opaque_syms`) first so metaclass and base-class
+	// attribute expressions (e.g. `abc.ABCMeta`, `_abc.Loader`) resolve cleanly below.
+	name_to_glob_sym := make(map[u32]u32, 256, context.temp_allocator)
+	for sym, sid in symbols {
+		if sym.kind == .Global {
+			name_to_glob_sym[sym.name] = u32(sid)
+		}
+	}
+	// Modules whose own body explicitly mutates their namespace via `globals()` or `setattr(self_mod, ...)`.
+	mod_self_mutates := make(map[int]bool, 16, context.temp_allocator)
+	for ni in 1 ..< len(nodes) {
+		nd := nodes[ni]
+		if nd.kind == .Call && (nd.builtin == .Globals || nd.builtin == .Setattr || nd.builtin == .Delattr) {
+			if nd.pos != 0 {
+				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
+			}
+		} else if nd.kind == .Subscript && nd.c == GLOBALS_ACCESS {
+			if nd.pos != 0 {
+				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
+			}
+		}
+	}
+	mod_only_cffi_dyn :: proc(mi: int, self_mut: map[int]bool) -> bool {
+		if mi < 0 || mi >= len(ld_modules) {
+			return false
+		}
+		rec := ld_modules[mi]
+		if !rec.has_dyn_attrs {
+			return true
+		}
+		if self_mut[mi] || rec.self_replaced || len(rec.dyn_star_from) == 0 {
+			return false
+		}
+		for ds in rec.dyn_star_from {
+			if ds < 0 || ds >= len(ld_modules) || !strings.has_suffix(ld_modules[ds].path, "#lib") {
+				return false
+			}
+		}
+		return true
+	}
+	assign_cnt_mod := make(map[u32]int, 128, context.temp_allocator)
+	for ni in 1 ..< len(nodes) {
+		nd := nodes[ni]
+		if nd.kind == .Assign && nd.c == 0 && nd.a != 0 && nodes[nd.a].kind == .Name &&
+		   nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) &&
+		   symbols[nodes[nd.a].b].kind == .Global {
+			// Ignore dynamic-init placeholder `g = None`.
+			if nd.b != 0 && nodes[nd.b].kind == .None_Lit {
+				continue
+			}
+			assign_cnt_mod[nodes[nd.a].b] += 1
+		} else if nd.kind == .Aug_Assign && nd.a != 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) {
+			assign_cnt_mod[nodes[nd.a].b] += 2
+		}
+	}
+	is_cffi_load_ext :: proc(rhs: u32) -> bool {
+		if rhs == 0 {
+			return false
+		}
+		rn := nodes[rhs]
+		return rn.kind == .Call && nodes[rn.a].kind == .Attribute && intern_get(nodes[rn.a].b) == "_load_ext" &&
+		       nodes[nodes[rn.a].a].kind == .Name && strings.contains(intern_get(nodes[nodes[rn.a].a].a), "_cffi_cb")
+	}
+	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, n2g: map[u32]u32, self_mut: map[int]bool, block: []u32) -> bool {
+		changed := false
+		for s in block {
+			nd := nodes[s]
+			if nd.kind == .If {
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.b)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
+				continue
+			}
+			if nd.kind == .Try {
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.a)) { changed = true }
+				for h in list_get(nd.b) {
+					if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nodes[h].c)) { changed = true }
+				}
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
+				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.d)) { changed = true }
+				continue
+			}
+			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
+				continue
+			}
+			gsym := nodes[nd.a].b
+			if symbols[gsym].kind != .Global || acnt[gsym] != 1 {
+				continue
+			}
+			if !(gsym in st.mod_sym_to_mi) {
+				if mi, kind := pr_resolve_mod_idx(st, nd.b, nd.pos); kind != .Unknown {
+					st.mod_sym_to_mi[gsym] = mi
+					changed = true
+				}
+			}
+			if !st.native_opaque_syms[gsym] {
+				rhs := nodes[nd.b]
+				if is_cffi_load_ext(nd.b) {
+					st.native_opaque_syms[gsym] = true
+					changed = true
+				} else if rhs.kind == .Attribute && nodes[rhs.a].kind == .Name && nodes[rhs.a].b != 0 &&
+				          st.native_opaque_syms[nodes[rhs.a].b] &&
+				          (intern_get(rhs.b) == "lib" || intern_get(rhs.b) == "ffi") {
+					st.native_opaque_syms[gsym] = true
+					changed = true
+				} else if rhs.kind == .Name && rhs.b != 0 && st.native_opaque_syms[rhs.b] {
+					st.native_opaque_syms[gsym] = true
+					changed = true
+				} else {
+					// Re-export `from mod import rl` lowered to `sys.modules["mod"].rl` or `getattr(sys.modules["mod"], "rl")`
+					// where `mod.rl` is a native CFFI object.
+					recv_n: u32 = 0
+					attr_id: u32 = 0
+					if rhs.kind == .Attribute {
+						recv_n = rhs.a
+						attr_id = rhs.b
+					} else if rhs.kind == .Call && rhs.builtin == .Getattr {
+						gargs := list_get(rhs.b)
+						if len(gargs) >= 2 && nodes[gargs[1]].kind == .Str_Lit {
+							recv_n = gargs[0]
+							attr_id = nodes[gargs[1]].a
+						}
+					}
+					if recv_n != 0 && attr_id != 0 {
+						if r_mi, r_kind := pr_resolve_mod_idx(st, recv_n, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi, self_mut) {
+							if ren, has_ren := ld_modules[r_mi].rename[attr_id]; has_ren {
+								if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
+									st.native_opaque_syms[gsym] = true
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return changed
+	}
+	for _ in 0 ..< 6 {
+		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, stmts)
+		for ii in 0 ..< len(ck_insts) {
+			if !st.inst_orig_used[ii] {
+				continue
+			}
+			fn := nodes[ck_insts[ii].node]
+			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
+				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, list_get(fn.c)) {
+					any_c = true
+				}
+			}
+		}
+		if !any_c {
+			break
+		}
+	}
+
 	cbody_var_to_rc := make(map[u32]int, 16, context.temp_allocator)
 
 	cbody_call_idx :: proc(st: ^Prune_State, cbody_var_to_rc: map[u32]int, e: u32) -> int {
@@ -1749,22 +1905,22 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	linked := make([]bool, len(st.rt_classes), context.temp_allocator)
 	in_cond_linked := make([]bool, len(st.rt_classes), context.temp_allocator)
 
-	scan_block :: proc(st: ^Prune_State, cbody_var_to_rc: ^map[u32]int, linked: []bool, in_cond_linked: []bool, block: []u32, in_cond: bool) {
+	scan_block :: proc(st: ^Prune_State, cbody_var_to_rc: ^map[u32]int, linked: []bool, in_cond_linked: []bool, n2g: map[u32]u32, block: []u32, in_cond: bool) {
 		for i := 0; i < len(block); i += 1 {
 			s := block[i]
 			nd := nodes[s]
 			if nd.kind == .If {
-				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.b), true)
-				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.c), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nd.b), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nd.c), true)
 				continue
 			}
 			if nd.kind == .Try {
-				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.a), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nd.a), true)
 				for h in list_get(nd.b) {
-					scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nodes[h].c), true)
+					scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nodes[h].c), true)
 				}
-				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.c), true)
-				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, list_get(nd.d), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nd.c), true)
+				scan_block(st, cbody_var_to_rc, linked, in_cond_linked, n2g, list_get(nd.d), true)
 				continue
 			}
 			// New PEP 3115 `__prepare__` pattern:
@@ -1812,6 +1968,12 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 							} else if mn.kind == .Name && mn.b != 0 && source_is_combined && pr_display_text(mn.a) == "ABCMeta" &&
 							          (ld_in_lib(path_at(nd.pos)) || strings.contains(path_at(nd.pos), "site-packages")) {
 								meta_ok = true
+							} else if mn.kind == .Attribute && intern_get(mn.b) == "ABCMeta" && source_is_combined &&
+							          (ld_in_lib(path_at(nd.pos)) || strings.contains(path_at(nd.pos), "site-packages")) {
+								if r_mi, r_k := pr_resolve_mod_idx(st, mn.a, nd.pos); r_k == .Py_Mod &&
+								   ld_modules[r_mi].name_text == "abc" && ld_in_lib(ld_modules[r_mi].path) {
+									meta_ok = true
+								}
 							}
 							if !meta_ok {
 								rc.is_custom_meta = true
@@ -1863,6 +2025,22 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 									} else if bn.kind == .Attribute && intern_get(bn.b) == "ModuleType" &&
 									          nodes[bn.a].kind == .Name && pr_display_text(nodes[bn.a].a) == "types" && ld_in_lib(path_at(nd.pos)) {
 										// Built-in `types.ModuleType` base in stdlib.
+									} else if bn.kind == .Attribute {
+										if r_mi, r_k := pr_resolve_mod_idx(st, bn.a, nd.pos); r_k == .Py_Mod && !ld_modules[r_mi].self_replaced {
+											if ld_modules[r_mi].name_text == "types" && intern_get(bn.b) == "ModuleType" && ld_in_lib(ld_modules[r_mi].path) {
+												// Built-in `types.ModuleType` base.
+											} else if ren, has_ren := ld_modules[r_mi].rename[bn.b]; has_ren {
+												if bsym, has_s := n2g[ren]; has_s {
+													append(&rc.base_syms, bsym)
+												} else {
+													rc.has_unknown_base = true
+												}
+											} else {
+												rc.has_unknown_base = true
+											}
+										} else {
+											rc.has_unknown_base = true
+										}
 									} else {
 										rc.has_unknown_base = true
 									}
@@ -2025,7 +2203,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 	}
 
-	scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, stmts, false)
+	scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, name_to_glob_sym, stmts, false)
 	// Also link runtime classes defined inside dynamic module init functions (`__canopy_init_m*`).
 	for ii in 0 ..< len(ck_insts) {
 		if !st.inst_orig_used[ii] {
@@ -2033,7 +2211,7 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 		}
 		fn := nodes[ck_insts[ii].node]
 		if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-			scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, list_get(fn.c), false)
+			scan_block(st, &cbody_var_to_rc, linked, in_cond_linked, name_to_glob_sym, list_get(fn.c), false)
 		}
 	}
 	// Any cbody not linked to a plain module-level assignment (e.g. local class in a function, decorated class)
@@ -3178,161 +3356,6 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 			} else if nd.kind == .Aug_Assign && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
 				delete_key(&st.const_str_globals, nodes[nd.a].b)
 			}
-		}
-	}
-
-	// Index single-assigned module-level globals with exact module target (`mod_sym_to_mi`)
-	// and native CFFI ext/lib/ffi objects (`native_opaque_syms`) for sound receiver scoping.
-	name_to_glob_sym := make(map[u32]u32, 256, context.temp_allocator)
-	for sym, sid in symbols {
-		if sym.kind == .Global {
-			name_to_glob_sym[sym.name] = u32(sid)
-		}
-	}
-	// Modules whose own body explicitly mutates their namespace via `globals()` or `setattr(self_mod, ...)`.
-	mod_self_mutates := make(map[int]bool, 16, context.temp_allocator)
-	for ni in 1 ..< len(nodes) {
-		nd := nodes[ni]
-		if nd.kind == .Call && (nd.builtin == .Globals || nd.builtin == .Setattr || nd.builtin == .Delattr) {
-			if nd.pos != 0 {
-				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
-			}
-		} else if nd.kind == .Subscript && nd.c == GLOBALS_ACCESS {
-			if nd.pos != 0 {
-				mod_self_mutates[pr_mod_of_pos(st, nd.pos)] = true
-			}
-		}
-	}
-	mod_only_cffi_dyn :: proc(mi: int, self_mut: map[int]bool) -> bool {
-		if mi < 0 || mi >= len(ld_modules) {
-			return false
-		}
-		rec := ld_modules[mi]
-		if !rec.has_dyn_attrs {
-			return true
-		}
-		if self_mut[mi] || rec.self_replaced || len(rec.dyn_star_from) == 0 {
-			return false
-		}
-		for ds in rec.dyn_star_from {
-			if ds < 0 || ds >= len(ld_modules) || !strings.has_suffix(ld_modules[ds].path, "#lib") {
-				return false
-			}
-		}
-		return true
-	}
-	assign_cnt_mod := make(map[u32]int, 128, context.temp_allocator)
-	for ni in 1 ..< len(nodes) {
-		nd := nodes[ni]
-		if nd.kind == .Assign && nd.c == 0 && nd.a != 0 && nodes[nd.a].kind == .Name &&
-		   nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) &&
-		   symbols[nodes[nd.a].b].kind == .Global {
-			// Ignore dynamic-init placeholder `g = None`.
-			if nd.b != 0 && nodes[nd.b].kind == .None_Lit {
-				continue
-			}
-			assign_cnt_mod[nodes[nd.a].b] += 1
-		} else if nd.kind == .Aug_Assign && nd.a != 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) {
-			assign_cnt_mod[nodes[nd.a].b] += 2
-		}
-	}
-	is_cffi_load_ext :: proc(rhs: u32) -> bool {
-		if rhs == 0 {
-			return false
-		}
-		rn := nodes[rhs]
-		return rn.kind == .Call && nodes[rn.a].kind == .Attribute && intern_get(nodes[rn.a].b) == "_load_ext" &&
-		       nodes[nodes[rn.a].a].kind == .Name && strings.contains(intern_get(nodes[nodes[rn.a].a].a), "_cffi_cb")
-	}
-	scan_scoped_sym_defs :: proc(st: ^Prune_State, acnt: map[u32]int, n2g: map[u32]u32, self_mut: map[int]bool, block: []u32) -> bool {
-		changed := false
-		for s in block {
-			nd := nodes[s]
-			if nd.kind == .If {
-				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.b)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
-				continue
-			}
-			if nd.kind == .Try {
-				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.a)) { changed = true }
-				for h in list_get(nd.b) {
-					if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nodes[h].c)) { changed = true }
-				}
-				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.c)) { changed = true }
-				if scan_scoped_sym_defs(st, acnt, n2g, self_mut, list_get(nd.d)) { changed = true }
-				continue
-			}
-			if nd.kind != .Assign || nd.c != 0 || nodes[nd.a].kind != .Name || nodes[nd.a].b == 0 {
-				continue
-			}
-			gsym := nodes[nd.a].b
-			if symbols[gsym].kind != .Global || acnt[gsym] != 1 {
-				continue
-			}
-			if !(gsym in st.mod_sym_to_mi) {
-				if mi, kind := pr_resolve_mod_idx(st, nd.b, nd.pos); kind != .Unknown {
-					st.mod_sym_to_mi[gsym] = mi
-					changed = true
-				}
-			}
-			if !st.native_opaque_syms[gsym] {
-				rhs := nodes[nd.b]
-				if is_cffi_load_ext(nd.b) {
-					st.native_opaque_syms[gsym] = true
-					changed = true
-				} else if rhs.kind == .Attribute && nodes[rhs.a].kind == .Name && nodes[rhs.a].b != 0 &&
-				          st.native_opaque_syms[nodes[rhs.a].b] &&
-				          (intern_get(rhs.b) == "lib" || intern_get(rhs.b) == "ffi") {
-					st.native_opaque_syms[gsym] = true
-					changed = true
-				} else if rhs.kind == .Name && rhs.b != 0 && st.native_opaque_syms[rhs.b] {
-					st.native_opaque_syms[gsym] = true
-					changed = true
-				} else {
-					// Re-export `from mod import rl` lowered to `sys.modules["mod"].rl` or `getattr(sys.modules["mod"], "rl")`
-					// where `mod.rl` is a native CFFI object.
-					recv_n: u32 = 0
-					attr_id: u32 = 0
-					if rhs.kind == .Attribute {
-						recv_n = rhs.a
-						attr_id = rhs.b
-					} else if rhs.kind == .Call && rhs.builtin == .Getattr {
-						gargs := list_get(rhs.b)
-						if len(gargs) >= 2 && nodes[gargs[1]].kind == .Str_Lit {
-							recv_n = gargs[0]
-							attr_id = nodes[gargs[1]].a
-						}
-					}
-					if recv_n != 0 && attr_id != 0 {
-						if r_mi, r_kind := pr_resolve_mod_idx(st, recv_n, nd.pos); r_kind == .Py_Mod && mod_only_cffi_dyn(r_mi, self_mut) {
-							if ren, has_ren := ld_modules[r_mi].rename[attr_id]; has_ren {
-								if src_sym, has_s := n2g[ren]; has_s && st.native_opaque_syms[src_sym] {
-									st.native_opaque_syms[gsym] = true
-									changed = true
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		return changed
-	}
-	for _ in 0 ..< 6 {
-		any_c := scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, stmts)
-		for ii in 0 ..< len(ck_insts) {
-			if !st.inst_orig_used[ii] {
-				continue
-			}
-			fn := nodes[ck_insts[ii].node]
-			if fn.kind == .Func_Def && strings.has_prefix(intern_get(fn.a), "__canopy_init_m") {
-				if scan_scoped_sym_defs(st, assign_cnt_mod, name_to_glob_sym, mod_self_mutates, list_get(fn.c)) {
-					any_c = true
-				}
-			}
-		}
-		if !any_c {
-			break
 		}
 	}
 
