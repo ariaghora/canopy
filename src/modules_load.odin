@@ -205,6 +205,13 @@ ld_lib_computed_refl:  bool // Lib/third-party code has unconstrained computed g
 ld_user_eval_exec:     bool // non-Lib/third-party user code calls eval/exec (marks all user functions/methods reachable)
 ld_mod_computed_refl:  map[int]bool // modules with unconstrained computed getattr/__dict__ (keeps own classes' methods reachable)
 ld_pkg_computed_refl:  map[string]bool // top-level third-party packages with cross-module computed getattr (e.g. sympy)
+ld_mod_all_attrs:      map[int]bool // modules directly targeted by computed getattr/hasattr (export all attributes)
+ld_mod_refl_exprs:     [dynamic]Ld_Attr_Key // (mi, base, 0) where computed getattr/hasattr targeted `base`
+ld_mod_refl_chains:    [dynamic]Ld_Attr_Chain // module attr chains targeted by computed getattr/hasattr
+ld_mod_refl_names:     [dynamic]string // module names (e.g. sys.modules["m"]) targeted by computed getattr/hasattr
+ld_mod_refl_sync_gen:  int
+ld_mod_refl_sync_mods: int
+ld_mod_refl_sync_n:    int
 ld_deferred_globals:     [dynamic]Ld_Def_Global
 ld_deferred_global_set:  map[u64]bool // (mi, global_name) currently deferred as pure container binding
 ld_deferred_lazy:        [dynamic]Ld_Lazy_Site
@@ -2276,7 +2283,10 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			}
 			dump_alias := intern("__canopy_sqlite3_dump")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("sqlite3.dump"), dump_alias})}))
-			iterdump_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = dump_alias}), b = intern("_iterdump")})
+			iterdump_ref := node_add(Node{kind = .Call, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = intern("getattr")}), b = list_add([]u32{
+				node_add(Node{kind = .Name, pos = 0, a = dump_alias}),
+				node_add(Node{kind = .Str_Lit, pos = 0, a = intern("_iterdump")}),
+			})})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = iterdump_ref}))
 			nodes[module_root].a = list_add(out[:])
 		}
@@ -2290,7 +2300,10 @@ ld_register :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32) -> int {
 			}
 			u8_alias := intern("__canopy_enc_utf_8")
 			append(&out, node_add(Node{kind = .Import, pos = 0, a = list_add([]u32{intern("encodings.utf_8"), u8_alias})}))
-			getreg_ref := node_add(Node{kind = .Attribute, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = u8_alias}), b = intern("getregentry")})
+			getreg_ref := node_add(Node{kind = .Call, pos = 0, a = node_add(Node{kind = .Name, pos = 0, a = intern("getattr")}), b = list_add([]u32{
+				node_add(Node{kind = .Name, pos = 0, a = u8_alias}),
+				node_add(Node{kind = .Str_Lit, pos = 0, a = intern("getregentry")}),
+			})})
 			append(&out, node_add(Node{kind = .Expr_Stmt, pos = 0, a = getreg_ref}))
 			nodes[module_root].a = list_add(out[:])
 		}
@@ -3108,6 +3121,9 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 	saved_pkg_refl_n := len(ld_pkg_computed_refl)
 	saved_chains := len(ld_attr_chains)
 	saved_esc_names := len(ld_escaped_mod_names)
+	saved_refl_exprs := len(ld_mod_refl_exprs)
+	saved_refl_chains := len(ld_mod_refl_chains)
+	saved_refl_names := len(ld_mod_refl_names)
 	saved_ext_notes := len(ext_missing_notes)
 	prev_allow_c := ld_guarded_allow_c
 	prev_missing_ext := ld_guarded_missing_ext
@@ -3252,6 +3268,15 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		for k in drop_mcr {
 			delete_key(&ld_mod_computed_refl, k)
 		}
+		drop_maa := make([dynamic]int, 0, 4, context.temp_allocator)
+		for k in ld_mod_all_attrs {
+			if k >= saved_mods {
+				append(&drop_maa, k)
+			}
+		}
+		for k in drop_maa {
+			delete_key(&ld_mod_all_attrs, k)
+		}
 		if len(ld_pkg_computed_refl) > saved_pkg_refl_n {
 			// Recompute remaining packages from surviving modules.
 			keep_pkgs := make(map[string]bool, saved_pkg_refl_n, context.temp_allocator)
@@ -3270,6 +3295,9 @@ ld_load_guarded :: proc(name_id: u32, f: Ld_Found, parent: int, pos: u32, allow_
 		}
 		resize(&ld_attr_chains, saved_chains)
 		resize(&ld_escaped_mod_names, saved_esc_names)
+		resize(&ld_mod_refl_exprs, saved_refl_exprs)
+		resize(&ld_mod_refl_chains, saved_refl_chains)
+		resize(&ld_mod_refl_names, saved_refl_names)
 		ld_importers_full_rebuild = true
 		ld_sites_gen += 1
 		ld_all_reachable = saved_all_reachable
@@ -4221,6 +4249,54 @@ ld_sync_attr_reach :: proc() {
 			ld_chain_escaped_mods[target] = true
 		}
 	}
+	refl_total := len(ld_mod_refl_exprs) + len(ld_mod_refl_chains) + len(ld_mod_refl_names)
+	if refl_total > 0 && (ld_mod_refl_sync_gen != ld_importers_gen || ld_mod_refl_sync_mods != len(ld_modules) || ld_mod_refl_sync_n != refl_total) {
+		for rk in ld_mod_refl_exprs {
+			if starts, ok := ld_mod_aliases_by_site[ld_ref_key(rk.mi, rk.base)]; ok {
+				for m in starts {
+					ld_mod_all_attrs[m] = true
+				}
+			}
+		}
+		for ch in ld_mod_refl_chains {
+			starts, ok := ld_mod_aliases_by_site[ld_ref_key(ch.mi, ch.base)]
+			if !ok || len(starts) == 0 {
+				continue
+			}
+			cur_mods := make([dynamic]int, 0, len(starts), context.temp_allocator)
+			for m in starts {
+				append(&cur_mods, m)
+			}
+			for seg in ch.segs {
+				next_mods := make([dynamic]int, 0, 2, context.temp_allocator)
+				for m in cur_mods {
+					if sub, is_sub := ld_child_module(m, seg); is_sub {
+						append(&next_mods, sub)
+					}
+					if aliased, has_a := ld_mod_aliases_by_site[ld_ref_key(m, seg)]; has_a {
+						for t in aliased {
+							append(&next_mods, t)
+						}
+					}
+				}
+				cur_mods = next_mods
+				if len(cur_mods) == 0 {
+					break
+				}
+			}
+			for m in cur_mods {
+				ld_mod_all_attrs[m] = true
+			}
+		}
+		for rname in ld_mod_refl_names {
+			if target, ok := ld_by_name[intern(rname)]; ok {
+				ld_mod_all_attrs[target] = true
+			}
+		}
+		ld_mod_refl_sync_gen = ld_importers_gen
+		ld_mod_refl_sync_mods = len(ld_modules)
+		ld_mod_refl_sync_n = refl_total
+	}
 }
 
 // Has module `mi` escaped as a first-class value (assigned, passed as an argument, returned,
@@ -4272,7 +4348,7 @@ ld_mod_ref :: proc(mi: int, name: u32, depth: int) -> bool {
 	if depth == 0 {
 		ld_sync_attr_reach()
 	}
-	if ld_globals_mods[mi] || ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
+	if ld_globals_mods[mi] || ld_mod_all_attrs[mi] || ld_mod_refs[ld_ref_key(mi, name)] || ld_resolved_mod_attrs[ld_ref_key(mi, name)] ||
 	   (ld_mod_escaped(mi) && (ld_user_computed_refl || (ld_lib_computed_refl && !ld_allows_c_fallback(mi)) || ld_attr_refs[name] || ld_matches_attr_prefix(name))) {
 		return true
 	}
@@ -4689,6 +4765,43 @@ ld_scan_target :: proc(n: u32) {
 	}
 }
 
+ld_mark_refl_target_mod :: proc(cur: int, target: u32) {
+	if target == 0 {
+		return
+	}
+	tn := nodes[target]
+	if tn.kind == .Name {
+		append(&ld_mod_refl_exprs, Ld_Attr_Key{cur, tn.a, 0})
+		return
+	}
+	if tn.kind == .Subscript && nodes[tn.a].kind == .Attribute && intern_get(nodes[tn.a].b) == "modules" {
+		if nodes[tn.b].kind == .Str_Lit {
+			resolved := ld_resolve_esc_mod_name(cur, intern_get(nodes[tn.b].a))
+			if resolved != "" {
+				append(&ld_mod_refl_names, resolved)
+			}
+		} else if nodes[tn.b].kind == .Name && nodes[tn.b].a == u32(Name_Id.Dunder_Name) {
+			ld_mod_all_attrs[cur] = true
+		}
+		return
+	}
+	if tn.kind == .Attribute {
+		rev := make([dynamic]u32, 0, 4, context.temp_allocator)
+		cur_n := target
+		for nodes[cur_n].kind == .Attribute {
+			append(&rev, nodes[cur_n].b)
+			cur_n = nodes[cur_n].a
+		}
+		if nodes[cur_n].kind == .Name {
+			segs := make([dynamic]u32, len(rev))
+			for i := 0; i < len(rev); i += 1 {
+				segs[i] = rev[len(rev) - 1 - i]
+			}
+			append(&ld_mod_refl_chains, Ld_Attr_Chain{mi = cur, base = nodes[cur_n].a, segs = segs})
+		}
+	}
+}
+
 ld_scan_expr :: proc(n: u32, as_val := true) {
 	if n == 0 {
 		return
@@ -4825,16 +4938,19 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 						for s_id in ld_const_str_loop[nodes[args[1]].a] {
 							ld_attr_refs[s_id] = true
 						}
-					} else if !ld_allows_c_fallback(cur) {
-						ld_user_computed_refl = true
-						ld_mod_computed_refl[cur] = true
-					} else {
-						ld_lib_computed_refl = true
-						if ld_in_lib(ld_modules[cur].path) {
+					} else if cn == "getattr" || cn == "hasattr" {
+						ld_mark_refl_target_mod(cur, args[0])
+						if !ld_allows_c_fallback(cur) {
+							ld_user_computed_refl = true
 							ld_mod_computed_refl[cur] = true
-						} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
-							ld_mod_computed_refl[cur] = true
-							ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
+						} else {
+							ld_lib_computed_refl = true
+							if ld_in_lib(ld_modules[cur].path) {
+								ld_mod_computed_refl[cur] = true
+							} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
+								ld_mod_computed_refl[cur] = true
+								ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
+							}
 						}
 					}
 				}
@@ -4884,16 +5000,19 @@ ld_scan_expr :: proc(n: u32, as_val := true) {
 				for s_id in ld_const_str_loop[nodes[args[0]].a] {
 					ld_attr_refs[s_id] = true
 				}
-			} else if !ld_allows_c_fallback(cur) {
-				ld_user_computed_refl = true
-				ld_mod_computed_refl[cur] = true
 			} else {
-				ld_lib_computed_refl = true
-				if ld_in_lib(ld_modules[cur].path) {
+				ld_mark_refl_target_mod(cur, nodes[callee.a].a)
+				if !ld_allows_c_fallback(cur) {
+					ld_user_computed_refl = true
 					ld_mod_computed_refl[cur] = true
-				} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
-					ld_mod_computed_refl[cur] = true
-					ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
+				} else {
+					ld_lib_computed_refl = true
+					if ld_in_lib(ld_modules[cur].path) {
+						ld_mod_computed_refl[cur] = true
+					} else if !ld_is_non_method_site_refl(ld_modules[cur].path) {
+						ld_mod_computed_refl[cur] = true
+						ld_pkg_computed_refl[ld_top_pkg(ld_modules[cur].name_text)] = true
+					}
 				}
 			}
 		}
@@ -8914,6 +9033,13 @@ load_user_modules_and_flatten :: proc(input_path: string, extra_paths: []string 
 	clear(&ld_const_str_loop)
 	clear(&ld_mod_computed_refl)
 	clear(&ld_pkg_computed_refl)
+	clear(&ld_mod_all_attrs)
+	clear(&ld_mod_refl_exprs)
+	clear(&ld_mod_refl_chains)
+	clear(&ld_mod_refl_names)
+	ld_mod_refl_sync_gen = -1
+	ld_mod_refl_sync_mods = -1
+	ld_mod_refl_sync_n = -1
 	ld_user_computed_refl = false
 	ld_lib_computed_refl = false
 	ld_user_eval_exec = false
