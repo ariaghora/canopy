@@ -3462,7 +3462,22 @@ pr_index_mod_objs :: proc(st: ^Prune_State) {
 				continue
 			}
 			kname := nodes[args[1]].a
-			if ck_is_dunder(kname) {
+			ktxt := intern_get(kname)
+			// Compiler-internal lifted closures/class bodies (`__canopy_fn*`, `__canopy_cbody*`,
+			// `__canopy_cdef*`) are not real Python module attributes and must never be kept alive
+			// (even if their module object is created or marked opaque).
+			if strings.has_prefix(ktxt, "__canopy_fn") ||
+			   strings.has_prefix(ktxt, "__canopy_cbody") ||
+			   strings.has_prefix(ktxt, "__canopy_cdef") {
+				mo.skip_stmts[si] = true
+				continue
+			}
+			// Only keep module-protocol dunders unconditionally; ordinary dunder-named functions
+			// (like `importlib._bootstrap.__import__`) are only reachable via explicit access or opacity.
+			switch ktxt {
+			case "__getattr__", "__dir__", "__all__", "__annotations__", "__annotate__",
+			     "__warningregistry__", "__name__", "__doc__", "__package__", "__loader__",
+			     "__spec__", "__file__", "__cached__", "__path__":
 				continue
 			}
 			vsym := nodes[args[2]].b
