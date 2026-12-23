@@ -215,6 +215,8 @@ Prune_State :: struct {
 	in_safe_sys_modules:    bool, // importlib._bootstrap._setup/_load_unlocked, enum.global_enum, dataclasses._process_class
 	in_logging_record_dict: bool, // logging.Logger.makeRecord (`rv.__dict__`) and *Style._format (`record.__dict__`)
 	in_abc_update_abstract: bool, // abc.update_abstractmethods (only inspects __abstractmethods__ / __isabstractmethod__)
+	in_get_parent_path:     bool, // importlib._bootstrap_external._NamespacePath._get_parent_path (only reads 'path'/'__path__')
+	in_cffi_global_cache:   bool, // cffi.model.global_cache (only calls getattr(ffi._backend, "new_*_type"))
 	cur_ret_type:           Type_Id,
 	cur_rt_cls:             int, // owning rt_classes idx when scanning a runtime class method (-1 otherwise)
 	cur_static_cid:         int, // owning static class id when scanning a static class method (-1 otherwise)
@@ -5797,6 +5799,13 @@ pr_scan_call :: proc(st: ^Prune_State, nd: Node, allow_non_escaping := false) {
 				}
 			} else if st.in_abc_update_abstract {
 				// `abc.update_abstractmethods` only looks up names in `__abstractmethods__` (already preserved via `abstract_names`).
+			} else if st.in_get_parent_path {
+				// `importlib._bootstrap_external._NamespacePath._get_parent_path` only reads `'path'` on `sys` or `'__path__'` on parent packages.
+				pr_mark_global_attr(st, intern("path"))
+				pr_mark_global_attr(st, intern("__path__"))
+			} else if st.in_cffi_global_cache {
+				// `cffi.model.global_cache` only looks up `"new_*"` type constructors on `ffi._backend`.
+				pr_mark_global_prefix(st, "new_")
 			} else if pr_scope_reflect_receiver(st, args[0], nd.pos) {
 				// Scoped to known module, runtime class, or self/cls hierarchy.
 			} else if pr_may_be_user_obj(ot) {
@@ -6130,6 +6139,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		saved_in_fw, saved_in_fu := st.in_functools_wraps, st.in_functools_upd_wrap
 		saved_in_gm := st.in_inspect_getmembers
 		saved_in_sm, saved_in_lr, saved_in_aa := st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract
+		saved_in_gp, saved_in_cg := st.in_get_parent_path, st.in_cffi_global_cache
 		saved_si_n := st.self_inst_var_n
 		st.cur_static_cid = -1
 		st.cur_ret_type = Type_Id(types[symbols[inst.sym].type].a)
@@ -6142,19 +6152,28 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_safe_sys_modules = false
 		st.in_logging_record_dict = false
 		st.in_abc_update_abstract = false
-		if source_is_combined && ld_in_lib(path_at(fn.pos)) {
+		st.in_get_parent_path = false
+		st.in_cffi_global_cache = false
+		if source_is_combined {
 			fp := path_at(fn.pos)
 			ft := pr_display_text(nodes[ck_tmpls[inst.tmpl].node].a)
-			if strings.has_suffix(fp, "_bootstrap.py") && (ft == "_setup" || ft == "_load_unlocked") {
-				st.in_safe_sys_modules = true
-			} else if strings.has_suffix(fp, "enum.py") && ft == "global_enum" {
-				st.in_safe_sys_modules = true
-			} else if strings.has_suffix(fp, "dataclasses.py") && ft == "_process_class" {
-				st.in_safe_sys_modules = true
-			} else if (strings.has_suffix(fp, "logging/__init__.py") || strings.has_suffix(fp, "logging\\__init__.py")) && (strings.has_suffix(ft, "makeRecord") || strings.has_suffix(ft, "_format")) {
-				st.in_logging_record_dict = true
-			} else if strings.has_suffix(fp, "abc.py") && ft == "update_abstractmethods" {
-				st.in_abc_update_abstract = true
+			if ld_in_lib(fp) {
+				if strings.has_suffix(fp, "_bootstrap.py") && (ft == "_setup" || ft == "_load_unlocked") {
+					st.in_safe_sys_modules = true
+				} else if strings.has_suffix(fp, "_bootstrap_external.py") && strings.has_suffix(ft, "_get_parent_path") {
+					st.in_safe_sys_modules = true
+					st.in_get_parent_path = true
+				} else if strings.has_suffix(fp, "enum.py") && ft == "global_enum" {
+					st.in_safe_sys_modules = true
+				} else if strings.has_suffix(fp, "dataclasses.py") && (ft == "_process_class" || ft == "_get_type_from_annotation") {
+					st.in_safe_sys_modules = true
+				} else if (strings.has_suffix(fp, "logging/__init__.py") || strings.has_suffix(fp, "logging\\__init__.py")) && (strings.has_suffix(ft, "makeRecord") || strings.has_suffix(ft, "_format")) {
+					st.in_logging_record_dict = true
+				} else if strings.has_suffix(fp, "abc.py") && ft == "update_abstractmethods" {
+					st.in_abc_update_abstract = true
+				}
+			} else if strings.contains(fp, "site-packages") && (strings.has_suffix(fp, "cffi/model.py") || strings.has_suffix(fp, "cffi\\model.py")) && ft == "global_cache" {
+				st.in_cffi_global_cache = true
 			}
 		}
 		if owner_rc, has_owner := st.rt_owner_of_inst[item.idx]; has_owner {
@@ -6188,6 +6207,7 @@ pr_scan_one_item :: proc(st: ^Prune_State, item: Prune_Work_Item) {
 		st.in_functools_wraps, st.in_functools_upd_wrap = saved_in_fw, saved_in_fu
 		st.in_inspect_getmembers = saved_in_gm
 		st.in_safe_sys_modules, st.in_logging_record_dict, st.in_abc_update_abstract = saved_in_sm, saved_in_lr, saved_in_aa
+		st.in_get_parent_path, st.in_cffi_global_cache = saved_in_gp, saved_in_cg
 		st.self_inst_var_n = saved_si_n
 	}
 }
