@@ -1857,6 +1857,12 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 									} else if bn.kind == .Subscript && nodes[bn.a].kind == .Name &&
 									          (pr_display_text(nodes[bn.a].a) == "Generic" || pr_display_text(nodes[bn.a].a) == "Protocol") {
 										// `Generic[T]` / `Protocol[T]`: typing base, no custom metaclass
+									} else if bn.kind == .Name && bn.b == 0 && bn.d == ATTR_NATIVE &&
+									          intern_get(bn.a) == "ModuleType" && (intern_get(bn.c) == "types" || intern_get(bn.c) == "_types") {
+										// Built-in `types.ModuleType`: standard `type` metaclass, no `__init_subclass__`.
+									} else if bn.kind == .Attribute && intern_get(bn.b) == "ModuleType" &&
+									          nodes[bn.a].kind == .Name && pr_display_text(nodes[bn.a].a) == "types" && ld_in_lib(path_at(nd.pos)) {
+										// Built-in `types.ModuleType` base in stdlib.
 									} else {
 										rc.has_unknown_base = true
 									}
@@ -4248,9 +4254,10 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// Inside CPython Lib's `importlib/_bootstrap_external.py`:
 	// `SourceLoader.exec_module(self, module)` executes newly loaded module code in `module.__dict__`
 	// (a freshly constructed module namespace, never reflecting on unrelated compiled classes/modules).
+	// `_wrap(new, old)` is CPython's bootstrap substitute for `functools.update_wrapper` on functions.
 	if source_is_combined && ld_in_lib(path_at(pos)) &&
 	   (strings.has_suffix(path_at(pos), "importlib/_bootstrap_external.py") || strings.has_suffix(path_at(pos), "importlib\\_bootstrap_external.py")) {
-		if nodes[obj].kind == .Name && intern_get(nodes[obj].a) == "module" {
+		if nodes[obj].kind == .Name && (intern_get(nodes[obj].a) == "module" || intern_get(nodes[obj].a) == "old") {
 			return true
 		}
 	}
