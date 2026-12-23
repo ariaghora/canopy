@@ -307,6 +307,11 @@ pr_is_pure_expr :: proc(n: u32) -> bool {
 	#partial switch nd.kind {
 	case .Int_Lit, .Float_Lit, .Str_Lit, .Bool_Lit, .None_Lit, .Ellipsis_Lit, .Name:
 		return true
+	case .Unary:
+		return (nd.op == .Neg || nd.op == .Pos || nd.op == .Invert) &&
+		       (nodes[nd.a].kind == .Int_Lit || nodes[nd.a].kind == .Float_Lit || nodes[nd.a].kind == .Bool_Lit)
+	case .Call:
+		return nd.builtin == .Bytes_Lit && nd.c == 0 && len(list_get(nd.b)) == 1 && nodes[list_get(nd.b)[0]].kind == .Str_Lit
 	case .Tuple_Display:
 		for item in list_get(nd.a) {
 			if !pr_is_pure_expr(item) {
@@ -329,6 +334,44 @@ pr_is_pure_expr :: proc(n: u32) -> bool {
 			}
 		}
 		return true
+	}
+	return false
+}
+
+// Pure expression check inside a runtime class body (`__canopy_cbodyN_K`), additionally allowing
+// `__canopy_ns_req(ns, "k")` / `ns["k"]` for keys already stored in `ns` earlier in the class body,
+// and `property`/`classmethod`/`staticmethod` over pure class-body expressions.
+pr_is_pure_cbody_expr :: proc(n: u32, ns_param: u32, defined_keys: map[u32]bool) -> bool {
+	if n == 0 || pr_is_pure_expr(n) {
+		return true
+	}
+	nd := nodes[n]
+	#partial switch nd.kind {
+	case .Subscript:
+		if nodes[nd.a].kind == .Name && nodes[nd.a].a == ns_param && nodes[nd.b].kind == .Str_Lit {
+			return defined_keys[nodes[nd.b].a]
+		}
+	case .Tuple_Display, .List_Display, .Set_Display:
+		for item in list_get(nd.a) {
+			if !pr_is_pure_cbody_expr(item, ns_param, defined_keys) {
+				return false
+			}
+		}
+		return true
+	case .Call:
+		args := list_get(nd.b)
+		if nd.builtin == .Cls_Ns_Req && nd.c == 0 && len(args) == 2 &&
+		   nodes[args[0]].kind == .Name && nodes[args[0]].a == ns_param && nodes[args[1]].kind == .Str_Lit {
+			return defined_keys[nodes[args[1]].a]
+		}
+		if nd.c == 0 && (nd.builtin == .Property || nd.builtin == .Classmethod || nd.builtin == .Staticmethod) {
+			for a in args {
+				if !pr_is_pure_cbody_expr(a, ns_param, defined_keys) {
+					return false
+				}
+			}
+			return len(args) >= 1
+		}
 	}
 	return false
 }
@@ -1253,6 +1296,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 		rc.methods.allocator = context.temp_allocator
 
 		body_stmts := stmts[:len(stmts) - 1]
+		defined_ns_keys := make(map[u32]bool, 32, context.temp_allocator)
 		for si := 0; si < len(body_stmts); si += 1 {
 			s := body_stmts[si]
 			sn := nodes[s]
@@ -1270,6 +1314,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 			}
 			// Track @abstractmethod bindings in `ns_param["k"] = abstractmethod(...)`
 			if kname, rhs_n, ok := pr_is_ns_store(s, ns_param); ok {
+				defined_ns_keys[kname] = true
 				if pr_expr_is_abstractmethod(st, rhs_n) {
 					append(&rc.abstract_names, kname)
 				}
@@ -1300,7 +1345,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 					}
 					if matched && nodes[cargs[0]].kind == .Name && nodes[cargs[0]].b != 0 &&
 					   symbols[nodes[cargs[0]].b].kind == .Func &&
-					   pr_is_pure_expr(cargs[1]) && pr_is_pure_expr(cargs[2]) && pr_is_pure_expr(cargs[3]) &&
+					   pr_is_pure_cbody_expr(cargs[1], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[2], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[3], ns_param, defined_ns_keys) &&
 					   pr_count_name_expr(sn.b, vname) == 0 &&
 					   pr_count_name_stmts(body_stmts, vname, -1) == 2 &&
 					   pr_count_ns_key_stmts(body_stmts, ns_param, kname) == 1 {
@@ -1316,6 +1361,7 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 								is_dunder   = ck_is_dunder(kname),
 								is_property = is_prop,
 							})
+							defined_ns_keys[kname] = true
 							rc.skip_stmts[si] = true
 							rc.skip_stmts[si + 1] = true
 							if kname == st.init_subclass_id && !rc.in_lib_random {
@@ -1331,19 +1377,19 @@ pr_index_rt_class :: proc(st: ^Prune_State, inst_idx: int) {
 			if rc.body_pure {
 				if sn.kind == .Pass {
 					// pure
-				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && pr_is_pure_expr(rhs_p) {
+				} else if _, rhs_p, ok_p := pr_is_ns_store(s, ns_param); ok_p && pr_is_pure_cbody_expr(rhs_p, ns_param, defined_ns_keys) {
 					// pure
 				} else if sn.kind == .Assign && sn.c == 0 && nodes[sn.a].kind == .Name &&
 				          nodes[sn.b].kind == .Call && nodes[sn.b].builtin == .Closure && nodes[sn.b].c == 0 {
 					cargs := list_get(nodes[sn.b].b)
-					if !(len(cargs) == 4 && pr_is_pure_expr(cargs[1]) && pr_is_pure_expr(cargs[2]) && pr_is_pure_expr(cargs[3])) {
+					if !(len(cargs) == 4 && pr_is_pure_cbody_expr(cargs[1], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[2], ns_param, defined_ns_keys) && pr_is_pure_cbody_expr(cargs[3], ns_param, defined_ns_keys)) {
 						rc.body_pure = false
 					}
 				} else if _, rhs_d, ok_d := pr_is_ns_store(s, ns_param); ok_d && nodes[rhs_d].kind == .Call && nodes[rhs_d].c == 0 &&
 				          (nodes[rhs_d].builtin == .Classmethod || nodes[rhs_d].builtin == .Staticmethod || nodes[rhs_d].builtin == .Property) {
 					rargs := list_get(nodes[rhs_d].b)
 					for ra in rargs {
-						if !pr_is_pure_expr(ra) {
+						if !pr_is_pure_cbody_expr(ra, ns_param, defined_ns_keys) {
 							rc.body_pure = false
 							break
 						}
@@ -4074,6 +4120,12 @@ pr_scope_reflect_receiver :: proc(st: ^Prune_State, obj: u32, pos: u32) -> bool 
 	// Inside CPython Lib's `os._wrap_close.__getattr__`, `self._stream` is always a subprocess pipe stream.
 	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "os.py") &&
 	   nodes[obj].kind == .Attribute && intern_get(nodes[obj].b) == "_stream" {
+		pr_mark_io_stream_attrs(st)
+		return true
+	}
+	// Inside CPython Lib's `codecs.py`, `StreamReader`/`StreamWriter.__getattr__` delegates to `self.stream`.
+	if source_is_combined && ld_in_lib(path_at(pos)) && strings.has_suffix(path_at(pos), "codecs.py") &&
+	   nodes[obj].kind == .Attribute && intern_get(nodes[obj].b) == "stream" {
 		pr_mark_io_stream_attrs(st)
 		return true
 	}
