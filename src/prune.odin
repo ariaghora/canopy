@@ -2992,14 +2992,15 @@ pr_link_rt_class_sites :: proc(st: ^Prune_State, stmts: []u32) {
 	assign_cnt_mod := make(map[u32]int, 128, context.temp_allocator)
 	for ni in 1 ..< len(nodes) {
 		nd := nodes[ni]
-		if nd.kind == .Assign && nd.c == 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 &&
+		if nd.kind == .Assign && nd.c == 0 && nd.a != 0 && nodes[nd.a].kind == .Name &&
+		   nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) &&
 		   symbols[nodes[nd.a].b].kind == .Global {
 			// Ignore dynamic-init placeholder `g = None`.
-			if nodes[nd.b].kind == .None_Lit {
+			if nd.b != 0 && nodes[nd.b].kind == .None_Lit {
 				continue
 			}
 			assign_cnt_mod[nodes[nd.a].b] += 1
-		} else if nd.kind == .Aug_Assign && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 {
+		} else if nd.kind == .Aug_Assign && nd.a != 0 && nodes[nd.a].kind == .Name && nodes[nd.a].b != 0 && int(nodes[nd.a].b) < len(symbols) {
 			assign_cnt_mod[nodes[nd.a].b] += 2
 		}
 	}
